@@ -1,0 +1,42 @@
+//! Cron Backup and Recovery (cbr): scheduled, deduplicated, compressed and encrypted
+//! backups to S3 and many other storage backends.
+
+pub mod backup;
+pub mod config;
+pub mod copy;
+pub mod crypto;
+pub mod maintenance;
+pub mod model;
+pub mod repo;
+pub mod restore;
+pub mod retention;
+pub mod scheduler;
+pub mod storage;
+pub mod web;
+
+use anyhow::{bail, Result};
+use config::Config;
+use repo::Repo;
+use std::io::IsTerminal;
+
+/// Open a configured repository, asking for the password on a terminal if needed.
+pub async fn open_repo(config: &Config, name: &str, interactive: bool) -> Result<Repo> {
+    let rc = config.repository(name)?;
+    let op = storage::build_operator(&rc)?;
+    let meta = Repo::read_meta(&op).await?;
+    let password = if meta.encryption.is_some() {
+        match rc.resolve_password()? {
+            Some(p) => Some(p),
+            None if interactive && std::io::stdin().is_terminal() => Some(
+                rpassword::prompt_password(format!("Password for repository '{name}': "))?,
+            ),
+            None => bail!(
+                "repository '{name}' is encrypted: set password_env or password_file in the \
+                 config, or the CBR_PASSWORD environment variable"
+            ),
+        }
+    } else {
+        None
+    };
+    Repo::open(name, op, password.as_deref(), config.general.concurrency).await
+}

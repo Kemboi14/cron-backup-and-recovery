@@ -1,0 +1,79 @@
+//! Storage backends, powered by Apache OpenDAL.
+
+use crate::config::RepoConfig;
+use anyhow::{Context, Result};
+use opendal::layers::{RetryLayer, TimeoutLayer};
+use opendal::{Operator, Scheme};
+use std::str::FromStr;
+use std::time::Duration;
+
+/// Backends compiled into this binary: (name, description).
+pub const BACKENDS: &[(&str, &str)] = &[
+    ("fs", "Local disk, NAS mount, USB drive (alias: local)"),
+    ("s3", "Amazon S3 and S3-compatible: MinIO, Wasabi, Cloudflare R2, Ceph, DigitalOcean Spaces, Backblaze S3, Hetzner, Scaleway ... (aliases: minio, wasabi, r2, ceph, spaces)"),
+    ("azblob", "Azure Blob Storage"),
+    ("azdls", "Azure Data Lake Storage Gen2"),
+    ("azfile", "Azure Files"),
+    ("gcs", "Google Cloud Storage"),
+    ("b2", "Backblaze B2 (native API)"),
+    ("oss", "Alibaba Cloud OSS"),
+    ("cos", "Tencent Cloud COS"),
+    ("obs", "Huawei Cloud OBS"),
+    ("swift", "OpenStack Swift"),
+    ("webdav", "WebDAV: Nextcloud, ownCloud, Synology, ..."),
+    ("webhdfs", "Hadoop WebHDFS"),
+    ("ftp", "FTP / FTPS"),
+    ("sftp", "SFTP over SSH (needs the system ssh client; Unix only)"),
+    ("dropbox", "Dropbox"),
+    ("gdrive", "Google Drive"),
+    ("onedrive", "Microsoft OneDrive"),
+    ("pcloud", "pCloud"),
+    ("koofr", "Koofr"),
+    ("yandex_disk", "Yandex Disk"),
+    ("seafile", "Seafile"),
+    ("upyun", "UpYun"),
+    ("memory", "In-memory (testing only)"),
+];
+
+fn canonical_scheme(name: &str) -> &str {
+    match name {
+        "local" | "file" | "filesystem" | "disk" => "fs",
+        "minio" | "wasabi" | "r2" | "ceph" | "spaces" | "s3-compatible" | "aws" => "s3",
+        "azure" => "azblob",
+        "google" => "gcs",
+        "backblaze" => "b2",
+        other => other,
+    }
+}
+
+/// Build a storage operator from a repository configuration.
+pub fn build_operator(cfg: &RepoConfig) -> Result<Operator> {
+    let lower = cfg.backend.to_lowercase();
+    let name = canonical_scheme(&lower);
+    let scheme =
+        Scheme::from_str(name).with_context(|| format!("unknown backend '{}'", cfg.backend))?;
+    let mut options = cfg.expanded_options()?;
+    if name == "fs" {
+        let root = options
+            .get("root")
+            .context("the fs backend needs a 'root' option")?;
+        std::fs::create_dir_all(root).with_context(|| format!("creating {root}"))?;
+    }
+    if name == "s3" && !options.contains_key("region") {
+        // Most S3-compatible services ignore the region; AWS needs one.
+        options.insert("region".into(), "us-east-1".into());
+    }
+    let op = Operator::via_iter(scheme, options).with_context(|| {
+        format!(
+            "cannot set up backend '{}' (check its options; run `cbr backends` for the list)",
+            cfg.backend
+        )
+    })?;
+    Ok(op
+        .layer(
+            TimeoutLayer::new()
+                .with_timeout(Duration::from_secs(300))
+                .with_io_timeout(Duration::from_secs(120)),
+        )
+        .layer(RetryLayer::new().with_max_times(6).with_jitter()))
+}

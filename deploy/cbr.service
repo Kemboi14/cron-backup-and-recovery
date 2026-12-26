@@ -1,0 +1,21 @@
+[Unit]
+Description=Cron Backup and Recovery scheduler
+Documentation=file:///usr/local/share/doc/cbr/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cbr --config /etc/cbr/cbr.toml daemon
+# Repository passwords and cloud credentials, e.g. CBR_LOCAL_PASSWORD=...
+EnvironmentFile=-/etc/cbr/cbr.env
+Restart=on-failure
+RestartSec=30
+# Give running jobs time to finish on stop
+TimeoutStopSec=1h
+KillSignal=SIGTERM
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

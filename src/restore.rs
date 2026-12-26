@@ -1,0 +1,297 @@
+//! Restore: full snapshot, selected paths, to the original or another location.
+
+use crate::backup::build_globset;
+use crate::model::{Node, NodeKind};
+use crate::repo::Repo;
+use anyhow::{bail, Context, Result};
+use futures::{StreamExt, TryStreamExt};
+use globset::GlobSet;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
+use tracing::{debug, warn};
+
+#[derive(Debug, Clone, Default)]
+pub struct RestoreOptions {
+    pub target: PathBuf,
+    /// Glob patterns; a node is restored if it or one of its parent directories matches.
+    pub include: Vec<String>,
+    pub dry_run: bool,
+    /// Replace existing files that differ. Unchanged files are always skipped.
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RestoreStats {
+    pub files: u64,
+    pub dirs: u64,
+    pub symlinks: u64,
+    pub bytes: u64,
+    pub skipped: u64,
+    pub errors: u64,
+}
+
+fn selected(include: &Option<GlobSet>, path: &str) -> bool {
+    let Some(set) = include else { return true };
+    if set.is_match(path) {
+        return true;
+    }
+    let mut prefix = path;
+    while let Some(idx) = prefix.rfind('/') {
+        prefix = &prefix[..idx];
+        if set.is_match(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Join a repository path onto the target, refusing anything that escapes it.
+fn safe_join(target: &Path, rel: &str) -> Result<PathBuf> {
+    let rel_path = Path::new(rel);
+    for c in rel_path.components() {
+        match c {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => bail!("refusing unsafe path in snapshot: {rel}"),
+        }
+    }
+    Ok(target.join(rel_path))
+}
+
+fn system_time(node: &Node) -> SystemTime {
+    UNIX_EPOCH + Duration::new(node.mtime.max(0) as u64, node.mtime_nsec)
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if mode != 0 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) {}
+
+/// Restore file ownership. Must run before `set_mode`, as chown clears setuid bits.
+/// Without root privileges this silently keeps the restoring user as owner.
+#[cfg(unix)]
+fn set_owner(path: &Path, node: &Node) {
+    if node.uid.is_none() && node.gid.is_none() {
+        return;
+    }
+    let _ = if node.kind == NodeKind::Symlink {
+        std::os::unix::fs::lchown(path, node.uid, node.gid)
+    } else {
+        std::os::unix::fs::chown(path, node.uid, node.gid)
+    };
+}
+
+#[cfg(not(unix))]
+fn set_owner(_path: &Path, _node: &Node) {}
+
+fn set_mtime(path: &Path, node: &Node) {
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.set_modified(system_time(node));
+    }
+}
+
+fn is_unchanged(dest: &Path, node: &Node) -> bool {
+    match std::fs::symlink_metadata(dest) {
+        Ok(md) if md.is_file() => {
+            md.len() == node.size
+                && md
+                    .modified()
+                    .map(|t| t == system_time(node))
+                    .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+enum FileOutcome {
+    Restored(u64),
+    Skipped,
+}
+
+async fn restore_file(repo: &Repo, node: &Node, dest: PathBuf, overwrite: bool) -> Result<FileOutcome> {
+    if is_unchanged(&dest, node) {
+        return Ok(FileOutcome::Skipped);
+    }
+    if !overwrite && std::fs::symlink_metadata(&dest).is_ok() {
+        return Ok(FileOutcome::Skipped);
+    }
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dest.with_file_name(format!(".{name}.cbr-partial"));
+    let mut file = tokio::fs::File::create(&tmp)
+        .await
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    let mut written = 0u64;
+    let mut chunks = futures::stream::iter(node.chunks.iter())
+        .map(|id| repo.get_chunk(id))
+        .buffered(4);
+    while let Some(data) = chunks.next().await {
+        let data = match data {
+            Ok(d) => d,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e);
+            }
+        };
+        file.write_all(&data).await?;
+        written += data.len() as u64;
+    }
+    file.flush().await?;
+    let std_file = file.into_std().await;
+    std_file.sync_all()?;
+    let _ = std_file.set_modified(system_time(node));
+    drop(std_file);
+    set_owner(&tmp, node);
+    set_mode(&tmp, node.mode);
+    tokio::fs::rename(&tmp, &dest)
+        .await
+        .with_context(|| format!("moving into place {}", dest.display()))?;
+    Ok(FileOutcome::Restored(written))
+}
+
+pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> Result<RestoreStats> {
+    let tree = repo.load_tree(snapshot_id).await?;
+    let include = if opts.include.is_empty() {
+        None
+    } else {
+        Some(build_globset(&opts.include)?)
+    };
+    let nodes: Vec<&Node> = tree.nodes.iter().filter(|n| selected(&include, &n.path)).collect();
+    if nodes.is_empty() {
+        bail!("nothing in the snapshot matches the include patterns");
+    }
+    let mut stats = RestoreStats::default();
+
+    if opts.dry_run {
+        for n in &nodes {
+            println!("{}", safe_join(&opts.target, &n.path)?.display());
+            match n.kind {
+                NodeKind::File => {
+                    stats.files += 1;
+                    stats.bytes += n.size;
+                }
+                NodeKind::Dir => stats.dirs += 1,
+                NodeKind::Symlink => stats.symlinks += 1,
+            }
+        }
+        return Ok(stats);
+    }
+
+    std::fs::create_dir_all(&opts.target)
+        .with_context(|| format!("creating {}", opts.target.display()))?;
+
+    // 1. directories
+    for n in nodes.iter().filter(|n| n.kind == NodeKind::Dir) {
+        let dest = safe_join(&opts.target, &n.path)?;
+        match std::fs::create_dir_all(&dest) {
+            Ok(()) => stats.dirs += 1,
+            Err(e) => {
+                warn!("{}: {e}", dest.display());
+                stats.errors += 1;
+            }
+        }
+    }
+
+    // 2. files, in parallel
+    let files: Vec<(&Node, PathBuf)> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::File)
+        .map(|n| Ok((*n, safe_join(&opts.target, &n.path)?)))
+        .collect::<Result<_>>()?;
+    let results: Vec<(PathBuf, Result<FileOutcome>)> = futures::stream::iter(files)
+        .map(|(node, dest)| async move {
+            let r = restore_file(repo, node, dest.clone(), opts.overwrite).await;
+            Ok::<_, anyhow::Error>((dest, r))
+        })
+        .buffer_unordered(repo.concurrency)
+        .try_collect()
+        .await?;
+    for (dest, r) in results {
+        match r {
+            Ok(FileOutcome::Restored(bytes)) => {
+                stats.files += 1;
+                stats.bytes += bytes;
+                debug!("restored {}", dest.display());
+            }
+            Ok(FileOutcome::Skipped) => stats.skipped += 1,
+            Err(e) => {
+                warn!("{}: {e:#}", dest.display());
+                stats.errors += 1;
+            }
+        }
+    }
+
+    // 3. symlinks
+    for n in nodes.iter().filter(|n| n.kind == NodeKind::Symlink) {
+        let dest = safe_join(&opts.target, &n.path)?;
+        let Some(target) = &n.link_target else { continue };
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            if !opts.overwrite {
+                stats.skipped += 1;
+                continue;
+            }
+            let _ = std::fs::remove_file(&dest);
+        }
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        #[cfg(unix)]
+        let res = std::os::unix::fs::symlink(target, &dest);
+        #[cfg(not(unix))]
+        let res: std::io::Result<()> = Err(std::io::Error::other("symlinks unsupported"));
+        match res {
+            Ok(()) => {
+                set_owner(&dest, n);
+                stats.symlinks += 1;
+            }
+            Err(e) => {
+                warn!("{}: {e}", dest.display());
+                stats.errors += 1;
+            }
+        }
+    }
+
+    // 4. directory metadata, deepest first (writing files changes dir mtimes)
+    let mut dirs: Vec<&&Node> = nodes.iter().filter(|n| n.kind == NodeKind::Dir).collect();
+    dirs.sort_by_key(|n| std::cmp::Reverse(n.path.matches('/').count()));
+    for n in dirs {
+        let dest = safe_join(&opts.target, &n.path)?;
+        set_owner(&dest, n);
+        set_mode(&dest, n.mode);
+        set_mtime(&dest, n);
+    }
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_escaping_paths() {
+        let t = Path::new("/restore");
+        assert!(safe_join(t, "home/a/b.txt").is_ok());
+        assert!(safe_join(t, "../etc/passwd").is_err());
+        assert!(safe_join(t, "home/../../x").is_err());
+    }
+
+    #[test]
+    fn include_matches_parents() {
+        let set = Some(build_globset(&["home/alice/docs".to_string()]).unwrap());
+        assert!(selected(&set, "home/alice/docs"));
+        assert!(selected(&set, "home/alice/docs/a/b.txt"));
+        assert!(!selected(&set, "home/alice/music/x.mp3"));
+    }
+}

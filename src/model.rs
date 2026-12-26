@@ -1,0 +1,91 @@
+//! Snapshot and tree data structures stored in the repository.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// A restore point.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Snapshot {
+    pub id: String,
+    pub time: DateTime<Utc>,
+    pub hostname: String,
+    pub job: String,
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub parent: Option<String>,
+    pub stats: SnapshotStats,
+}
+
+impl Snapshot {
+    pub fn short_id(&self) -> &str {
+        &self.id[..8.min(self.id.len())]
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct SnapshotStats {
+    pub files: u64,
+    pub dirs: u64,
+    pub symlinks: u64,
+    /// Logical size of all files in the snapshot.
+    pub total_bytes: u64,
+    /// Files reused unchanged from the parent snapshot (not re-read).
+    pub unchanged_files: u64,
+    /// Chunks that had to be uploaded.
+    pub new_chunks: u64,
+    /// Raw size of the uploaded chunks.
+    pub new_bytes: u64,
+    /// Size of the uploaded chunks after compression + encryption.
+    pub stored_bytes: u64,
+    /// Files that could not be read.
+    pub errors: u64,
+    pub duration_secs: f64,
+}
+
+/// The file listing of a snapshot.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Tree {
+    pub nodes: Vec<Node>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeKind {
+    File,
+    Dir,
+    Symlink,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Node {
+    /// Absolute source path without the leading '/', e.g. `home/alice/doc.txt`.
+    pub path: String,
+    pub kind: NodeKind,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mode: u32,
+    #[serde(default)]
+    pub mtime: i64,
+    #[serde(default)]
+    pub mtime_nsec: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+}
+
+impl Node {
+    /// Whether two file nodes describe the same content according to metadata.
+    pub fn same_metadata(&self, other: &Node) -> bool {
+        self.kind == other.kind
+            && self.size == other.size
+            && self.mtime == other.mtime
+            && self.mtime_nsec == other.mtime_nsec
+    }
+}

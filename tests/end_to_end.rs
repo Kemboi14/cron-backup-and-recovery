@@ -1,0 +1,235 @@
+use cron_backup_recovery::backup::{backup, BackupOptions};
+use cron_backup_recovery::config::{RepoConfig, Retention};
+use cron_backup_recovery::repo::Repo;
+use cron_backup_recovery::restore::{restore, RestoreOptions};
+use cron_backup_recovery::{copy, maintenance, storage};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+fn fs_op(root: &Path) -> opendal::Operator {
+    let mut options = BTreeMap::new();
+    options.insert("root".to_string(), root.display().to_string());
+    storage::build_operator(&RepoConfig {
+        backend: "local".into(),
+        options,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+/// Deterministic pseudo-random bytes (xorshift), incompressible like real media.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+fn write(path: &Path, data: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, data).unwrap();
+}
+
+/// Assert that every file under `src` exists with the same bytes under `restored`.
+fn assert_same_tree(src: &Path, restored_root: &Path) {
+    for entry in walkdir::WalkDir::new(src) {
+        let entry = entry.unwrap();
+        let rel = entry.path().to_string_lossy().trim_start_matches('/').to_string();
+        let dest = restored_root.join(rel);
+        let ft = entry.file_type();
+        if ft.is_file() {
+            assert_eq!(
+                std::fs::read(entry.path()).unwrap(),
+                std::fs::read(&dest).unwrap_or_else(|_| panic!("missing {}", dest.display())),
+                "content differs: {}",
+                dest.display()
+            );
+        } else if ft.is_symlink() {
+            assert_eq!(
+                std::fs::read_link(entry.path()).unwrap(),
+                std::fs::read_link(&dest).unwrap()
+            );
+        } else if ft.is_dir() {
+            assert!(dest.is_dir(), "missing dir {}", dest.display());
+        }
+    }
+}
+
+fn opts(job: &str, src: &Path) -> BackupOptions {
+    BackupOptions {
+        job: job.into(),
+        sources: vec![src.to_path_buf()],
+        exclude: vec!["*.tmp".into()],
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src: PathBuf = std::fs::canonicalize(tmp.path()).unwrap().join("src");
+    write(&src.join("docs/readme.txt"), b"hello world\n");
+    write(&src.join("docs/empty.txt"), b"");
+    write(&src.join("media/big.bin"), &noise(6 * 1024 * 1024, 7));
+    write(&src.join("media/text.log"), &b"log line repeated\n".repeat(50_000));
+    write(&src.join("cache/skip.tmp"), b"should be excluded");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("docs/readme.txt", src.join("link")).unwrap();
+
+    // --- init + first (full) backup -------------------------------------------
+    let repo_dir = tmp.path().join("repo");
+    let repo = Repo::init("main", fs_op(&repo_dir), Some("s3cret"), 4).await.unwrap();
+    assert!(Repo::init("main", fs_op(&repo_dir), Some("x"), 4).await.is_err());
+
+    let s1 = backup(&repo, &opts("files", &src)).await.unwrap();
+    assert_eq!(s1.stats.files, 4, "excluded *.tmp must not be counted");
+    assert_eq!(s1.stats.errors, 0);
+    assert!(s1.stats.new_chunks >= 5);
+    assert!(s1.parent.is_none());
+    // ownership is recorded
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let me = std::fs::metadata(&src).unwrap();
+        let tree = repo.load_tree(&s1.id).await.unwrap();
+        assert!(tree.nodes.iter().all(|n| n.uid == Some(me.uid()) && n.gid == Some(me.gid())));
+    }
+    // the repetitive log compresses well
+    assert!(s1.stats.stored_bytes < s1.stats.new_bytes);
+
+    // --- wrong password ----------------------------------------------------------
+    assert!(Repo::open("main", fs_op(&repo_dir), Some("nope"), 4).await.is_err());
+    let repo = Repo::open("main", fs_op(&repo_dir), Some("s3cret"), 4).await.unwrap();
+
+    // --- incremental backup ------------------------------------------------------
+    let v1_big = std::fs::read(src.join("media/big.bin")).unwrap();
+    let v1_dir = tmp.path().join("v1-copy");
+    copy_dir(&src, &v1_dir);
+    let mut big = v1_big.clone();
+    big.extend_from_slice(&noise(100_000, 99));
+    write(&src.join("media/big.bin"), &big);
+    write(&src.join("docs/new.txt"), b"brand new");
+    std::fs::remove_file(src.join("docs/empty.txt")).unwrap();
+
+    let s2 = backup(&repo, &opts("files", &src)).await.unwrap();
+    assert_eq!(s2.parent.as_deref(), Some(s1.id.as_str()));
+    assert_eq!(s2.stats.unchanged_files, 2, "readme + log reused from parent");
+    assert!(
+        s2.stats.new_bytes < 3 * 1024 * 1024,
+        "only changed chunks of big.bin are uploaded, got {}",
+        s2.stats.new_bytes
+    );
+
+    // --- dedup across jobs ---------------------------------------------------------
+    let s3 = backup(&repo, &opts("other-job", &src)).await.unwrap();
+    assert_eq!(s3.stats.new_chunks, 0, "identical data must be fully deduplicated");
+
+    // --- restore old snapshot ------------------------------------------------------
+    let out1 = tmp.path().join("restore1");
+    let st = restore(&repo, &s1.id, &RestoreOptions { target: out1.clone(), overwrite: true, ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(st.errors, 0);
+    let restored_src = out1.join(src.to_string_lossy().trim_start_matches('/'));
+    assert_eq!(std::fs::read(restored_src.join("media/big.bin")).unwrap(), v1_big);
+    assert!(restored_src.join("docs/empty.txt").exists());
+    assert!(!restored_src.join("cache/skip.tmp").exists());
+    assert_same_tree_rel(&v1_dir, &restored_src);
+
+    // restoring again skips unchanged files
+    let again = restore(&repo, &s1.id, &RestoreOptions { target: out1.clone(), overwrite: true, ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(again.files, 0);
+    assert_eq!(again.skipped, 4);
+
+    // --- partial restore of the latest snapshot -----------------------------------
+    let out2 = tmp.path().join("restore2");
+    let include = format!("{}/docs", src.to_string_lossy().trim_start_matches('/'));
+    let st = restore(&repo, &s2.id, &RestoreOptions { target: out2.clone(), include: vec![include], overwrite: true, ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(st.files, 2);
+    let r2 = out2.join(src.to_string_lossy().trim_start_matches('/'));
+    assert_eq!(std::fs::read(r2.join("docs/new.txt")).unwrap(), b"brand new");
+    assert!(!r2.join("media").exists());
+
+    // --- retention + prune ----------------------------------------------------------
+    let keep1 = Retention { keep_last: Some(1), ..Default::default() };
+    let decisions = maintenance::forget(&repo, &keep1, Some("files"), false).await.unwrap();
+    assert_eq!(decisions.iter().filter(|d| !d.keep).count(), 1);
+    let report = maintenance::prune(&repo, false).await.unwrap();
+    assert!(report.removed_chunks >= 1, "old big.bin chunks are garbage now");
+    let check = maintenance::check(&repo, true).await.unwrap();
+    assert!(check.ok(), "{check:?}");
+    assert_eq!(check.snapshots, 2);
+
+    // the surviving snapshot still restores completely
+    let out3 = tmp.path().join("restore3");
+    restore(&repo, &s2.id, &RestoreOptions { target: out3.clone(), overwrite: true, ..Default::default() })
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(src.join("cache")).unwrap(); // excluded from the backup
+    assert_same_tree(&src, &out3);
+
+    // --- backup copy to an unencrypted second repository ---------------------------
+    let off_dir = tmp.path().join("offsite");
+    let offsite = Repo::init("offsite", fs_op(&off_dir), None, 4).await.unwrap();
+    let copied = copy::copy(&repo, &offsite, Some("files")).await.unwrap();
+    assert_eq!(copied, vec![s2.id.clone()]);
+    assert!(copy::copy(&repo, &offsite, Some("files")).await.unwrap().is_empty(), "copy is incremental");
+    assert!(maintenance::check(&offsite, true).await.unwrap().ok());
+    let out4 = tmp.path().join("restore4");
+    restore(&offsite, &s2.id, &RestoreOptions { target: out4.clone(), overwrite: true, ..Default::default() })
+        .await
+        .unwrap();
+    let r4 = out4.join(src.to_string_lossy().trim_start_matches('/'));
+    assert_eq!(std::fs::read(r4.join("media/big.bin")).unwrap(), big);
+
+    // --- corruption is detected ------------------------------------------------------
+    let chunk_file = walkdir::WalkDir::new(repo_dir.join("data"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|e| e.file_type().is_file())
+        .unwrap();
+    let mut bytes = std::fs::read(chunk_file.path()).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x55;
+    std::fs::write(chunk_file.path(), bytes).unwrap();
+    let check = maintenance::check(&repo, true).await.unwrap();
+    assert_eq!(check.damaged.len(), 1);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    for entry in walkdir::WalkDir::new(from) {
+        let entry = entry.unwrap();
+        let dest = to.join(entry.path().strip_prefix(from).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&dest).unwrap();
+        } else if entry.file_type().is_file() {
+            std::fs::copy(entry.path(), &dest).unwrap();
+        }
+    }
+}
+
+/// Compare a plain copy (relative layout) with a restored directory, ignoring *.tmp.
+fn assert_same_tree_rel(copy: &Path, restored: &Path) {
+    for entry in walkdir::WalkDir::new(copy) {
+        let entry = entry.unwrap();
+        if !entry.file_type().is_file() || entry.path().extension().is_some_and(|e| e == "tmp") {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(copy).unwrap();
+        assert_eq!(
+            std::fs::read(entry.path()).unwrap(),
+            std::fs::read(restored.join(rel)).unwrap(),
+            "{}",
+            rel.display()
+        );
+    }
+}

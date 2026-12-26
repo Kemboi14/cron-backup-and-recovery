@@ -1,0 +1,390 @@
+//! Incremental-forever, deduplicated backup.
+//!
+//! A blocking scanner thread walks the sources, splits files into content-defined
+//! chunks (FastCDC), hashes, compresses and encrypts new chunks and streams them to
+//! the async side, which uploads them in parallel. Files whose size and mtime match
+//! the parent snapshot are not read again (changed-block style incrementals).
+
+use crate::crypto::Keys;
+use crate::model::{Node, NodeKind, Snapshot, SnapshotStats, Tree};
+use crate::repo::{hostname, ChunkerParams, Repo};
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use futures::stream::FuturesUnordered;
+use futures::StreamExt;
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, UNIX_EPOCH};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Default)]
+pub struct BackupOptions {
+    pub job: String,
+    pub sources: Vec<PathBuf>,
+    pub exclude: Vec<String>,
+    pub tags: Vec<String>,
+    pub one_file_system: bool,
+}
+
+enum Msg {
+    Upload {
+        id: String,
+        raw_len: u64,
+        sealed: Vec<u8>,
+    },
+    Node {
+        node: Node,
+        unchanged: bool,
+    },
+    Error(String),
+}
+
+pub fn build_globset(patterns: &[String]) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for p in patterns {
+        builder.add(Glob::new(p).with_context(|| format!("invalid pattern '{p}'"))?);
+    }
+    Ok(builder.build()?)
+}
+
+fn is_excluded(set: &GlobSet, path: &Path) -> bool {
+    !set.is_empty()
+        && (set.is_match(path) || path.file_name().is_some_and(|n| set.is_match(n)))
+}
+
+/// Repository path of a source path: absolute path without the leading '/'.
+pub fn repo_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    s.trim_start_matches('/').to_string()
+}
+
+#[cfg(unix)]
+fn mode_of(md: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    md.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn mode_of(md: &std::fs::Metadata) -> u32 {
+    if md.permissions().readonly() {
+        0o444
+    } else {
+        0o644
+    }
+}
+
+fn mtime_of(md: &std::fs::Metadata) -> (i64, u32) {
+    match md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
+        Some(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        None => (0, 0),
+    }
+}
+
+/// Run a backup and store a new snapshot.
+pub async fn backup(repo: &Repo, opts: &BackupOptions) -> Result<Snapshot> {
+    let lock = repo.lock(false, "backup").await?;
+    let result = backup_inner(repo, opts).await;
+    if let Err(e) = repo.unlock(&lock).await {
+        warn!("could not remove lock: {e:#}");
+    }
+    result
+}
+
+async fn backup_inner(repo: &Repo, opts: &BackupOptions) -> Result<Snapshot> {
+    let started = Instant::now();
+    let mut sources = Vec::new();
+    for s in &opts.sources {
+        let abs = std::fs::canonicalize(s)
+            .with_context(|| format!("source {} is not accessible", s.display()))?;
+        sources.push(abs);
+    }
+    let host = hostname();
+
+    // Parent snapshot = latest snapshot of the same job on this host.
+    let snapshots = repo.list_snapshots().await?;
+    let parent = snapshots
+        .iter()
+        .rev()
+        .find(|s| s.job == opts.job && s.hostname == host)
+        .cloned();
+    let parent_files: HashMap<String, Node> = match &parent {
+        Some(p) => match repo.load_tree(&p.id).await {
+            Ok(tree) => tree
+                .nodes
+                .into_iter()
+                .filter(|n| n.kind == NodeKind::File)
+                .map(|n| (n.path.clone(), n))
+                .collect(),
+            Err(e) => {
+                warn!("cannot load parent snapshot {}: {e:#}; doing a full scan", p.short_id());
+                HashMap::new()
+            }
+        },
+        None => HashMap::new(),
+    };
+    if let Some(p) = &parent {
+        info!("incremental backup, parent snapshot {}", p.short_id());
+    } else {
+        info!("full backup (no previous snapshot for job '{}')", opts.job);
+    }
+
+    let known = Arc::new(repo.list_chunks().await?);
+    debug!("repository holds {} chunks", known.len());
+    let excludes = build_globset(&opts.exclude)?;
+
+    let (tx, mut rx) = mpsc::channel::<Msg>(repo.concurrency * 2);
+    let shared = Arc::new(Shared {
+        keys: repo.keys.clone(),
+        chunker: repo.meta.chunker.clone(),
+        known,
+        uploaded: Mutex::new(HashSet::new()),
+        tx,
+    });
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8);
+    debug!("using {workers} chunking threads");
+    let one_fs = opts.one_file_system;
+    let scan_sources = sources.clone();
+    let producer = tokio::task::spawn_blocking(move || {
+        scan(scan_sources, excludes, one_fs, parent_files, shared, workers)
+    });
+
+    let mut stats = SnapshotStats::default();
+    let mut nodes = Vec::new();
+    let mut uploads = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            Some(res) = uploads.next(), if !uploads.is_empty() => res?,
+            msg = rx.recv(), if uploads.len() < repo.concurrency => match msg {
+                None => break,
+                Some(Msg::Upload { id, raw_len, sealed }) => {
+                    stats.new_chunks += 1;
+                    stats.new_bytes += raw_len;
+                    stats.stored_bytes += sealed.len() as u64;
+                    uploads.push(async move { repo.put_chunk(&id, sealed).await });
+                }
+                Some(Msg::Node { node, unchanged }) => {
+                    match node.kind {
+                        NodeKind::File => {
+                            stats.files += 1;
+                            stats.total_bytes += node.size;
+                            if unchanged { stats.unchanged_files += 1; }
+                        }
+                        NodeKind::Dir => stats.dirs += 1,
+                        NodeKind::Symlink => stats.symlinks += 1,
+                    }
+                    nodes.push(node);
+                }
+                Some(Msg::Error(e)) => {
+                    warn!("{e}");
+                    stats.errors += 1;
+                }
+            }
+        }
+    }
+    while let Some(res) = uploads.next().await {
+        res?;
+    }
+    producer.await.context("scanner thread panicked")??;
+
+    nodes.sort_by(|a, b| a.path.cmp(&b.path));
+    stats.duration_secs = started.elapsed().as_secs_f64();
+    let snapshot = Snapshot {
+        id: Repo::new_snapshot_id(),
+        time: Utc::now(),
+        hostname: host,
+        job: opts.job.clone(),
+        paths: sources.iter().map(|p| p.display().to_string()).collect(),
+        tags: opts.tags.clone(),
+        parent: parent.map(|p| p.id),
+        stats,
+    };
+    repo.save_snapshot(&snapshot, &Tree { nodes }).await?;
+    Ok(snapshot)
+}
+
+/// State shared by the directory walker and the chunking workers.
+struct Shared {
+    keys: Keys,
+    chunker: ChunkerParams,
+    /// Chunks already in the repository when the backup started.
+    known: Arc<HashSet<String>>,
+    /// Chunks queued for upload during this backup.
+    uploaded: Mutex<HashSet<String>>,
+    tx: mpsc::Sender<Msg>,
+}
+
+impl Shared {
+    fn send(&self, m: Msg) -> Result<()> {
+        self.tx.blocking_send(m).map_err(|_| anyhow!("backup aborted"))
+    }
+
+    fn have_chunk(&self, id: &str) -> bool {
+        self.known.contains(id) || self.uploaded.lock().unwrap().contains(id)
+    }
+}
+
+type WorkQueue = Arc<Mutex<std_mpsc::Receiver<(PathBuf, Node)>>>;
+
+/// Walk the sources on this thread; read, chunk and seal files on `workers` threads.
+fn scan(
+    sources: Vec<PathBuf>,
+    excludes: GlobSet,
+    one_file_system: bool,
+    parent: HashMap<String, Node>,
+    shared: Arc<Shared>,
+    workers: usize,
+) -> Result<()> {
+    let (work_tx, work_rx) = std_mpsc::sync_channel::<(PathBuf, Node)>(workers * 4);
+    let queue: WorkQueue = Arc::new(Mutex::new(work_rx));
+    let handles: Vec<_> = (0..workers)
+        .map(|_| {
+            let queue = queue.clone();
+            let shared = shared.clone();
+            std::thread::spawn(move || chunk_worker(queue, shared))
+        })
+        .collect();
+    drop(queue);
+
+    let mut result = walk(sources, excludes, one_file_system, parent, &shared, &work_tx);
+    drop(work_tx); // workers stop when the queue is drained
+    for h in handles {
+        let r = h.join().map_err(|_| anyhow!("chunking thread panicked"))?;
+        if result.is_ok() {
+            result = r;
+        }
+    }
+    result
+}
+
+fn chunk_worker(queue: WorkQueue, shared: Arc<Shared>) -> Result<()> {
+    loop {
+        let next = queue.lock().unwrap().recv();
+        let Ok((path, mut node)) = next else { return Ok(()) };
+        match chunk_file(&path, &shared) {
+            Ok(chunks) => {
+                node.chunks = chunks;
+                shared.send(Msg::Node { node, unchanged: false })?;
+            }
+            Err(err) => shared.send(Msg::Error(format!("{}: {err:#}", path.display())))?,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn owner_of(md: &std::fs::Metadata) -> (Option<u32>, Option<u32>) {
+    use std::os::unix::fs::MetadataExt;
+    (Some(md.uid()), Some(md.gid()))
+}
+
+#[cfg(not(unix))]
+fn owner_of(_md: &std::fs::Metadata) -> (Option<u32>, Option<u32>) {
+    (None, None)
+}
+
+fn walk(
+    sources: Vec<PathBuf>,
+    excludes: GlobSet,
+    one_file_system: bool,
+    parent: HashMap<String, Node>,
+    shared: &Shared,
+    work: &std_mpsc::SyncSender<(PathBuf, Node)>,
+) -> Result<()> {
+    let mut seen: HashSet<String> = HashSet::new();
+    for src in sources {
+        let walker = WalkDir::new(&src)
+            .follow_links(false)
+            .same_file_system(one_file_system)
+            .into_iter()
+            .filter_entry(|e| !is_excluded(&excludes, e.path()));
+        for entry in walker {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    shared.send(Msg::Error(format!("scan error: {err}")))?;
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let rel = repo_path(path);
+            if !seen.insert(rel.clone()) {
+                continue; // overlapping sources
+            }
+            let md = match entry.metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    shared.send(Msg::Error(format!("{}: {err}", path.display())))?;
+                    continue;
+                }
+            };
+            let (mtime, mtime_nsec) = mtime_of(&md);
+            let (uid, gid) = owner_of(&md);
+            let mut node = Node {
+                path: rel,
+                kind: NodeKind::File,
+                size: 0,
+                mode: mode_of(&md),
+                mtime,
+                mtime_nsec,
+                uid,
+                gid,
+                chunks: Vec::new(),
+                link_target: None,
+            };
+            let ft = md.file_type();
+            if ft.is_dir() {
+                node.kind = NodeKind::Dir;
+                shared.send(Msg::Node { node, unchanged: false })?;
+            } else if ft.is_symlink() {
+                node.kind = NodeKind::Symlink;
+                node.link_target = std::fs::read_link(path)
+                    .ok()
+                    .map(|t| t.to_string_lossy().into_owned());
+                shared.send(Msg::Node { node, unchanged: false })?;
+            } else if ft.is_file() {
+                node.size = md.len();
+                if let Some(prev) = parent.get(&node.path) {
+                    if prev.same_metadata(&node) && prev.chunks.iter().all(|c| shared.have_chunk(c)) {
+                        node.chunks = prev.chunks.clone();
+                        shared.send(Msg::Node { node, unchanged: true })?;
+                        continue;
+                    }
+                }
+                work.send((path.to_path_buf(), node))
+                    .map_err(|_| anyhow!("backup aborted"))?;
+            }
+            // Sockets, FIFOs and device nodes are skipped.
+        }
+    }
+    Ok(())
+}
+
+fn chunk_file(path: &Path, shared: &Shared) -> Result<Vec<String>> {
+    let params = &shared.chunker;
+    let file = std::fs::File::open(path)?;
+    let cdc = fastcdc::v2020::StreamCDC::new(file, params.min, params.avg, params.max);
+    let mut ids = Vec::new();
+    for chunk in cdc {
+        let chunk = chunk.map_err(|e| anyhow!("read error: {e}"))?;
+        let id = shared.keys.chunk_id(&chunk.data);
+        let is_new =
+            !shared.known.contains(&id) && shared.uploaded.lock().unwrap().insert(id.clone());
+        if is_new {
+            let sealed = shared.keys.seal(&chunk.data)?;
+            shared.send(Msg::Upload {
+                id: id.clone(),
+                raw_len: chunk.length as u64,
+                sealed,
+            })?;
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}

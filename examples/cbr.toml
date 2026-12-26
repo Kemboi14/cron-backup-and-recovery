@@ -1,0 +1,131 @@
+# Cron Backup and Recovery (cbr) example configuration.
+# Copy to ~/.config/cbr/cbr.toml (or /etc/cbr/cbr.toml for system-wide backups).
+# Option values may use ${ENV_VAR} to keep secrets out of this file.
+
+[general]
+state_dir = "/var/lib/cbr"          # job history lives here
+concurrency = 8                     # parallel uploads/downloads
+# webhook_url = "https://hooks.example.com/cbr"   # JSON POST after each job
+
+# Web dashboard, served by `cbr daemon` (job status, history, snapshots, run now).
+[web]
+listen = "127.0.0.1:8484"
+# token = "${CBR_WEB_TOKEN}"        # required to listen on a non-loopback address
+
+# --------------------------------------------------------------------------
+# Repositories: where backups are stored
+# --------------------------------------------------------------------------
+
+# Local disk / NAS / USB drive
+[repositories.local]
+backend = "fs"
+password_env = "CBR_LOCAL_PASSWORD"
+[repositories.local.options]
+root = "/mnt/backup/cbr"
+
+# Amazon S3
+[repositories.s3]
+backend = "s3"
+password_file = "/etc/cbr/s3.pass"
+[repositories.s3.options]
+bucket = "my-company-backups"
+region = "eu-west-1"
+root = "/cbr"
+access_key_id = "${AWS_ACCESS_KEY_ID}"
+secret_access_key = "${AWS_SECRET_ACCESS_KEY}"
+
+# MinIO / Wasabi / Cloudflare R2 / Ceph / any S3-compatible storage
+[repositories.minio]
+backend = "s3"
+password_env = "CBR_MINIO_PASSWORD"
+[repositories.minio.options]
+bucket = "backups"
+endpoint = "https://minio.example.com:9000"
+region = "us-east-1"
+access_key_id = "${MINIO_ACCESS_KEY}"
+secret_access_key = "${MINIO_SECRET_KEY}"
+
+# Azure Blob Storage
+[repositories.azure]
+backend = "azblob"
+password_env = "CBR_AZURE_PASSWORD"
+[repositories.azure.options]
+container = "backups"
+endpoint = "https://myaccount.blob.core.windows.net"
+account_name = "myaccount"
+account_key = "${AZURE_STORAGE_KEY}"
+
+# Google Cloud Storage
+[repositories.gcs]
+backend = "gcs"
+password_env = "CBR_GCS_PASSWORD"
+[repositories.gcs.options]
+bucket = "my-backups"
+credential_path = "/etc/cbr/gcs-service-account.json"
+
+# Backblaze B2
+[repositories.b2]
+backend = "b2"
+password_env = "CBR_B2_PASSWORD"
+[repositories.b2.options]
+bucket = "my-backups"
+bucket_id = "${B2_BUCKET_ID}"
+application_key_id = "${B2_KEY_ID}"
+application_key = "${B2_KEY}"
+
+# SFTP server
+[repositories.sftp]
+backend = "sftp"
+password_env = "CBR_SFTP_PASSWORD"
+[repositories.sftp.options]
+endpoint = "ssh://backup@backup.example.com:22"
+root = "/srv/backups/cbr"
+key = "/root/.ssh/id_ed25519"
+
+# WebDAV (Nextcloud, ownCloud, Synology ...)
+[repositories.nextcloud]
+backend = "webdav"
+password_env = "CBR_DAV_PASSWORD"
+[repositories.nextcloud.options]
+endpoint = "https://cloud.example.com/remote.php/dav/files/alice"
+root = "/backups"
+username = "alice"
+password = "${NEXTCLOUD_APP_PASSWORD}"
+
+# --------------------------------------------------------------------------
+# Jobs: what to back up, where and when
+# --------------------------------------------------------------------------
+
+[jobs.home]
+repository = "local"
+sources = ["/home"]
+schedule = "0 2 * * *"              # every day at 02:00 (standard 5-field cron)
+exclude = ["*.tmp", "**/.cache", "**/node_modules", "**/target"]
+tags = ["daily"]
+copy_to = ["s3"]                    # 3-2-1: replicate to offsite storage
+prune = true                        # reclaim space after retention
+[jobs.home.retention]
+keep_last = 3
+keep_daily = 7
+keep_weekly = 4
+keep_monthly = 12
+keep_yearly = 2
+
+[jobs.etc]
+repository = "local"
+sources = ["/etc"]
+schedule = "0 */6 * * *"            # every 6 hours
+one_file_system = true
+[jobs.etc.retention]
+keep_hourly = 24
+keep_daily = 30
+
+[jobs.database]
+repository = "minio"
+sources = ["/var/backups/postgres"]
+schedule = "30 1 * * MON-FRI"       # weekdays at 01:30
+pre_command = "pg_dumpall -U postgres > /var/backups/postgres/all.sql"
+post_command = "echo \"job $CBR_JOB finished: $CBR_STATUS ($CBR_SNAPSHOT)\" | logger -t cbr"
+[jobs.database.retention]
+keep_daily = 14
+keep_monthly = 6
