@@ -111,7 +111,7 @@ fn pid_scope() -> Option<String> {
 }
 
 #[cfg(unix)]
-fn process_exists(pid: u32) -> bool {
+pub(crate) fn process_exists(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else { return true };
     // SAFETY: signal 0 only checks for existence; nothing is delivered.
     let rc = unsafe { libc::kill(pid, 0) };
@@ -119,7 +119,7 @@ fn process_exists(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-fn process_exists(_pid: u32) -> bool {
+pub(crate) fn process_exists(_pid: u32) -> bool {
     true
 }
 

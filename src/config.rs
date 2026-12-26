@@ -83,7 +83,7 @@ fn default_state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("CBR_STATE_DIR") {
         return PathBuf::from(dir);
     }
-    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
+    if let Some(dir) = crate::ssh::original_state_home() {
         return PathBuf::from(dir).join("cbr");
     }
     if let Ok(home) = std::env::var("HOME") {

@@ -7,7 +7,7 @@ use cron_backup_recovery::model::{NodeKind, Tree};
 use cron_backup_recovery::repo::Repo;
 use cron_backup_recovery::restore::{restore, RestoreOptions};
 use cron_backup_recovery::scheduler::{self, Status};
-use cron_backup_recovery::{copy, maintenance, open_repo, storage};
+use cron_backup_recovery::{copy, maintenance, open_repo, ssh, storage};
 use humansize::{format_size, BINARY};
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -323,12 +323,11 @@ fn print_check(report: &maintenance::CheckReport) {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
     let filter = match cli.verbose {
-        0 => "info,opendal=warn,reqwest=warn,hyper=warn",
-        1 => "debug,opendal=info,reqwest=info,hyper=info,rustls=info",
+        0 => "info,opendal=warn,reqwest=warn,hyper=warn,openssh=warn,openssh_sftp_client=warn",
+        1 => "debug,opendal=info,reqwest=info,hyper=info,rustls=info,openssh=info,openssh_sftp_client=info",
         _ => "trace",
     };
     tracing_subscriber::fmt()
@@ -340,21 +339,40 @@ async fn main() {
         .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .init();
-    match real_main(cli).await {
-        Ok(code) => std::process::exit(code),
+    let code = match start(cli) {
+        Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
-            std::process::exit(1);
+            1
         }
-    }
+    };
+    ssh::close_all();
+    std::process::exit(code);
 }
 
-async fn real_main(cli: Cli) -> Result<i32> {
+fn start(cli: Cli) -> Result<i32> {
     if let Command::Completions { shell } = cli.command {
         clap_complete::generate(shell, &mut <Cli as clap::CommandFactory>::command(), "cbr", &mut std::io::stdout());
         return Ok(0);
     }
     let config = load_config(cli.config.as_ref())?;
+    let uses_sftp = config.repositories.values().any(storage::is_sftp);
+    if uses_sftp {
+        ssh::prepare(); // changes the environment: no threads may exist yet
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    if uses_sftp && !matches!(cli.command, Command::Daemon { .. }) {
+        runtime.spawn(async {
+            // The daemon handles signals itself; everything else ends right away.
+            scheduler::shutdown_signal().await;
+            ssh::close_all();
+            std::process::exit(130);
+        });
+    }
+    runtime.block_on(real_main(cli, config))
+}
+
+async fn real_main(cli: Cli, config: Config) -> Result<i32> {
     match cli.command {
         Command::Init { repo, no_encryption } => {
             let rc = config.repository(&repo.repo)?;

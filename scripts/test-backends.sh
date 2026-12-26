@@ -11,6 +11,7 @@ PIDS=()
 cleanup() {
   [ ${#PIDS[@]} -eq 0 ] || kill -9 "${PIDS[@]}" 2>/dev/null # test data only: no need to wait for them
   wait 2>/dev/null
+  pkill -f -- "UserKnownHostsFile=$T/known_hosts" 2>/dev/null
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -121,4 +122,8 @@ for name in "${NAMES[@]}"; do
   TESTS+=($!)
 done
 wait "${TESTS[@]}"
+if [ -e "$T/known_hosts" ] && pgrep -f -- "UserKnownHostsFile=$T/known_hosts" >/dev/null; then
+  echo "FAILED  ssh connections were left open"
+  touch "$T/failed"
+fi
 [ ! -e "$T/failed" ]

@@ -13,6 +13,7 @@ pub mod repo;
 pub mod restore;
 pub mod retention;
 pub mod scheduler;
+pub mod ssh;
 pub mod storage;
 pub mod web;
 

@@ -70,6 +70,11 @@ pub fn check_config(cfg: &RepoConfig) -> Result<()> {
     Operator::via_iter(scheme, options).map(|_| ()).context("invalid backend options")
 }
 
+/// Whether a repository uses the `sftp` backend.
+pub fn is_sftp(cfg: &RepoConfig) -> bool {
+    canonical_scheme(&cfg.backend.to_lowercase()) == "sftp"
+}
+
 /// Build a storage operator from a repository configuration.
 pub fn build_operator(cfg: &RepoConfig) -> Result<Operator> {
     let lower = cfg.backend.to_lowercase();

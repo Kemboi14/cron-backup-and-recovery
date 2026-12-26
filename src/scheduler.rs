@@ -172,6 +172,7 @@ async fn run_hook(cmd: &str, envs: &[(&str, String)], timeout: Option<Duration>)
         c.arg("/C").arg(cmd);
         c
     };
+    crate::ssh::restore_env(&mut command);
     command.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     for (k, v) in envs {
         command.env(k, v);
@@ -692,7 +693,8 @@ impl JobRunner {
     }
 }
 
-async fn shutdown_signal() {
+/// Completes on Ctrl-C or SIGTERM.
+pub async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
