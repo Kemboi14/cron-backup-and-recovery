@@ -20,7 +20,8 @@ pub async fn forget(
         .list_snapshots()
         .await?
         .into_iter()
-        .filter(|s| job.is_none_or(|j| s.job == j))
+        // Log backups depend on each other: only SAP HANA itself may decide to delete them.
+        .filter(|s| job.map_or(!s.job.starts_with(crate::backint::JOB_PREFIX), |j| s.job == j))
         .collect();
     let decisions = retention::apply(&snaps, policy);
     if !dry_run {

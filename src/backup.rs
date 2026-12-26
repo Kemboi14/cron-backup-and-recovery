@@ -7,6 +7,7 @@
 
 use crate::crypto::Keys;
 use crate::database::{self, DatabaseConfig};
+use crate::image::{DiskConfig, MachineConfig};
 use crate::meta::{encode_name, read_xattrs};
 use crate::model::{Node, NodeKind, Snapshot, SnapshotStats, Tree};
 use crate::repo::{hostname, ChunkerParams, LockGuard, Repo};
@@ -32,11 +33,64 @@ pub struct BackupOptions {
     pub exclude: Vec<String>,
     pub tags: Vec<String>,
     pub one_file_system: bool,
-    pub databases: Vec<DatabaseConfig>,
+    pub extras: Vec<Extra>,
     /// Windows: read from a shadow copy.
     pub vss: bool,
     /// Updated while the backup runs, for live display.
     pub progress: Option<Arc<Progress>>,
+}
+
+/// Something to back up that is not a file or folder.
+#[derive(Debug, Clone)]
+pub enum Extra {
+    Database(Box<DatabaseConfig>),
+    Disk(DiskConfig),
+    Machine(MachineConfig),
+    /// Read a file or pipe once, from start to end.
+    Stream { path: String, from: PathBuf },
+}
+
+impl Extra {
+    /// Name for people.
+    pub fn label(&self) -> String {
+        match self {
+            Extra::Database(d) => d.label(),
+            Extra::Disk(d) => d.label(),
+            Extra::Machine(m) => m.label(),
+            Extra::Stream { from, .. } => from.display().to_string(),
+        }
+    }
+
+    /// Path in the snapshot.
+    pub fn repo_path(&self) -> String {
+        match self {
+            Extra::Database(d) => d.repo_path(),
+            Extra::Disk(d) => d.repo_path(),
+            Extra::Machine(m) => m.repo_path(),
+            Extra::Stream { path, .. } => path.clone(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Extra::Database(d) => d.validate(),
+            Extra::Disk(d) => d.validate(),
+            Extra::Machine(m) => m.validate(),
+            Extra::Stream { .. } => Ok(()),
+        }
+    }
+
+    fn dump(&self, store: database::Store<'_>) -> Result<()> {
+        match self {
+            Extra::Database(d) => database::dump(d, store),
+            Extra::Disk(d) => d.dump(store),
+            Extra::Machine(m) => m.dump(store),
+            Extra::Stream { path, from } => {
+                let mut file = std::fs::File::open(from).with_context(|| format!("opening {}", from.display()))?;
+                store(path, &mut file).map(|_| ())
+            }
+        }
+    }
 }
 
 /// Live counters of a running backup.
@@ -150,8 +204,8 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
     }
     let host = hostname();
 
-    // Parent snapshot = latest snapshot of the same job on this host.
-    let snapshots = repo.list_snapshots().await?;
+    // Parent snapshot = latest snapshot of the same job on this host. Only files need it.
+    let snapshots = if sources.is_empty() { Vec::new() } else { repo.list_snapshots().await? };
     let parent = snapshots
         .iter()
         .rev()
@@ -174,7 +228,7 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
     };
     if let Some(p) = &parent {
         info!("incremental backup, parent snapshot {}", p.short_id());
-    } else {
+    } else if !sources.is_empty() {
         info!("full backup (no previous snapshot for job '{}')", opts.job);
     }
 
@@ -197,11 +251,11 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
     debug!("using {workers} chunking threads");
     let one_fs = opts.one_file_system;
     let scan_sources = sources.clone();
-    let databases = opts.databases.clone();
+    let extras = opts.extras.clone();
     let vss = opts.vss;
     let producer = tokio::task::spawn_blocking(move || {
         // First, so that a database that cannot be backed up fails the job early.
-        let dumps = dump_databases(&databases, &shared)?;
+        let dumps = dump_extras(&extras, &shared)?;
         let (sources, _shadow) = read_from(scan_sources, vss)?;
         scan(sources, dumps, excludes, one_fs, parent_files, shared, workers)
     });
@@ -258,7 +312,7 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
         paths: sources
             .iter()
             .map(|p| p.display().to_string())
-            .chain(opts.databases.iter().map(DatabaseConfig::label))
+            .chain(opts.extras.iter().map(Extra::label))
             .collect(),
         tags: opts.tags.clone(),
         parent: parent.map(|p| p.id),
@@ -324,11 +378,11 @@ fn read_from(paths: Vec<PathBuf>, vss: bool) -> Result<(Vec<Source>, Shadow)> {
     Ok((sources, Shadow::default()))
 }
 
-/// Stream database dumps into the repository; returns their paths in the snapshot.
-fn dump_databases(databases: &[DatabaseConfig], shared: &Shared) -> Result<HashSet<String>> {
+/// Stream databases and images into the repository; returns their paths in the snapshot.
+fn dump_extras(extras: &[Extra], shared: &Shared) -> Result<HashSet<String>> {
     let mut paths = HashSet::new();
-    for db in databases {
-        database::dump(db, &mut |path, reader| {
+    for extra in extras {
+        extra.dump(&mut |path, reader| {
             let (chunks, size) = chunk_reader(reader, shared)?;
             let now = Utc::now();
             paths.insert(path.to_string());
@@ -456,7 +510,7 @@ fn walk(
             let path = entry.path();
             let (rel, raw_path) = repo_path(&src.original(path));
             if dumps.contains(&rel) {
-                shared.send(Msg::Error(format!("{}: a database dump has the same path", path.display())))?;
+                shared.send(Msg::Error(format!("{}: a database or image has the same path", path.display())))?;
                 continue;
             }
             if !seen.insert(rel.clone()) {

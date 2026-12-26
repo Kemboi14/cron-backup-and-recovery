@@ -340,7 +340,7 @@ async fn overview(State(st): State<AppState>) -> Response {
                     .sources
                     .iter()
                     .map(|p| p.display().to_string())
-                    .chain(job.databases.iter().map(|d| d.label()))
+                    .chain(job.extras().iter().map(|e| e.label()))
                     .collect(),
                 copy_to: &job.copy_to,
                 running_since: active.map(|r| r.since),

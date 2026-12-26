@@ -9,7 +9,7 @@ use futures::{StreamExt, TryStreamExt};
 use globset::GlobSet;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tracing::{debug, warn};
 
 #[derive(Debug, Clone, Default)]
@@ -209,9 +209,15 @@ async fn write_file(repo: &Repo, node: &Node, tmp: &Path, dest: &Path) -> Result
         .buffered(4);
     while let Some(data) = chunks.next().await {
         let data = data?;
-        file.write_all(&data).await?;
+        // Leave holes for empty areas of disk images.
+        if data.len() >= 4096 && data.iter().all(|b| *b == 0) {
+            file.seek(std::io::SeekFrom::Current(data.len() as i64)).await?;
+        } else {
+            file.write_all(&data).await?;
+        }
         written += data.len() as u64;
     }
+    file.set_len(written).await?; // a hole at the end
     file.flush().await?;
     let std_file = file.into_std().await;
     std_file.sync_all()?;

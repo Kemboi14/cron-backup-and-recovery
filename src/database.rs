@@ -99,6 +99,9 @@ pub struct DatabaseConfig {
     pub run_as: Option<String>,
 }
 
+/// Saves content under a path in the snapshot; returns its size.
+pub type Store<'a> = &'a mut dyn FnMut(&str, &mut dyn Read) -> Result<u64>;
+
 /// What to run and where its backup appears.
 struct Plan {
     argv: Vec<OsString>,
@@ -471,11 +474,11 @@ fn sql_error(lines: &[String]) -> bool {
 /// Back up one database. `store` gets the snapshot path and content of each file and
 /// returns its size.
 /// An error means that what was stored so far is not usable.
-pub fn dump(db: &DatabaseConfig, store: &mut dyn FnMut(&str, &mut dyn Read) -> Result<u64>) -> Result<()> {
+pub fn dump(db: &DatabaseConfig, store: Store<'_>) -> Result<()> {
     dump_inner(db, store).with_context(|| format!("backing up {}", db.label()))
 }
 
-fn dump_inner(db: &DatabaseConfig, store: &mut dyn FnMut(&str, &mut dyn Read) -> Result<u64>) -> Result<()> {
+fn dump_inner(db: &DatabaseConfig, store: Store<'_>) -> Result<()> {
     let plan = db.plan()?;
     let tool = plan.argv[0].to_string_lossy().into_owned();
     info!("backing up {}", db.label());
@@ -487,7 +490,6 @@ fn dump_inner(db: &DatabaseConfig, store: &mut dyn FnMut(&str, &mut dyn Read) ->
             c
         }
     };
-    crate::ssh::restore_env(&mut command);
     command.envs(plan.env.iter().map(|(k, v)| (k, v)));
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = Running(command.spawn().with_context(|| {

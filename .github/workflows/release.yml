@@ -1,0 +1,56 @@
+# Push a tag such as v0.6.0 to build and publish a release.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # The oldest available runners, so that the programs also run on older systems.
+          - { os: ubuntu-22.04, name: linux-x64 }
+          - { os: ubuntu-22.04-arm, name: linux-arm64 }
+          - { os: windows-latest, name: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag is the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Pack
+        run: |
+          dir="cbr-$GITHUB_REF_NAME-${{ matrix.name }}"
+          mkdir "$dir"
+          cp README.md LICENSE examples/cbr.toml "$dir/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/cbr.exe deploy/install-windows.ps1 "$dir/"
+            7z a "$dir.zip" "$dir"
+          else
+            cp target/release/cbr deploy/install-linux.sh deploy/cbr.service "$dir/"
+            tar czf "$dir.tar.gz" "$dir"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            cbr-*.zip
+            cbr-*.tar.gz
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum cbr-* > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" cbr-* SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "cbr $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -24,15 +24,19 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 | **Backup copy (3-2-1)** | Replicate a job's snapshots to an offsite repository. The copy can use a different backend and password, and only missing data is sent. |
 | **Restore** | Restore a whole snapshot, or matching paths only, to the original location or anywhere else. Restores are atomic per file, keep permissions, ownership (when run as root), ACLs, extended attributes, mtimes, symlinks and names in any encoding, and skip files that are already up to date. |
 | **Verification** | `cbr check` finds missing data. `--read-data` downloads and verifies every chunk, so corruption or tampering is reported. `--repair` lets the next backup replace damaged chunks. The daemon can do this on a schedule and show the result in the dashboard. |
-| **Job pipeline** | Pre/post hooks (e.g. database dumps), job history, JSON webhook notifications, Prometheus metrics, exit codes for monitoring. |
+| **Databases, disks, machines** | SAP HANA, PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Redis, SQLite, whole disks, and KVM virtual machines while they run. |
+| **Job pipeline** | Pre/post hooks, job history, JSON webhook notifications, Prometheus metrics, exit codes for monitoring. |
 
 ## Install
 
 ```sh
 cargo build --release
-sudo install -m 755 target/release/cbr /usr/local/bin/cbr
+sudo deploy/install-linux.sh             # program, systemd service and a first config file
 cbr completions bash | sudo tee /usr/share/bash-completion/completions/cbr >/dev/null   # optional
 ```
+
+For Windows see [below](#windows). Pushing a version tag such as `v0.6.0` to GitHub builds a release
+with programs for Linux (x64, ARM) and Windows.
 
 ## Quick start (no config file)
 
@@ -235,8 +239,53 @@ stores it and then deletes its own files there. To recover, restore the files fr
 snapshot and use SAP HANA cockpit or `RECOVER DATA … USING FILE` with their common prefix.
 Schedule the job more often if you need newer log backups off the server.
 
-This uses backups to files. It is not an SAP-certified Backint agent. **Try a backup and a
-recovery on a test system first**: this has been tested only with a stand-in for `hdbsql`.
+This uses backups to files. **Try a backup and a recovery on a test system first**: this has
+been tested only with a stand-in for `hdbsql`.
+
+**Backint (experimental).** HANA can also hand its data and log backups straight to `cbr`,
+without a staging folder:
+
+1. Make a config file that `hdbadm` can read, with the repository and
+   `[backint]` / `repository = "nas"`. Give it the password with `password_file`.
+2. Link the program: `ln -s /usr/local/bin/cbr /usr/sap/HDB/SYS/global/hdb/opt/hdbbackint`
+3. Set `data_backup_parameter_file` and `log_backup_parameter_file` in the `[backup]` section
+   of `global.ini` to that config file, and `log_backup_using_backint = true`.
+
+SAP certifies Backint programs; `cbr` is **not certified** and has never run with a real HANA.
+SAP does not publish the interface, so it was written after Google's open source agent and
+tested with simulated calls. Do not use it for a system you depend on. Retention policies skip
+these snapshots: delete old backups in HANA, then run `cbr prune` to free the space. A `prune`
+or `check --repair` makes HANA's log backups wait until it ends.
+
+### Disks and virtual machines
+
+```toml
+[jobs.images]
+repository = "nas"
+schedule = "0 3 * * SUN"
+
+[[jobs.images.disks]]                   # Linux only; needs root
+path = "/dev/vg0/root"                  # disk, partition, logical volume or image file
+lvm_snapshot = "5G"                     # LVM: read a snapshot, with this much room for changes
+
+[[jobs.images.machines]]                # KVM/QEMU machines managed by libvirt
+name = "web01"
+staging_dir = "/var/lib/libvirt/cbr"    # room for all disks of the machine
+freeze = true                           # clean file systems; needs the QEMU guest agent
+```
+
+* The whole disk is read each time, but only changed data is uploaded.
+* A mounted disk is refused unless `lvm_snapshot` or `allow_mounted = true` is set.
+* Machines keep running while they are backed up; all disks show the same moment. One that is
+  shut off is copied too, and cannot be started meanwhile.
+* Restore a disk with
+  `cbr cat -r nas latest disks/root.img --job images > /dev/NEW_DISK` (this overwrites the
+  target) from a rescue system.
+* For a machine, restore `machines/web01/**`. Convert each image to the format its
+  `machine.xml` names, e.g. `qemu-img convert -O qcow2 vda.img web01.qcow2`, put it at the path
+  given there, and run `virsh define machine.xml`.
+* Tested with a real virtual machine and with image files. LVM snapshots and `freeze` are
+  tested only with stand-ins or not at all. VMware and Hyper-V are not supported.
 
 ### Windows
 
@@ -256,7 +305,8 @@ This installs a background task that starts with Windows. The config is
   links are kept. Alternate data streams and NTFS encryption are not.
 * `C:\Users\anna` appears in a snapshot as `C/Users/anna`. `--target /` restores to the
   original drives. Exclude patterns use forward slashes: `"**/AppData/Local/Temp/**"`.
-* The SFTP backend is not available. `cbr` backs up files, not a bootable system image.
+* SFTP storage works with the OpenSSH client that comes with Windows.
+* `cbr` backs up files on Windows, not a bootable system image.
 
 ### Web dashboard
 
@@ -365,13 +415,13 @@ Locks are renewed while an operation runs. A lock counts as stale once its proce
 
 ## Limitations
 
-* No image-level backup of whole disks or virtual machines. Databases are backed up in full
-  each time; only changed data is uploaded.
+* Databases, disks and machines are read in full each time; only changed data is uploaded.
 * Hard links are restored as separate files, and sparse files are filled in. Restoring
   ownership, and some attributes, needs root. SELinux labels are not stored.
 * A job never runs twice at the same time on one machine, as long as the daemon and
   `cbr run` use the same `state_dir`.
-* The `sftp` backend runs the system `ssh` client and is not available on Windows.
+* The `sftp` backend runs the system `ssh` program, so keys, agents and `~/.ssh/config` work.
+  Passwords do not. `ssh_args` adds options, e.g. `"-J jumphost"`.
 * An FTP server can keep a truncated chunk if the connection breaks at the wrong moment.
   Prefer SFTP, or verify all data regularly (`check_data_percent = 100`).
 * Locks are advisory files, and need a backend that lists new files immediately. Do not
@@ -384,6 +434,7 @@ Locks are renewed while an operation runs. A lock counts as stale once its proce
 cargo test                    # unit, end-to-end, damage/recovery and web API tests
 cargo clippy --all-targets
 scripts/test-databases.sh     # real database servers, if installed
+scripts/test-machine.sh       # a real virtual machine, with libvirt and QEMU
 scripts/test-backends.sh      # full lifecycle on real S3, SFTP, WebDAV and FTP servers
 ```
 

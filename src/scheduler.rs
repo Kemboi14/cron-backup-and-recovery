@@ -157,9 +157,7 @@ impl JobRun {
 }
 
 async fn run_hook(cmd: &str, envs: &[(&str, String)], timeout: Option<Duration>) -> Result<()> {
-    let mut command = crate::database::shell_command(cmd);
-    crate::ssh::restore_env(&mut command);
-    let mut command = tokio::process::Command::from(command);
+    let mut command = tokio::process::Command::from(crate::database::shell_command(cmd));
     #[cfg(unix)]
     if timeout.is_some() {
         command.process_group(0); // so that everything the command started can be stopped
@@ -444,7 +442,7 @@ async fn run_steps(
             exclude: job.exclude.clone(),
             tags: job.tags.clone(),
             one_file_system: job.one_file_system,
-            databases: job.databases.clone(),
+            extras: job.extras(),
             vss: job.vss,
             progress: Some(progress.backup.clone()),
         },

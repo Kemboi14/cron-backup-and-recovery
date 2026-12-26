@@ -1,13 +1,14 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use clap::{Args, Parser, Subcommand};
+use cron_backup_recovery::backint::{self, BackintArgs};
 use cron_backup_recovery::backup::{backup, BackupOptions};
 use cron_backup_recovery::config::{Config, Retention};
 use cron_backup_recovery::model::{NodeKind, Tree};
 use cron_backup_recovery::repo::Repo;
 use cron_backup_recovery::restore::{restore, RestoreOptions};
 use cron_backup_recovery::scheduler::{self, Status};
-use cron_backup_recovery::{copy, maintenance, open_repo, ssh, storage};
+use cron_backup_recovery::{copy, maintenance, open_repo, storage};
 use futures::StreamExt;
 use humansize::{format_size, BINARY};
 use std::collections::HashMap;
@@ -341,11 +342,27 @@ fn print_check(report: &maintenance::CheckReport) {
     }
 }
 
+/// SAP HANA calls cbr through a link named `hdbbackint`. `cbr backint` does the same.
+fn backint_args() -> Option<BackintArgs> {
+    let args: Vec<_> = std::env::args_os().collect();
+    let linked = std::path::Path::new(args.first()?).file_stem()? == "hdbbackint";
+    if linked {
+        return Some(BackintArgs::parse_from(args));
+    }
+    (args.get(1)? == "backint").then(|| BackintArgs::parse_from(&args[1..]))
+}
+
+fn run_backint(args: &BackintArgs) -> Result<i32> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    Ok(if runtime.block_on(backint::run(args))? { 0 } else { 1 })
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let backint = backint_args();
+    let cli = if backint.is_some() { Cli { config: None, verbose: 0, command: Command::Backends } } else { Cli::parse() };
     let filter = match cli.verbose {
-        0 => "info,opendal=warn,reqwest=warn,hyper=warn,openssh=warn,openssh_sftp_client=warn",
-        1 => "debug,opendal=info,reqwest=info,hyper=info,rustls=info,openssh=info,openssh_sftp_client=info",
+        0 => "info,opendal=warn,reqwest=warn,hyper=warn,openssh_sftp_client=warn",
+        1 => "debug,opendal=info,reqwest=info,hyper=info,rustls=info,openssh_sftp_client=info",
         _ => "trace",
     };
     tracing_subscriber::fmt()
@@ -357,14 +374,13 @@ fn main() {
         .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .init();
-    let code = match start(cli) {
+    let code = match backint.map_or_else(|| start(cli), |args| run_backint(&args)) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
             1
         }
     };
-    ssh::close_all();
     std::process::exit(code);
 }
 
@@ -374,19 +390,7 @@ fn start(cli: Cli) -> Result<i32> {
         return Ok(0);
     }
     let config = load_config(cli.config.as_ref())?;
-    let uses_sftp = config.repositories.values().any(storage::is_sftp);
-    if uses_sftp {
-        ssh::prepare(); // changes the environment: no threads may exist yet
-    }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    if uses_sftp && !matches!(cli.command, Command::Daemon { .. }) {
-        runtime.spawn(async {
-            // The daemon handles signals itself; everything else ends right away.
-            scheduler::shutdown_signal().await;
-            ssh::close_all();
-            std::process::exit(130);
-        });
-    }
     runtime.block_on(real_main(cli, config))
 }
 
@@ -471,7 +475,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             let r = open_repo(&config, &repo.repo, true).await?;
             let snap = backup(
                 &r,
-                &BackupOptions { job, sources: paths, exclude, tags: tag, one_file_system, vss, databases: Vec::new(), progress: None },
+                &BackupOptions { job, sources: paths, exclude, tags: tag, one_file_system, vss, extras: Vec::new(), progress: None },
             )
             .await?;
             let st = &snap.stats;
@@ -807,7 +811,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                     job.sources
                         .iter()
                         .map(|p| p.display().to_string())
-                        .chain(job.databases.iter().map(|d| d.label()))
+                        .chain(job.extras().iter().map(|e| e.label()))
                         .collect::<Vec<_>>()
                         .join(", ")
                 );

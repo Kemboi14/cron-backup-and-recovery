@@ -1,6 +1,8 @@
 //! Configuration file handling (TOML).
 
+use crate::backup::Extra;
 use crate::database::DatabaseConfig;
+use crate::image::{DiskConfig, MachineConfig};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,6 +19,23 @@ pub struct Config {
     pub jobs: BTreeMap<String, JobConfig>,
     #[serde(default)]
     pub web: WebConfig,
+    pub backint: Option<BackintConfig>,
+}
+
+/// Used when SAP HANA calls cbr through its Backint interface.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct BackintConfig {
+    pub repository: String,
+}
+
+impl JobConfig {
+    /// Everything in the job that is not a file or folder.
+    pub fn extras(&self) -> Vec<Extra> {
+        let databases = self.databases.iter().map(|d| Extra::Database(Box::new(d.clone())));
+        let disks = self.disks.iter().cloned().map(Extra::Disk);
+        databases.chain(disks).chain(self.machines.iter().cloned().map(Extra::Machine)).collect()
+    }
 }
 
 /// Web dashboard served by `cbr daemon`.
@@ -84,7 +103,7 @@ fn default_state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("CBR_STATE_DIR") {
         return PathBuf::from(dir);
     }
-    if let Some(dir) = crate::ssh::original_state_home() {
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(dir).join("cbr");
     }
     if cfg!(windows) {
@@ -131,6 +150,12 @@ pub struct JobConfig {
     /// Databases to back up with their own tools.
     #[serde(default)]
     pub databases: Vec<DatabaseConfig>,
+    /// Images of whole disks.
+    #[serde(default)]
+    pub disks: Vec<DiskConfig>,
+    /// Virtual machines managed by libvirt.
+    #[serde(default)]
+    pub machines: Vec<MachineConfig>,
     /// Cron expression, e.g. "0 2 * * *" (5 fields), "0 0 2 * * *" (6 fields) or "@daily".
     pub schedule: Option<String>,
     #[serde(default)]
@@ -231,7 +256,15 @@ impl Config {
                 bail!("repository '{name}': check_data_percent must be between 0 and 100");
             }
         }
+        if let Some(b) = &self.backint {
+            if !self.repositories.contains_key(&b.repository) {
+                bail!("[backint] references unknown repository '{}'", b.repository);
+            }
+        }
         for (name, job) in &self.jobs {
+            if name.starts_with(crate::backint::JOB_PREFIX) {
+                bail!("job name '{name}' is reserved for SAP HANA");
+            }
             if name.starts_with(crate::scheduler::CHECK_PREFIX) {
                 bail!("job name '{name}' is reserved for repository checks");
             }
@@ -246,14 +279,14 @@ impl Config {
                     bail!("job '{name}' cannot copy to its own repository");
                 }
             }
-            if job.sources.is_empty() && job.databases.is_empty() {
-                bail!("job '{name}' has no sources and no databases");
+            if job.sources.is_empty() && job.extras().is_empty() {
+                bail!("job '{name}' has no sources, databases, disks or machines");
             }
             let mut dumps = std::collections::HashSet::new();
-            for db in &job.databases {
-                db.validate().with_context(|| format!("job '{name}'"))?;
-                if !dumps.insert(db.repo_path()) {
-                    bail!("job '{name}' has two databases called '{}'; give them different names", db.label());
+            for extra in job.extras() {
+                extra.validate().with_context(|| format!("job '{name}'"))?;
+                if !dumps.insert(extra.repo_path()) {
+                    bail!("job '{name}' backs up '{}' twice; give them different names", extra.label());
                 }
             }
             if job.vss && !cfg!(windows) {

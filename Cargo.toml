@@ -1,6 +1,6 @@
 [package]
 name = "cron-backup-recovery"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Cron Backup and Recovery (cbr): scheduled, deduplicated, encrypted backups to S3 and many other storage backends"
 license = "Apache-2.0"
@@ -64,12 +64,12 @@ gethostname = "0.5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 rpassword = "7"
+# SFTP protocol; the connection itself is made by the system `ssh` program.
+openssh-sftp-client = "0.15"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 xattr = "1"
-# SFTP relies on the system `ssh` client at runtime and does not build on Windows.
-opendal = { version = "0.54.1", default-features = false, features = ["services-sftp"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [

@@ -76,3 +76,16 @@ jobs:
           path: |
             target/release/cbr.exe
             deploy/install-windows.ps1
+  machines:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libvirt-daemon-system libvirt-clients qemu-system-x86 qemu-utils
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: backends-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --locked --release
+      - run: PATH="$PATH:/usr/sbin" scripts/test-machine.sh

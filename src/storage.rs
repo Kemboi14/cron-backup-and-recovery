@@ -27,7 +27,7 @@ pub const BACKENDS: &[(&str, &str)] = &[
     ("webdav", "WebDAV: Nextcloud, ownCloud, Synology, ..."),
     ("webhdfs", "Hadoop WebHDFS"),
     ("ftp", "FTP / FTPS"),
-    ("sftp", "SFTP over SSH (needs the system ssh client; Unix only)"),
+    ("sftp", "SFTP over SSH (uses the system ssh client)"),
     ("dropbox", "Dropbox"),
     ("gdrive", "Google Drive"),
     ("onedrive", "Microsoft OneDrive"),
@@ -62,17 +62,15 @@ pub fn check_config(cfg: &RepoConfig) -> Result<()> {
         options.get("root").context("the fs backend needs a 'root' option")?;
         return Ok(());
     }
+    if name == "sftp" {
+        return crate::sftp::operator(&options).map(|_| ());
+    }
     if name == "s3" && !options.contains_key("region") {
         return Operator::via_iter(scheme, options.into_iter().chain([("region".into(), "us-east-1".into())]))
             .map(|_| ())
             .context("invalid backend options");
     }
     Operator::via_iter(scheme, options).map(|_| ()).context("invalid backend options")
-}
-
-/// Whether a repository uses the `sftp` backend.
-pub fn is_sftp(cfg: &RepoConfig) -> bool {
-    canonical_scheme(&cfg.backend.to_lowercase()) == "sftp"
 }
 
 /// Build a storage operator from a repository configuration.
@@ -99,7 +97,12 @@ pub fn build_operator(cfg: &RepoConfig) -> Result<Operator> {
         // Most S3-compatible services ignore the region; AWS needs one.
         options.insert("region".into(), "us-east-1".into());
     }
-    let op = Operator::via_iter(scheme, options).with_context(|| {
+    let built = if name == "sftp" {
+        crate::sftp::operator(&options)
+    } else {
+        Operator::via_iter(scheme, options).map_err(anyhow::Error::from)
+    };
+    let op = built.with_context(|| {
         format!(
             "cannot set up backend '{}' (check its options; run `cbr backends` for the list)",
             cfg.backend

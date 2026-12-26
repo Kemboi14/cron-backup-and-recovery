@@ -1,7 +1,8 @@
 # Test cbr on a real Windows system. Works only in a temporary folder of its own.
 #   powershell -ExecutionPolicy Bypass -File scripts\test-windows.ps1 target\release\cbr.exe [-Vss]
 # -Vss also tests shadow copies and needs an administrator.
-param([Parameter(Mandatory)][string]$Cbr, [switch]$Vss)
+# -Sftp ssh://user@host:port -SftpKey FILE -SftpRoot DIR also tests an SFTP server.
+param([Parameter(Mandatory)][string]$Cbr, [switch]$Vss, [string]$Sftp, [string]$SftpKey, [string]$SftpRoot)
 $ErrorActionPreference = 'Stop'
 $Cbr = (Resolve-Path $Cbr).ProviderPath
 $T = Join-Path ([IO.Path]::GetTempPath()) "cbr-test-$PID"
@@ -128,6 +129,22 @@ try {
   $locked = $i -lt 50; Cbr prune -r slow; $blocked = $code -ne 0
   Stop-Process $p; $p.WaitForExit()
   Cbr prune -r slow; Check 'lock of a killed backup is released' ($locked -and $blocked -and $code -eq 0) $out
+  if ($Sftp) {
+    Add-Content "$T\cbr.toml" @"
+
+[repositories.sftp]
+backend = "sftp"
+password = "test"
+options = { endpoint = "$Sftp", key = '$SftpKey', root = "$SftpRoot", known_hosts_strategy = "accept", ssh_args = "-F none -o UserKnownHostsFile=NUL" }
+"@
+    Cbr init -r sftp; Check 'SFTP: init' ($code -eq 0) $out
+    Cbr backup -r sftp "$src\big.bin" "$src\$u.txt"; Check 'SFTP: backup' ($code -eq 0) $out
+    Cbr check -r sftp --read-data; Check 'SFTP: check' ($code -eq 0) $out
+    Cbr restore -r sftp latest -t "$T\sftp"
+    Check 'SFTP: restore' ((Get-FileHash ("$T\sftp\" + ($src -replace ':', '') + '\big.bin')).Hash -eq (Get-FileHash "$src\big.bin").Hash) $out
+    Cbr forget -r sftp --keep-daily 1 --prune; Check 'SFTP: forget and prune' ($code -eq 0) $out
+    Check 'SFTP: no ssh process stays' (!(Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" | Where-Object CommandLine -match 'UserKnownHostsFile=NUL'))
+  }
   Cbr check -r r --read-data; Check 'repository check' ($code -eq 0) $out
   Cbr prune -r r; Check 'prune' ($code -eq 0) $out
 } finally {
