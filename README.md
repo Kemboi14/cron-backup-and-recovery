@@ -133,15 +133,29 @@ cron-backup [-c CONFIG] status | list
 The config defaults to `/etc/cron-backup/backup.conf`. Run history is kept in
 `/var/lib/cron-backup/<NAME>/history`.
 
-## Testing
+## Try it yourself (on your own computer)
+
+Nothing here touches a real server or database.
 
 ```
-bash tests/e2e.sh
+cd ~/projects/cron-backup-and-recovery
+nix develop                    # a shell with PostgreSQL, age and rclone
+bash tests/sandbox.sh          # a practice "shop" database, files, key and store
 ```
 
-It needs `initdb`, `pg_ctl`, `psql`, `pg_dump`, `pg_restore`, `createdb`,
-`age`, `age-keygen` and `rclone` on `PATH`. It starts its own PostgreSQL on
-port 55499 and deletes everything afterwards. It covers:
+The sandbox prints a short list of commands to try in order: back up, look at
+the encrypted off-server copy, run a restore drill, then delete the orders and
+recover them. Remove it all with `bash tests/sandbox.sh stop`.
+
+## Automated test
+
+```
+nix develop -c bash tests/e2e.sh     # ends with "all 21 checks passed"
+```
+
+Without Nix, it needs `initdb`, `pg_ctl`, `psql`, `pg_dump`, `pg_restore`,
+`createdb`, `age`, `age-keygen` and `rclone` on `PATH`. It starts its own
+PostgreSQL on port 55499 and deletes everything afterwards. It covers:
 
 - backup, the encrypted off-server copy and the drill;
 - recovery: rows, grants and files come back;
