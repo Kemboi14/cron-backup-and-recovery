@@ -101,6 +101,7 @@ pub async fn serve(
         .route("/api/overview", get(overview))
         .route("/api/history", get(history))
         .route("/api/jobs/{name}/run", post(run_now))
+        .route("/api/repositories/{name}/check", post(check_now))
         .route("/api/repositories/{name}/snapshots", get(snapshots))
         .route("/api/repositories/{name}/snapshots/{id}/files", get(files))
         .route("/metrics", get(metrics))
@@ -297,14 +298,15 @@ async fn overview(State(st): State<AppState>) -> Response {
         Ok(r) => r,
         Err(e) => return internal(e.context("reading the job history")),
     };
-    let mut summaries = summarize(&runs);
+    let summaries = summarize(&runs);
     // A run that is only just due has not been missed.
     let grace = Local::now() - Duration::minutes(5);
     let jobs: Vec<JobView> = cfg
         .jobs
         .iter()
         .map(|(name, job)| {
-            let s = summaries.remove(name.as_str()).unwrap_or_default();
+            let none = JobSummary::default();
+            let s = summaries.get(name.as_str()).unwrap_or(&none);
             let active = running.get(name);
             let schedule = job.schedule.as_deref().and_then(|e| scheduler::parse_schedule(e).ok());
             JobView {
@@ -335,14 +337,24 @@ async fn overview(State(st): State<AppState>) -> Response {
                 }),
                 last: s.last,
                 last_backup: s.last_backup,
-                recent: s.recent,
+                recent: s.recent.clone(),
             }
         })
         .collect();
     let repositories: Vec<_> = cfg
         .repositories
         .iter()
-        .map(|(name, r)| json!({ "name": name, "backend": r.backend }))
+        .map(|(name, r)| {
+            let id = format!("{}{name}", scheduler::CHECK_PREFIX);
+            let next = r.check_schedule.as_deref().and_then(|e| scheduler::next_run(e).ok().flatten());
+            json!({
+                "name": name,
+                "backend": r.backend,
+                "next_check": next.map(|t| t.to_rfc3339()),
+                "checking_since": running.get(&id).map(|j| j.since),
+                "last_check": summaries.get(id.as_str()).and_then(|s| s.last),
+            })
+        })
         .collect();
     Json(json!({
         "hostname": crate::repo::hostname(),
@@ -381,6 +393,17 @@ async fn run_now(State(st): State<AppState>, Path(name): Path<String>) -> Respon
     if !st.runner.config.jobs.contains_key(&name) {
         return error(StatusCode::NOT_FOUND, format!("unknown job '{name}'"));
     }
+    start(&st, name)
+}
+
+async fn check_now(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    if let Err(res) = st.check_repo(&name) {
+        return res;
+    }
+    start(&st, format!("{}{name}", scheduler::CHECK_PREFIX))
+}
+
+fn start(st: &AppState, name: String) -> Response {
     if *st.stopping.borrow() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "cbr is shutting down");
     }
@@ -456,9 +479,11 @@ async fn metrics(State(st): State<AppState>) -> Response {
         Ok(r) => r,
         Err(e) => return internal(e),
     };
-    let body = render_metrics(st.runner.config.jobs.keys(), &runs, |j| {
-        st.runner.running().contains_key(j)
-    });
+    let cfg = &st.runner.config;
+    let mut names: Vec<String> = cfg.jobs.keys().cloned().collect();
+    names.extend(cfg.repositories.keys().map(|r| format!("{}{r}", scheduler::CHECK_PREFIX)));
+    let running = st.runner.running();
+    let body = render_metrics(names.iter(), &runs, |j| running.contains_key(j));
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response()
 }
 

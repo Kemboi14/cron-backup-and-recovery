@@ -1,6 +1,7 @@
 //! Restore: full snapshot, selected paths, to the original or another location.
 
 use crate::backup::build_globset;
+use crate::meta::{decode_name, write_xattrs};
 use crate::model::{Node, NodeKind};
 use crate::repo::Repo;
 use anyhow::{bail, Context, Result};
@@ -29,6 +30,8 @@ pub struct RestoreStats {
     pub bytes: u64,
     pub skipped: u64,
     pub errors: u64,
+    /// Extended attributes and ACLs that could not be set.
+    pub attributes_failed: u64,
 }
 
 fn selected(include: &Option<GlobSet>, path: &str) -> bool {
@@ -47,12 +50,13 @@ fn selected(include: &Option<GlobSet>, path: &str) -> bool {
 }
 
 /// Join a repository path onto the target, refusing anything that escapes it.
-fn safe_join(target: &Path, rel: &str) -> Result<PathBuf> {
-    let rel_path = Path::new(rel);
+fn safe_join(target: &Path, node: &Node) -> Result<PathBuf> {
+    let name = decode_name(&node.path, node.raw_path.as_deref())?;
+    let rel_path = Path::new(&name);
     for c in rel_path.components() {
         match c {
             Component::Normal(_) | Component::CurDir => {}
-            _ => bail!("refusing unsafe path in snapshot: {rel}"),
+            _ => bail!("refusing unsafe path in snapshot: {}", node.path),
         }
     }
     Ok(target.join(rel_path))
@@ -90,6 +94,16 @@ fn set_owner(path: &Path, node: &Node) {
 #[cfg(not(unix))]
 fn set_owner(_path: &Path, _node: &Node) {}
 
+/// Set everything but the times; returns the number of attributes that failed.
+/// The order matters: chown clears setuid bits and capabilities, and setting attributes
+/// needs write access, which the final mode may not grant.
+fn set_metadata(path: &Path, node: &Node) -> u64 {
+    set_owner(path, node);
+    let failed = write_xattrs(path, node);
+    set_mode(path, node.mode);
+    failed
+}
+
 fn set_mtime(path: &Path, node: &Node) {
     if let Ok(f) = std::fs::File::open(path) {
         let _ = f.set_modified(system_time(node));
@@ -110,7 +124,7 @@ fn is_unchanged(dest: &Path, node: &Node) -> bool {
 }
 
 enum FileOutcome {
-    Restored(u64),
+    Restored { bytes: u64, attributes_failed: u64 },
     Skipped,
 }
 
@@ -132,8 +146,7 @@ async fn restore_file(repo: &Repo, node: &Node, dest: PathBuf, overwrite: bool) 
     if is_unchanged(&dest, node) {
         if overwrite {
             // The content is right, but permissions may have changed since the backup.
-            set_owner(&dest, node);
-            set_mode(&dest, node.mode);
+            set_metadata(&dest, node);
         }
         return Ok(FileOutcome::Skipped);
     }
@@ -143,19 +156,19 @@ async fn restore_file(repo: &Repo, node: &Node, dest: PathBuf, overwrite: bool) 
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dest.with_file_name(format!(".{name}.cbr-partial"));
+    // Built from the exact name: similar names may be restored at the same time.
+    let mut name = std::ffi::OsString::from(".");
+    name.push(dest.file_name().context("the snapshot has a file without a name")?);
+    name.push(".cbr-partial");
+    let tmp = dest.with_file_name(name);
     let res = write_file(repo, node, &tmp, &dest).await;
     if res.is_err() {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
-    res.map(FileOutcome::Restored)
+    res
 }
 
-async fn write_file(repo: &Repo, node: &Node, tmp: &Path, dest: &Path) -> Result<u64> {
+async fn write_file(repo: &Repo, node: &Node, tmp: &Path, dest: &Path) -> Result<FileOutcome> {
     let file = create_private(tmp).with_context(|| format!("creating {}", tmp.display()))?;
     let mut file = tokio::fs::File::from_std(file);
     let mut written = 0u64;
@@ -172,12 +185,11 @@ async fn write_file(repo: &Repo, node: &Node, tmp: &Path, dest: &Path) -> Result
     std_file.sync_all()?;
     let _ = std_file.set_modified(system_time(node));
     drop(std_file);
-    set_owner(tmp, node);
-    set_mode(tmp, node.mode);
+    let attributes_failed = set_metadata(tmp, node);
     tokio::fs::rename(tmp, dest)
         .await
         .with_context(|| format!("moving into place {}", dest.display()))?;
-    Ok(written)
+    Ok(FileOutcome::Restored { bytes: written, attributes_failed })
 }
 
 pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> Result<RestoreStats> {
@@ -195,7 +207,7 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
 
     if opts.dry_run {
         for n in &nodes {
-            println!("{}", safe_join(&opts.target, &n.path)?.display());
+            println!("{}", safe_join(&opts.target, n)?.display());
             match n.kind {
                 NodeKind::File => {
                     stats.files += 1;
@@ -213,7 +225,7 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
 
     // 1. directories
     for n in nodes.iter().filter(|n| n.kind == NodeKind::Dir) {
-        let dest = safe_join(&opts.target, &n.path)?;
+        let dest = safe_join(&opts.target, n)?;
         match std::fs::create_dir_all(&dest) {
             Ok(()) => stats.dirs += 1,
             Err(e) => {
@@ -227,7 +239,7 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
     let files: Vec<(&Node, PathBuf)> = nodes
         .iter()
         .filter(|n| n.kind == NodeKind::File)
-        .map(|n| Ok((*n, safe_join(&opts.target, &n.path)?)))
+        .map(|n| Ok((*n, safe_join(&opts.target, n)?)))
         .collect::<Result<_>>()?;
     let results: Vec<(PathBuf, Result<FileOutcome>)> = futures::stream::iter(files)
         .map(|(node, dest)| async move {
@@ -239,7 +251,8 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
         .await?;
     for (dest, r) in results {
         match r {
-            Ok(FileOutcome::Restored(bytes)) => {
+            Ok(FileOutcome::Restored { bytes, attributes_failed }) => {
+                stats.attributes_failed += attributes_failed;
                 stats.files += 1;
                 stats.bytes += bytes;
                 debug!("restored {}", dest.display());
@@ -254,8 +267,9 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
 
     // 3. symlinks
     for n in nodes.iter().filter(|n| n.kind == NodeKind::Symlink) {
-        let dest = safe_join(&opts.target, &n.path)?;
+        let dest = safe_join(&opts.target, n)?;
         let Some(target) = &n.link_target else { continue };
+        let target = decode_name(target, n.raw_link.as_deref())?;
         if std::fs::symlink_metadata(&dest).is_ok() {
             if !opts.overwrite {
                 stats.skipped += 1;
@@ -273,6 +287,7 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
         match res {
             Ok(()) => {
                 set_owner(&dest, n);
+                stats.attributes_failed += write_xattrs(&dest, n);
                 stats.symlinks += 1;
             }
             Err(e) => {
@@ -286,9 +301,8 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
     let mut dirs: Vec<&&Node> = nodes.iter().filter(|n| n.kind == NodeKind::Dir).collect();
     dirs.sort_by_key(|n| std::cmp::Reverse(n.path.matches('/').count()));
     for n in dirs {
-        let dest = safe_join(&opts.target, &n.path)?;
-        set_owner(&dest, n);
-        set_mode(&dest, n.mode);
+        let dest = safe_join(&opts.target, n)?;
+        stats.attributes_failed += set_metadata(&dest, n);
         set_mtime(&dest, n);
     }
     Ok(stats)
@@ -300,10 +314,20 @@ mod tests {
 
     #[test]
     fn rejects_escaping_paths() {
+        let node = |path: &str, raw: Option<&[u8]>| -> Node {
+            serde_json::from_value(serde_json::json!({
+                "path": path, "kind": "file", "raw_path": raw.map(hex::encode)
+            }))
+            .unwrap()
+        };
         let t = Path::new("/restore");
-        assert!(safe_join(t, "home/a/b.txt").is_ok());
-        assert!(safe_join(t, "../etc/passwd").is_err());
-        assert!(safe_join(t, "home/../../x").is_err());
+        assert!(safe_join(t, &node("home/a/b.txt", None)).is_ok());
+        assert!(safe_join(t, &node("../etc/passwd", None)).is_err());
+        assert!(safe_join(t, &node("home/../../x", None)).is_err());
+        #[cfg(unix)]
+        for raw in [&b"../\xff"[..], b"/etc/\xff"] {
+            assert!(safe_join(t, &node("harmless", Some(raw))).is_err());
+        }
     }
 
     #[test]

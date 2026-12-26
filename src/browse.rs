@@ -118,6 +118,9 @@ mod tests {
             ctime_ns: None,
             chunks: vec![],
             link_target: None,
+            raw_path: None,
+            raw_link: None,
+            xattrs: Default::default(),
         };
         Tree {
             nodes: vec![

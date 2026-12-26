@@ -14,6 +14,8 @@ RestartSec=30
 # Give running jobs time to finish on stop
 TimeoutStopSec=1h
 KillSignal=SIGTERM
+# Only signal cbr itself: hooks (e.g. a database dump) and ssh must live until the job ends.
+KillMode=mixed
 Nice=10
 IOSchedulingClass=idle
 

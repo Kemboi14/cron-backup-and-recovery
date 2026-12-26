@@ -21,3 +21,16 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
+  backends:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y rclone openssh-server
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: backends-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --locked --release
+      - run: PATH="$PATH:/usr/sbin" scripts/test-backends.sh

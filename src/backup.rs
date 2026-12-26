@@ -6,6 +6,7 @@
 //! the parent snapshot are not read again (changed-block style incrementals).
 
 use crate::crypto::Keys;
+use crate::meta::{encode_name, read_xattrs};
 use crate::model::{Node, NodeKind, Snapshot, SnapshotStats, Tree};
 use crate::repo::{hostname, ChunkerParams, LockGuard, Repo};
 use anyhow::{anyhow, Context, Result};
@@ -69,10 +70,14 @@ fn is_excluded(set: &GlobSet, path: &Path) -> bool {
         && (set.is_match(path) || path.file_name().is_some_and(|n| set.is_match(n)))
 }
 
-/// Repository path of a source path: absolute path without the leading '/'.
-pub fn repo_path(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\\', "/");
-    s.trim_start_matches('/').to_string()
+/// Repository path of a source path: absolute path without the leading '/'. The second
+/// part holds the exact bytes (hex) of a path that is not valid UTF-8.
+pub fn repo_path(path: &Path) -> (String, Option<String>) {
+    let (text, raw) = encode_name(path.strip_prefix("/").unwrap_or(path).as_os_str());
+    if cfg!(windows) {
+        return (text.replace('\\', "/").trim_start_matches('/').to_string(), None);
+    }
+    (text, raw)
 }
 
 #[cfg(unix)]
@@ -343,7 +348,7 @@ fn walk(
                 }
             };
             let path = entry.path();
-            let rel = repo_path(path);
+            let (rel, raw_path) = repo_path(path);
             if !seen.insert(rel.clone()) {
                 continue; // overlapping sources
             }
@@ -368,6 +373,9 @@ fn walk(
                 ctime_ns: None,
                 chunks: Vec::new(),
                 link_target: None,
+                raw_path,
+                raw_link: None,
+                xattrs: read_xattrs(path),
             };
             let ft = md.file_type();
             if ft.is_dir() {
@@ -375,9 +383,17 @@ fn walk(
                 shared.send(Msg::Node { node, unchanged: false })?;
             } else if ft.is_symlink() {
                 node.kind = NodeKind::Symlink;
-                node.link_target = std::fs::read_link(path)
-                    .ok()
-                    .map(|t| t.to_string_lossy().into_owned());
+                match std::fs::read_link(path) {
+                    Ok(target) => {
+                        let (text, raw) = encode_name(target.as_os_str());
+                        node.link_target = Some(text);
+                        node.raw_link = raw;
+                    }
+                    Err(err) => {
+                        shared.send(Msg::Error(format!("{}: {err}", path.display())))?;
+                        continue;
+                    }
+                }
                 shared.send(Msg::Node { node, unchanged: false })?;
             } else if ft.is_file() {
                 node.size = md.len();

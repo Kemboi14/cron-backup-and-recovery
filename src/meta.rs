@@ -1,0 +1,106 @@
+//! File names that are not valid UTF-8, and extended attributes (including POSIX ACLs).
+
+use crate::model::Node;
+use anyhow::{Context, Result};
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+
+/// A readable, unique form of `name`, plus its exact bytes in hex if they are not UTF-8.
+/// Invalid bytes become `\xNN`, so that two different names never look the same.
+pub fn encode_name(name: &OsStr) -> (String, Option<String>) {
+    if let Some(s) = name.to_str() {
+        return (s.to_string(), None);
+    }
+    let bytes = name.as_encoded_bytes();
+    let mut out = String::with_capacity(bytes.len() + 8);
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02X}"));
+        }
+    }
+    (out, Some(hex::encode(bytes)))
+}
+
+/// Reverse of [`encode_name`].
+pub fn decode_name(text: &str, raw: Option<&str>) -> Result<OsString> {
+    #[cfg(unix)]
+    if let Some(raw) = raw {
+        use std::os::unix::ffi::OsStringExt;
+        return Ok(OsString::from_vec(hex::decode(raw).context("invalid raw file name")?));
+    }
+    #[cfg(not(unix))]
+    let _ = raw;
+    Ok(OsString::from(text))
+}
+
+/// Attributes worth keeping. Others, such as SELinux labels, belong to the system.
+#[cfg(unix)]
+fn is_wanted(name: &str) -> bool {
+    name.starts_with("user.")
+        || name.starts_with("trusted.")
+        || matches!(
+            name,
+            "security.capability" | "system.posix_acl_access" | "system.posix_acl_default"
+        )
+}
+
+/// Extended attributes of a file (never following symlinks), values in hex.
+#[cfg(unix)]
+pub fn read_xattrs(path: &Path) -> BTreeMap<String, String> {
+    let Ok(names) = xattr::list(path) else {
+        return BTreeMap::new(); // not supported here
+    };
+    names
+        .filter_map(|n| n.into_string().ok())
+        .filter(|n| is_wanted(n))
+        .filter_map(|n| {
+            let value = xattr::get(path, &n).ok().flatten()?;
+            Some((n, hex::encode(value)))
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+pub fn read_xattrs(_path: &Path) -> BTreeMap<String, String> {
+    BTreeMap::new()
+}
+
+/// Set the recorded attributes; returns how many could not be set.
+#[cfg(unix)]
+pub fn write_xattrs(path: &Path, node: &Node) -> u64 {
+    let mut failed = 0;
+    for (name, value) in &node.xattrs {
+        let res = hex::decode(value)
+            .map_err(anyhow::Error::from)
+            .and_then(|v| Ok(xattr::set(path, name, &v)?));
+        if let Err(e) = res {
+            tracing::debug!("{}: cannot set {name}: {e}", path.display());
+            failed += 1;
+        }
+    }
+    failed
+}
+
+#[cfg(not(unix))]
+pub fn write_xattrs(_path: &Path, node: &Node) -> u64 {
+    node.xattrs.len() as u64
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn names_round_trip() {
+        for raw in [&b"plain"[..], b"caf\xe9.txt", b"caf\xe8.txt", b"\xff\xfe"] {
+            let name = OsStr::from_bytes(raw);
+            let (text, hex) = encode_name(name);
+            assert_eq!(decode_name(&text, hex.as_deref()).unwrap(), name);
+        }
+        assert_eq!(encode_name(OsStr::from_bytes(b"caf\xe9")).0, "caf\\xE9");
+        assert_eq!(encode_name(OsStr::new("é")), ("é".to_string(), None));
+    }
+}

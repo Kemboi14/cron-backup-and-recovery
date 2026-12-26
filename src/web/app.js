@@ -44,7 +44,7 @@ function icon(name) {
 
 const LABELS = { success: "Success", warning: "Warning", failed: "Failed", running: "Running", never: "Never run" };
 const PHASES = { "pre-command": "Running pre-command", backup: "Backing up", retention: "Removing old snapshots",
-  copy: "Copying to other repositories", "post-command": "Running post-command" };
+  check: "Verifying the repository", copy: "Copying to other repositories", "post-command": "Running post-command" };
 const status = (s) => h("span", { className: "status " + s }, icon(s), LABELS[s]);
 
 const number = (n) => (n == null ? "–" : n.toLocaleString());
@@ -146,7 +146,12 @@ async function api(path, options = {}) {
 let overview = null;
 const stateOf = (j) => (j.running_since ? "running" : j.last ? j.last.status : "never");
 
-function healthOf(jobs) {
+const CHECK = "check:";
+const jobTitle = (name) => (name.startsWith(CHECK) ? `Check of ${name.slice(CHECK.length)}` : name);
+
+function healthOf(jobs, repos) {
+  const damaged = repos.filter((r) => r.last_check?.status === "failed");
+  if (damaged.length) return ["failed", damaged.length === 1 ? `Repository ${damaged[0].name} needs attention` : `${damaged.length} repositories need attention`, "Its last check failed. Details are listed with the repository."];
   const failed = jobs.filter((j) => stateOf(j) === "failed").length;
   const warned = jobs.filter((j) => stateOf(j) === "warning" || (j.missed && stateOf(j) !== "failed")).length;
   const running = jobs.filter((j) => j.running_since).length;
@@ -159,9 +164,9 @@ function healthOf(jobs) {
   return ["success", "All backups are healthy", "Every job succeeded on its last run."];
 }
 
-function renderHealth(jobs) {
+function renderHealth(jobs, repos) {
   if (!jobs.length) return render($("health"), "none", () => null);
-  const [state, title, text] = healthOf(jobs);
+  const [state, title, text] = healthOf(jobs, repos);
   const newest = jobs.map((j) => j.last_backup?.finished).filter(Boolean).sort().at(-1);
   const next = jobs.map((j) => j.next_run).filter(Boolean).sort((a, b) => new Date(a) - new Date(b))[0];
   const size = jobs.reduce((sum, j) => sum + (j.last_backup?.stats?.total_bytes || 0), 0);
@@ -234,19 +239,43 @@ function renderJobs(jobs) {
     : empty("No jobs configured", "Add a [jobs.name] section to the config file and restart the daemon."));
 }
 
-async function runJob(name, button) {
+const checkState = (r) => (r.checking_since ? "running" : r.last_check ? r.last_check.status : "never");
+
+function repoRow(r) {
+  const state = checkState(r);
+  const [summary] = r.last_check?.messages || [];
+  const fact = (label, value, title) => h("div", { className: "fact", title: title || "" }, h("span", {}, label), h("b", {}, value));
+  const label = { success: "Verified", warning: "Incomplete", failed: "Check failed", running: "Checking", never: "Not checked" }[state];
+  return h("article", { className: "job repo" },
+    h("div", { className: "who" }, h("h3", {}, r.name), h("div", { className: "sub" }, r.backend)),
+    h("div", { className: "state" }, h("span", { className: "status " + state }, icon(state), label)),
+    fact("Last check", r.last_check ? relative(r.last_check.finished) : "None yet", r.last_check && when(r.last_check.finished)),
+    fact("Next check", r.next_check ? relative(r.next_check) : "Manual only", r.next_check && when(r.next_check)),
+    h("div", { className: "act" }, h("button", { type: "button", "aria-disabled": String(!!r.checking_since), "data-focus": "check-" + r.name,
+      "aria-label": `Check ${r.name} now`, onclick: (e) => checkRepo(r.name, e.currentTarget) }, r.checking_since ? "Checking" : "Check now")),
+    summary && ["failed", "warning"].includes(state) && h("div", { className: "extra " + state }, summary));
+}
+
+function renderRepos(repos) {
+  render($("repos"), Math.floor(Date.now() / 30000) + JSON.stringify(repos), () => repos.length
+    ? [h("h2", {}, "Repositories"), h("div", { className: "jobs" }, repos.map(repoRow))] : null);
+}
+
+async function start(path, label, button) {
   // Not `disabled`: that would take keyboard focus away from the button.
   if (button.getAttribute("aria-disabled") === "true") return;
   button.setAttribute("aria-disabled", "true");
   try {
-    await api(`jobs/${encodeURIComponent(name)}/run`, { method: "POST" });
-    toast(`Started ${name}`);
+    await api(path, { method: "POST" });
+    toast(`Started ${label}`);
   } catch (e) {
-    toast(`Could not start ${name}: ${e.message}`);
+    toast(`Could not start ${label}: ${e.message}`);
     button.setAttribute("aria-disabled", "false");
   }
   refresh();
 }
+const runJob = (name, button) => start(`jobs/${encodeURIComponent(name)}/run`, name, button);
+const checkRepo = (name, button) => start(`repositories/${encodeURIComponent(name)}/check`, `check of ${name}`, button);
 
 function announceFinished(before, after) {
   const now = new Map(after.map((j) => [j.name, j]));
@@ -290,7 +319,7 @@ function runRow(r) {
   const num = (v) => h("td", { className: "num" }, v);
   return h("tr", {},
     h("td", { className: "nowrap" }, when(r.started)),
-    h("td", {}, r.job),
+    h("td", {}, jobTitle(r.job)),
     h("td", {}, status(r.status)),
     num(number(r.stats?.files)), num(bytes(r.stats?.total_bytes)), num(bytes(r.stats?.stored_bytes)), num(duration(r)),
     h("td", { className: "msg" }, r.snapshot && h("div", {}, "Snapshot ", h("code", {}, r.snapshot.slice(0, 8))), notes.map((m) => h("div", {}, m))));
@@ -513,7 +542,7 @@ function fillSelect(select, names, first) {
   if (select.dataset.key === key) return;
   select.dataset.key = key;
   const value = select.value;
-  select.replaceChildren(...(first ? [h("option", { value: "" }, first)] : []), ...names.map((n) => h("option", { value: n }, n)));
+  select.replaceChildren(...(first ? [h("option", { value: "" }, first)] : []), ...names.map((n) => h("option", { value: n }, jobTitle(n))));
   if (names.includes(value)) select.value = value;
 }
 
@@ -534,7 +563,11 @@ async function refresh() {
   try {
     const first = !overview;
     const data = await api("overview");
-    if (overview) announceFinished(overview.jobs, data.jobs);
+    if (overview) {
+      announceFinished(overview.jobs, data.jobs);
+      const checks = (d) => d.repositories.map((r) => ({ name: `Check of ${r.name}`, running_since: r.checking_since, last: r.last_check }));
+      announceFinished(checks(overview), checks(data));
+    }
     overview = data;
     $("host").textContent = `${data.hostname} · v${data.version}`;
     $("live").className = "live on";
@@ -542,13 +575,14 @@ async function refresh() {
     $("offline").hidden = true;
     const bad = data.jobs.filter((j) => stateOf(j) === "failed").length;
     document.title = (bad ? `(${bad} failed) ` : "") + "Backup and Recovery";
-    fillSelect($("f-job"), data.jobs.map((j) => j.name), "All jobs");
+    fillSelect($("f-job"), [...data.jobs.map((j) => j.name), ...data.repositories.map((r) => CHECK + r.name)], "All jobs");
     fillSelect($("r-repo"), data.repositories.map((r) => r.name));
-    renderHealth(data.jobs);
+    renderHealth(data.jobs, data.repositories);
     renderJobs(data.jobs);
+    renderRepos(data.repositories);
     if (first) enterView();
     else if (view === "activity") await loadRuns();
-    if (data.jobs.some((j) => j.running_since)) delay = 1500;
+    if (data.jobs.some((j) => j.running_since) || data.repositories.some((r) => r.checking_since)) delay = 1500;
   } catch (e) {
     showOffline(e);
   } finally {

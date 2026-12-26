@@ -83,6 +83,9 @@ async fn run_a_job_and_browse_its_snapshot() {
     assert_eq!(s.json(&files).await["entries"][0]["kind"], "dir");
 
     assert_eq!(s.status("/api/repositories/r/snapshots/..%2F..%2Fconfig/files").await, StatusCode::BAD_REQUEST);
+    let check = |repo: &str| s.http.post(format!("{}/api/repositories/{repo}/check", s.base)).header("X-CBR", "1").send();
+    assert_eq!(check("r").await.unwrap().status(), StatusCode::ACCEPTED);
+    assert_eq!(check("nope").await.unwrap().status(), StatusCode::NOT_FOUND);
     assert_eq!(s.status("/api/repositories/%2Ftmp/snapshots").await, StatusCode::NOT_FOUND);
     let metrics = s.http.get(format!("{}/metrics", s.base)).send().await.unwrap().text().await.unwrap();
     assert!(metrics.contains("cbr_job_last_status{job=\"j\"} 0\n"), "{metrics}");

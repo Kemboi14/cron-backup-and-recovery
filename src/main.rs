@@ -162,6 +162,10 @@ enum Command {
         /// Download and verify every chunk (slow, complete)
         #[arg(long)]
         read_data: bool,
+        /// Download and verify a random share of the data, in percent
+        #[arg(long, value_name = "PERCENT", conflicts_with = "read_data",
+              value_parser = clap::value_parser!(u8).range(1..=100))]
+        sample: Option<u8>,
         /// Verify every chunk and delete damaged ones, so the next backup uploads them
         /// again. Blocks other operations on the repository meanwhile
         #[arg(long)]
@@ -217,6 +221,8 @@ enum Command {
     },
     /// List supported storage backends
     Backends,
+    /// Print a shell completion script, e.g. `cbr completions bash`
+    Completions { shell: clap_complete::Shell },
 }
 
 fn load_config(path: Option<&PathBuf>) -> Result<Config> {
@@ -344,6 +350,10 @@ async fn main() {
 }
 
 async fn real_main(cli: Cli) -> Result<i32> {
+    if let Command::Completions { shell } = cli.command {
+        clap_complete::generate(shell, &mut <Cli as clap::CommandFactory>::command(), "cbr", &mut std::io::stdout());
+        return Ok(0);
+    }
     let config = load_config(cli.config.as_ref())?;
     match cli.command {
         Command::Init { repo, no_encryption } => {
@@ -536,6 +546,12 @@ async fn real_main(cli: Cli) -> Result<i32> {
                 st.skipped,
                 st.errors
             );
+            if st.attributes_failed > 0 {
+                println!(
+                    "{} extended attributes or ACLs could not be set (-v shows them; some need root)",
+                    st.attributes_failed
+                );
+            }
             if st.errors > 0 {
                 return Ok(3);
             }
@@ -656,9 +672,9 @@ async fn real_main(cli: Cli) -> Result<i32> {
             );
         }
 
-        Command::Check { repo, read_data, repair } => {
+        Command::Check { repo, read_data, sample, repair } => {
             let r = open_repo(&config, &repo.repo, true).await?;
-            let rep = maintenance::check_with(&r, read_data, repair).await?;
+            let rep = maintenance::check_with(&r, sample.unwrap_or(if read_data { 100 } else { 0 }), repair).await?;
             print_check(&rep);
             if rep.ok() {
                 println!("no errors found");
@@ -778,17 +794,12 @@ async fn real_main(cli: Cli) -> Result<i32> {
             let rc = config.repository(&repo.repo)?;
             let op = storage::build_operator(&rc).context("opening backend")?;
             // Locks are plaintext, so no password is needed.
-            let r = Repo {
-                name: repo.repo.clone(),
-                op,
-                keys: cron_backup_recovery::crypto::Keys::generate(false),
-                meta: Repo::read_meta(&storage::build_operator(&rc)?).await?,
-                concurrency: 1,
-                lock_wait: std::time::Duration::ZERO,
-            };
+            let r = Repo::open_locks_only(&repo.repo, op).await?;
             let n = r.remove_locks(all).await?;
             println!("removed {n} lock(s)");
         }
+
+        Command::Completions { .. } => unreachable!("handled before loading the config"),
 
         Command::Backends => {
             for (name, desc) in storage::BACKENDS {

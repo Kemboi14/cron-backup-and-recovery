@@ -7,6 +7,7 @@ pub mod config;
 pub mod copy;
 pub mod crypto;
 pub mod maintenance;
+pub mod meta;
 pub mod model;
 pub mod repo;
 pub mod restore;
@@ -41,5 +42,6 @@ pub async fn open_repo(config: &Config, name: &str, interactive: bool) -> Result
     };
     let mut repo = Repo::open(name, op, password.as_deref(), config.general.concurrency).await?;
     repo.lock_wait = std::time::Duration::from_secs(config.general.lock_wait_secs);
+    repo.limit_uploads(rc.upload_limit_kib);
     Ok(repo)
 }

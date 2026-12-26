@@ -124,6 +124,11 @@ impl std::fmt::Display for Status {
     }
 }
 
+/// Runs named `check:REPOSITORY` verify a repository instead of making a backup.
+pub const CHECK_PREFIX: &str = "check:";
+/// Data verified per scheduled check unless `check_data_percent` is set.
+const CHECK_DEFAULT_PERCENT: u8 = 5;
+
 /// The outcome of one job run, stored in the history and sent to webhooks.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct JobRun {
@@ -288,7 +293,10 @@ impl JobRun {
             status: Status::Success,
             started: Utc::now(),
             finished: Utc::now(),
-            repository: config.jobs.get(name).map(|j| j.repository.clone()).unwrap_or_default(),
+            repository: match name.strip_prefix(CHECK_PREFIX) {
+                Some(repo) => repo.to_string(),
+                None => config.jobs.get(name).map(|j| j.repository.clone()).unwrap_or_default(),
+            },
             snapshot: None,
             stats: None,
             forgotten_snapshots: 0,
@@ -303,6 +311,9 @@ impl JobRun {
 /// process is already running this job.
 pub async fn run_job(config: &Config, name: &str, progress: &JobProgress) -> Option<JobRun> {
     let mut run = JobRun::new(config, name);
+    if name.starts_with(CHECK_PREFIX) {
+        return run_check(config, run, progress).await;
+    }
     let job = match config.job(name) {
         Ok(j) => j.clone(),
         Err(e) => {
@@ -336,6 +347,51 @@ pub async fn run_job(config: &Config, name: &str, progress: &JobProgress) -> Opt
         ];
         if let Err(e) = run_hook(cmd, &envs, hook_timeout).await {
             run.warn(format!("post_command failed: {e:#}"));
+        }
+    }
+    run.finished = Utc::now();
+    finish_run(config, &run).await;
+    Some(run)
+}
+
+/// Verify a repository as a scheduled run: result in the history, webhook and dashboard.
+async fn run_check(config: &Config, mut run: JobRun, progress: &JobProgress) -> Option<JobRun> {
+    let _lock = match JobLock::acquire(config, &run.job) {
+        Ok(None) => return None,
+        Ok(lock) => lock,
+        Err(_) => None, // two checks at the same time are harmless
+    };
+    progress.enter("check");
+    let name = run.repository.clone();
+    let result = async {
+        let percent = config.repository(&name)?.check_data_percent.unwrap_or(CHECK_DEFAULT_PERCENT);
+        let repo = open_repo(config, &name, false).await?;
+        maintenance::check_with(&repo, percent, false).await
+    }
+    .await;
+    match result {
+        Ok(rep) => {
+            run.messages.push(format!(
+                "{} snapshots and {} data chunks present, {} chunks downloaded and verified",
+                rep.snapshots, rep.stored_chunks, rep.chunks_read
+            ));
+            if !rep.damaged.is_empty() || !rep.missing.is_empty() || !rep.broken_snapshots.is_empty() {
+                run.status = Status::Failed;
+                run.messages.insert(0, format!(
+                    "repository '{name}' is damaged: {} missing chunks, {} damaged chunks, {} broken \
+                     snapshots. Run `cbr check -r {name} --read-data` for details",
+                    rep.missing.len(),
+                    rep.damaged.len(),
+                    rep.broken_snapshots.len()
+                ));
+            } else if !rep.unreadable.is_empty() {
+                run.warn(format!("{} chunks could not be downloaded", rep.unreadable.len()));
+            }
+        }
+        Err(e) => {
+            error!("check of '{name}' failed: {e:#}");
+            run.status = Status::Failed;
+            run.messages.push(format!("{e:#}"));
         }
     }
     run.finished = Utc::now();
@@ -661,6 +717,11 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
             scheduled.push((name.clone(), parse_schedule(expr)?));
         }
     }
+    for (name, repo) in &config.repositories {
+        if let Some(expr) = &repo.check_schedule {
+            scheduled.push((format!("{CHECK_PREFIX}{name}"), parse_schedule(expr)?));
+        }
+    }
     if scheduled.is_empty() && web.is_none() {
         bail!("no job has a `schedule` and the web dashboard is off; nothing to do");
     }
@@ -695,7 +756,7 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
     }
     let history = read_history(&config, usize::MAX).unwrap_or_default();
     for (name, schedule) in scheduled {
-        let overdue = config.job(&name)?.catch_up
+        let overdue = config.jobs.get(&name).is_some_and(|j| j.catch_up)
             && history
                 .iter()
                 .rev()

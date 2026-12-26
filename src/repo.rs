@@ -13,7 +13,7 @@ use crate::model::{Snapshot, Tree};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use futures::{StreamExt, TryStreamExt};
-use opendal::{ErrorKind, Operator};
+use opendal::{ErrorKind, Operator, Scheme};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -154,6 +154,25 @@ pub struct Repo {
     pub concurrency: usize,
     /// How long to wait for a conflicting lock before giving up.
     pub lock_wait: StdDuration,
+    upload_pacer: Option<Pacer>,
+}
+
+/// Spreads uploads over time to stay below a rate.
+struct Pacer {
+    bytes_per_sec: f64,
+    next: tokio::sync::Mutex<tokio::time::Instant>,
+}
+
+impl Pacer {
+    async fn wait(&self, bytes: usize) {
+        let start = {
+            let mut next = self.next.lock().await;
+            let start = (*next).max(tokio::time::Instant::now());
+            *next = start + StdDuration::from_secs_f64(bytes as f64 / self.bytes_per_sec);
+            start
+        };
+        tokio::time::sleep_until(start).await;
+    }
 }
 
 pub fn hostname() -> String {
@@ -207,6 +226,7 @@ impl Repo {
             meta,
             concurrency: concurrency.max(1),
             lock_wait: StdDuration::ZERO,
+            upload_pacer: None,
         })
     }
 
@@ -248,6 +268,7 @@ impl Repo {
             meta,
             concurrency: concurrency.max(1),
             lock_wait: StdDuration::ZERO,
+            upload_pacer: None,
         })
     }
 
@@ -259,10 +280,55 @@ impl Repo {
             bail!("the new password is empty");
         }
         self.meta.encryption = Some(self.keys.seal_with_password(new_password)?);
-        self.op
-            .write(CONFIG_PATH, serde_json::to_vec_pretty(&self.meta)?)
-            .await?;
+        self.write_object(CONFIG_PATH, serde_json::to_vec_pretty(&self.meta)?).await?;
         Ok(())
+    }
+
+    /// A handle for removing locks, which works without the password.
+    pub async fn open_locks_only(name: &str, op: Operator) -> Result<Repo> {
+        Ok(Repo {
+            name: name.into(),
+            meta: Self::read_meta(&op).await?,
+            op,
+            keys: Keys::generate(false),
+            concurrency: 1,
+            lock_wait: StdDuration::ZERO,
+            upload_pacer: None,
+        })
+    }
+
+    /// Limit the average upload rate. `None` or 0 means no limit.
+    pub fn limit_uploads(&mut self, kib_per_sec: Option<u64>) {
+        self.upload_pacer = kib_per_sec.filter(|k| *k > 0).map(|k| Pacer {
+            bytes_per_sec: k as f64 * 1024.0,
+            next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+        });
+    }
+
+    /// Write an object so that it appears complete or not at all. Object stores work that
+    /// way, and so do local repositories (see `storage`). SFTP and WebDAV servers may keep
+    /// part of a file when the connection breaks, so there we upload first, then rename.
+    async fn write_object(&self, path: &str, data: Vec<u8>) -> opendal::Result<()> {
+        if !matches!(self.op.info().scheme(), Scheme::Sftp | Scheme::Webdav) {
+            return self.op.write(path, data).await.map(|_| ());
+        }
+        let tmp = format!("{}/{}", crate::storage::TMP_DIR, new_id());
+        let res = async {
+            self.op.write(&tmp, data).await?;
+            self.op.rename(&tmp, path).await
+        }
+        .await;
+        match res {
+            // A rename that succeeded without us getting the answer fails when repeated.
+            Err(e) if e.kind() == ErrorKind::NotFound && path != CONFIG_PATH => {
+                if self.op.exists(path).await? { Ok(()) } else { Err(e) }
+            }
+            Err(e) => {
+                let _ = self.op.delete(&tmp).await;
+                Err(e)
+            }
+            Ok(()) => Ok(()),
+        }
     }
 
     async fn list_files(&self, prefix: &str) -> Result<Vec<String>> {
@@ -322,8 +388,10 @@ impl Repo {
     }
 
     pub async fn put_chunk(&self, id: &str, sealed: Vec<u8>) -> Result<()> {
-        self.op
-            .write(&Self::chunk_path(id), sealed)
+        if let Some(pacer) = &self.upload_pacer {
+            pacer.wait(sealed.len()).await;
+        }
+        self.write_object(&Self::chunk_path(id), sealed)
             .await
             .with_context(|| format!("uploading chunk {id}"))?;
         Ok(())
@@ -389,7 +457,7 @@ impl Repo {
 
     async fn put_object<T: Serialize>(&self, path: &str, value: &T) -> Result<()> {
         let sealed = self.keys.seal(&serde_json::to_vec(value)?)?;
-        self.op.write(path, sealed).await?;
+        self.write_object(path, sealed).await?;
         Ok(())
     }
 
@@ -470,6 +538,10 @@ impl Repo {
         snaps.sort_by_key(|s| s.time);
         damaged.sort();
         Ok((snaps, damaged))
+    }
+
+    pub async fn has_snapshot(&self, id: &str) -> Result<bool> {
+        Ok(self.op.exists(&format!("snapshots/{id}")).await?)
     }
 
     /// Full id of the one snapshot starting with `prefix`, readable or not.
@@ -758,6 +830,19 @@ mod tests {
         assert!(good.is_empty());
         assert_eq!(damaged, ["bad"]);
         assert_eq!(repo.resolve_snapshot_id("ba").await.unwrap(), "bad");
+    }
+
+    #[tokio::test]
+    async fn uploads_can_be_paced() {
+        let mut repo = memory_repo().await;
+        repo.limit_uploads(Some(100));
+        let started = std::time::Instant::now();
+        for i in 0..4u8 {
+            repo.put_chunk(&hex::encode([i; 32]), vec![i; 10 * 1024]).await.unwrap();
+        }
+        // the first upload starts at once, three more follow 0.1 s apart
+        let took = started.elapsed().as_secs_f64();
+        assert!((0.25..2.0).contains(&took), "{took}");
     }
 
     #[tokio::test]

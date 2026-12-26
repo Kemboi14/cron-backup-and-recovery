@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// A restore point.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -81,6 +82,15 @@ pub struct Node {
     pub chunks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_target: Option<String>,
+    /// Exact bytes of `path` in hex, if they are not valid UTF-8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_path: Option<String>,
+    /// The same for `link_target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_link: Option<String>,
+    /// Extended attributes and ACLs, values in hex.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub xattrs: BTreeMap<String, String>,
 }
 
 impl Node {

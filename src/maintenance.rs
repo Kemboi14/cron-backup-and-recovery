@@ -5,6 +5,7 @@ use crate::repo::{ChunkError, Repo};
 use crate::retention::{self, Decision};
 use anyhow::Result;
 use futures::{StreamExt, TryStreamExt};
+use rand::seq::SliceRandom;
 use std::collections::HashSet;
 use tracing::{info, warn};
 
@@ -136,19 +137,36 @@ impl CheckReport {
 /// Verify repository integrity. With `read_data` every referenced chunk is downloaded
 /// and its hash verified (a full "SureBackup"-style verification).
 pub async fn check(repo: &Repo, read_data: bool) -> Result<CheckReport> {
-    check_with(repo, read_data, false).await
+    check_with(repo, if read_data { 100 } else { 0 }, false).await
 }
 
 /// Like [`check`]. `repair` also deletes damaged chunks: as long as a damaged chunk is
 /// stored, new backups count on it. Once it is gone, the next backup of a file that still
 /// has this content uploads it again, which also heals older snapshots.
-pub async fn check_with(repo: &Repo, read_data: bool, repair: bool) -> Result<CheckReport> {
+///
+/// Without `repair`, `percent` of the data is verified, picked at random each time.
+pub async fn check_with(repo: &Repo, percent: u8, repair: bool) -> Result<CheckReport> {
     if !repair {
-        return check_inner(repo, read_data).await;
+        // Keeps a prune from deleting data while we look for it.
+        let lock = match repo.lock(false, "check").await {
+            Ok(l) => Some(l),
+            Err(e) if e.is::<opendal::Error>() => {
+                warn!("checking without a lock, as the repository is not writable: {e:#}");
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        let res = check_inner(repo, percent).await;
+        if let Some(lock) = lock {
+            if let Err(e) = repo.unlock(lock).await {
+                warn!("could not remove lock: {e:#}");
+            }
+        }
+        return res;
     }
     let lock = repo.lock(true, "repair").await?;
     let res = async {
-        let mut report = check_inner(repo, true).await?;
+        let mut report = check_inner(repo, 100).await?;
         repo.ensure_locked(&lock).await?;
         repo.delete_chunks(report.damaged.clone()).await?;
         report.removed_chunks = report.damaged.len();
@@ -161,7 +179,7 @@ pub async fn check_with(repo: &Repo, read_data: bool, repair: bool) -> Result<Ch
     res
 }
 
-async fn check_inner(repo: &Repo, read_data: bool) -> Result<CheckReport> {
+async fn check_inner(repo: &Repo, percent: u8) -> Result<CheckReport> {
     // Snapshots first: chunks of a backup finishing meanwhile must not look missing.
     let (snaps, damaged_headers) = repo.load_snapshots().await?;
     let mut trees = Vec::new();
@@ -173,6 +191,8 @@ async fn check_inner(repo: &Repo, read_data: bool) -> Result<CheckReport> {
     for s in &snaps {
         match repo.load_tree(&s.id).await {
             Ok(tree) => trees.push((s.short_id(), tree)),
+            // Removed by a retention run since we listed it.
+            Err(_) if !repo.has_snapshot(&s.id).await? => report.snapshots -= 1,
             Err(e) => {
                 warn!("{e:#}");
                 report.broken_snapshots.push(s.id.clone());
@@ -191,8 +211,13 @@ async fn check_inner(repo: &Repo, read_data: bool) -> Result<CheckReport> {
         }
     }
     report.referenced_chunks = referenced.len();
-    if read_data {
-        let to_read: Vec<String> = referenced.into_iter().filter(|c| stored.contains(c)).collect();
+    if percent > 0 {
+        let mut to_read: Vec<String> =
+            referenced.into_iter().filter(|c| stored.contains(c)).collect();
+        if percent < 100 {
+            to_read.shuffle(&mut rand::thread_rng());
+            to_read.truncate((to_read.len() * usize::from(percent)).div_ceil(100));
+        }
         report.chunks_read = to_read.len();
         let mut results = futures::stream::iter(to_read)
             .map(|id| async move { (repo.verify_chunk(&id).await.map(|_| ()), id) })

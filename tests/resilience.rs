@@ -50,7 +50,7 @@ async fn repair_lets_the_next_backup_heal_old_snapshots() {
     assert_eq!((report.damaged.len(), report.removed_chunks), (1, 0));
     assert!(chunk.exists(), "a plain check changes nothing");
 
-    let report = maintenance::check_with(&repo, true, true).await.unwrap();
+    let report = maintenance::check_with(&repo, 100, true).await.unwrap();
     assert_eq!(report.removed_chunks, 1);
     backup(&repo, &job(&src)).await.unwrap();
     assert!(maintenance::check(&repo, true).await.unwrap().ok());
@@ -177,4 +177,65 @@ async fn empty_source_does_not_rotate_good_snapshots_out() {
     let r = run().await;
     assert_eq!((r.status, r.forgotten_snapshots), (Status::Success, 3));
     assert_eq!(repo.list_snapshots().await.unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn unusual_names_and_attributes_survive() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = std::fs::canonicalize(tmp.path()).unwrap().join("src");
+    std::fs::create_dir(&src).unwrap();
+    // Two names that look the same once their invalid bytes are replaced, and a backslash.
+    let names = [&b"caf\xe9"[..], b"caf\xe8", b"back\\slash"].map(OsStr::from_bytes);
+    for (i, name) in names.iter().enumerate() {
+        std::fs::write(src.join(name), format!("content {i}")).unwrap();
+    }
+    std::os::unix::fs::symlink(names[0], src.join("link")).unwrap();
+    let has_xattrs = xattr::set(src.join(names[0]), "user.note", b"kept").is_ok();
+    std::fs::set_permissions(src.join(names[0]), std::os::unix::fs::PermissionsExt::from_mode(0o400)).unwrap();
+
+    let repo = init(&tmp.path().join("repo")).await;
+    let first = backup(&repo, &job(&src)).await.unwrap();
+    assert_eq!((first.stats.files, first.stats.errors), (3, 0));
+    let again = backup(&repo, &job(&src)).await.unwrap();
+    assert_eq!(again.stats.unchanged_files, 3);
+
+    let target = tmp.path().join("out");
+    let opts = RestoreOptions { target: target.clone(), ..Default::default() };
+    let st = restore(&repo, &again.id, &opts).await.unwrap();
+    assert_eq!((st.files, st.errors, st.attributes_failed), (3, 0, 0));
+    let out = target.join(src.strip_prefix("/").unwrap());
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(std::fs::read_to_string(out.join(name)).unwrap(), format!("content {i}"));
+    }
+    assert_eq!(std::fs::read_link(out.join("link")).unwrap().as_os_str(), names[0]);
+    if has_xattrs {
+        assert_eq!(xattr::get(out.join(names[0]), "user.note").unwrap().unwrap(), b"kept");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_check_finds_damage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, root) = (tmp.path().join("src"), tmp.path().join("repo"));
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("a"), "x").unwrap();
+    let repo = init(&root).await;
+    backup(&repo, &job(&src)).await.unwrap();
+    let mut config = Config::default();
+    config.general.state_dir = tmp.path().join("state");
+    // a small share still verifies at least one chunk
+    let rc = RepoConfig { check_data_percent: Some(1), ..repo_config(&root) };
+    config.repositories.insert("r".into(), rc);
+    let check = || async { run_job(&config, "check:r", &JobProgress::default()).await.unwrap() };
+    let good = check().await;
+    assert_eq!(good.status, Status::Success, "{:?}", good.messages);
+    assert!(good.messages[0].contains("1 chunks downloaded"), "{:?}", good.messages);
+    std::fs::write(&files_below(&root.join("data"))[0], b"rot").unwrap();
+    let bad = check().await;
+    assert_eq!(bad.status, Status::Failed);
+    assert!(bad.messages[0].contains("1 damaged"), "{:?}", bad.messages);
+    assert!(repo.list_locks().await.unwrap().is_empty());
 }

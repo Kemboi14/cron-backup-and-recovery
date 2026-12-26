@@ -108,6 +108,12 @@ pub struct RepoConfig {
     pub password_env: Option<String>,
     /// File whose first line is the password.
     pub password_file: Option<PathBuf>,
+    /// Average upload rate limit in KiB per second.
+    pub upload_limit_kib: Option<u64>,
+    /// When the daemon verifies this repository (cron expression). Unset = never.
+    pub check_schedule: Option<String>,
+    /// Share of the stored data to download and verify in each scheduled check, 0-100.
+    pub check_data_percent: Option<u8>,
 }
 
 /// A backup job: what to back up, where, and when.
@@ -199,7 +205,19 @@ impl Config {
         if self.general.concurrency == 0 {
             bail!("[general] concurrency must be at least 1");
         }
+        for (name, repo) in &self.repositories {
+            if let Some(expr) = &repo.check_schedule {
+                crate::scheduler::parse_schedule(expr)
+                    .with_context(|| format!("repository '{name}' has an invalid check_schedule"))?;
+            }
+            if repo.check_data_percent.is_some_and(|p| p > 100) {
+                bail!("repository '{name}': check_data_percent must be between 0 and 100");
+            }
+        }
         for (name, job) in &self.jobs {
+            if name.starts_with(crate::scheduler::CHECK_PREFIX) {
+                bail!("job name '{name}' is reserved for repository checks");
+            }
             if !self.repositories.contains_key(&job.repository) {
                 bail!("job '{name}' references unknown repository '{}'", job.repository);
             }

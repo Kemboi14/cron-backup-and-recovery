@@ -22,6 +22,8 @@ listen = "127.0.0.1:8484"
 [repositories.local]
 backend = "fs"
 password_env = "CBR_LOCAL_PASSWORD"
+check_schedule = "0 12 * * SUN"     # verify the repository every Sunday
+check_data_percent = 20             # and read back a random 20% of the data
 [repositories.local.options]
 root = "/mnt/backup/cbr"
 
@@ -29,6 +31,9 @@ root = "/mnt/backup/cbr"
 [repositories.s3]
 backend = "s3"
 password_file = "/etc/cbr/s3.pass"
+check_schedule = "0 12 1 * *"       # monthly; reading data back may cost egress fees
+check_data_percent = 5
+# upload_limit_kib = 2048           # use at most 2 MiB/s for uploads
 [repositories.s3.options]
 bucket = "my-company-backups"
 region = "eu-west-1"
