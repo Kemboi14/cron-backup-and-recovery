@@ -1,6 +1,7 @@
 //! Web dashboard: job status, history, snapshot browser and "run now", served by `cbr daemon`.
 
 use crate::browse;
+use crate::config::Retention;
 use crate::model::Tree;
 use crate::repo::Repo;
 use crate::scheduler::{self, JobRun, JobRunner, Status};
@@ -289,6 +290,20 @@ struct JobView<'a> {
     last: Option<&'a JobRun>,
     last_backup: Option<&'a JobRun>,
     recent: Vec<&'a JobRun>,
+    settings: SettingsView<'a>,
+}
+
+/// Job settings shown on the job page. Commands may contain secrets: only say they exist.
+#[derive(Serialize)]
+struct SettingsView<'a> {
+    exclude: &'a [String],
+    tags: &'a [String],
+    retention: Option<&'a Retention>,
+    prune: bool,
+    one_file_system: bool,
+    catch_up: bool,
+    pre_command: bool,
+    post_command: bool,
 }
 
 async fn overview(State(st): State<AppState>) -> Response {
@@ -338,6 +353,16 @@ async fn overview(State(st): State<AppState>) -> Response {
                 last: s.last,
                 last_backup: s.last_backup,
                 recent: s.recent.clone(),
+                settings: SettingsView {
+                    exclude: &job.exclude,
+                    tags: &job.tags,
+                    retention: job.retention.as_ref().filter(|r| !r.is_empty()),
+                    prune: job.prune,
+                    one_file_system: job.one_file_system,
+                    catch_up: job.catch_up,
+                    pre_command: job.pre_command.is_some(),
+                    post_command: job.post_command.is_some(),
+                },
             }
         })
         .collect();

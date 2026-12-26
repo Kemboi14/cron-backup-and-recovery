@@ -5,6 +5,8 @@ Scheduled, deduplicated, compressed and encrypted backups, written in pure Rust.
 NAS, Amazon S3 and any S3-compatible service, Azure, Google Cloud, Backblaze B2,
 SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 
+![The dashboard: every backup job with its recent runs and next run (example data)](docs/jobs.png)
+
 ## Features
 
 | Feature | Description |
@@ -157,9 +159,14 @@ listen = "127.0.0.1:8484"
 Start `cbr daemon` (or `cbr daemon --web 127.0.0.1:8484` without the config section)
 and open http://127.0.0.1:8484.
 
-* **Jobs**: overall health, each job's recent runs, next run and live progress, and the last
+![A job's page: recent runs, upload and duration charts, and its settings (example data)](docs/job.png)
+
+* **Jobs**: overall health, jobs with problems first, each job's recent runs, next run and live progress, and the last
   check of each repository. "Run now" and "Check now" start straight away; a job never runs
   twice at the same time.
+* **Job page** (click a job): upload size and duration of the last 30 runs, recent results, and
+  its settings in plain words. Hook commands are left out of the settings, but the error of a
+  failed hook includes its command, so keep secrets in environment variables or files.
 * **Activity**: every run with its result, sizes and messages, filtered by job or result.
 * **Restore**: browse or search the files of any snapshot and select what you need. The
   page builds the matching `cbr restore` command to run on the server.

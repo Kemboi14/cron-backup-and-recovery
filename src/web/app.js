@@ -78,6 +78,57 @@ function seconds(s) {
 }
 const duration = (r) => seconds((new Date(r.finished) - new Date(r.started)) / 1000);
 
+/** Shorten a long path in the middle: `/srv/…/customers/data`. */
+function shortPath(path) {
+  if (path.length <= 44) return path;
+  const parts = path.split("/");
+  let tail = parts.pop();
+  while (parts.length > 2 && tail.length + parts.at(-1).length < 32) tail = parts.pop() + "/" + tail;
+  return parts.length > 2 ? `${parts.slice(0, 2).join("/")}/…/${tail}` : path;
+}
+
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const SHORT_DAYS = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+/** Say common cron expressions in words; anything unusual is shown as it is. */
+function describeSchedule(expr) {
+  if (!expr) return "Only when started by hand";
+  const named = { "@hourly": "Every hour", "@daily": "Every day at 00:00", "@weekly": "Every Sunday at 00:00",
+    "@monthly": "On day 1 of every month at 00:00", "@yearly": "Every year on January 1 at 00:00" }[expr.trim()];
+  if (named) return named;
+  const f = expr.trim().split(/\s+/);
+  if (f.length !== 5) return expr;
+  const [min, hour, dom, month, dow] = f;
+  const isNumber = (v) => /^\d+$/.test(v);
+  if (month !== "*" || !isNumber(min)) {
+    const every = /^\*\/(\d+)$/.exec(min);
+    return every && 60 % every[1] === 0 && [hour, dom, month, dow].every((v) => v === "*") ? `Every ${every[1]} minutes` : expr;
+  }
+  const mm = min.padStart(2, "0");
+  if (dom === "*" && dow === "*") {
+    if (hour === "*") return `Every hour at :${mm}`;
+    const step = /^\*\/(\d+)$/.exec(hour);
+    if (step && 24 % step[1] === 0) return `Every ${step[1]} hours at :${mm}`;
+  }
+  if (!hour.split(",").every(isNumber)) return expr;
+  const at = "at " + hour.split(",").map((v) => `${v.padStart(2, "0")}:${mm}`).join(" and ");
+  if (dom === "*" && dow === "*") return `Every day ${at}`;
+  if (dom === "*") {
+    const day = (v) => (/^[0-7]$/.test(v) ? v % 7 : SHORT_DAYS.indexOf(v.toUpperCase()));
+    if (dow.includes("-")) {
+      const [from, to] = dow.split("-").map(day);
+      if (from === 1 && to === 5) return `Weekdays ${at}`;
+      return from >= 0 && to >= 0 ? `${DAYS[from]} to ${DAYS[to]} ${at}` : expr;
+    }
+    const days = dow.split(",").map(day);
+    return days.every((d) => d >= 0) ? `Every ${days.map((d) => DAYS[d]).join(" and ")} ${at}` : expr;
+  }
+  return dow === "*" && isNumber(dom) ? `On day ${dom} of every month ${at}` : expr;
+}
+
+const BACKENDS = { fs: "Local disk", local: "Local disk", s3: "S3 storage", minio: "MinIO", wasabi: "Wasabi", r2: "Cloudflare R2",
+  azblob: "Azure Blob Storage", gcs: "Google Cloud Storage", b2: "Backblaze B2", sftp: "SFTP server", webdav: "WebDAV", ftp: "FTP server",
+  gdrive: "Google Drive", dropbox: "Dropbox", onedrive: "OneDrive" };
+
 function toast(msg) {
   $("toast").textContent = msg;
   $("toast").classList.add("show");
@@ -86,12 +137,14 @@ function toast(msg) {
 }
 
 /** Replace the children of `box` only when `key` changed; keeps keyboard focus and scrolling. */
+let tipOwner = null;
 function render(box, key, build) {
   if (box.dataset.key === key) return;
   box.dataset.key = key;
   const focused = box.contains(document.activeElement) ? document.activeElement.dataset.focus : null;
   box.replaceChildren(...[build()].flat().filter(Boolean));
   if (focused) box.querySelector(`[data-focus="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+  if (tipOwner && !tipOwner.isConnected) showTip(null);
 }
 const empty = (title, text) => h("div", { className: "empty" }, h("strong", {}, title), text);
 
@@ -207,36 +260,61 @@ function runningBox(j) {
     known && h("progress", { max: 1, value: share, "aria-label": "Estimated progress compared with the previous backup" }));
 }
 
-function jobRow(j) {
+function jobRow(j, missedShown) {
   const state = stateOf(j);
   const fact = (label, value, title) => h("div", { className: "fact", title: title || "" }, h("span", {}, label), h("b", {}, value));
-  let extra = null;
-  if (j.running_since) extra = runningBox(j);
-  else if (j.last?.messages.length && state !== "success") extra = h("div", { className: "extra " + state }, j.last.messages.join("\n"));
   const target = [j.repository, ...j.copy_to].join(" → ");
   return h("article", { className: "job" },
     h("div", { className: "who" },
-      h("h3", {}, j.name),
-      h("div", { className: "sub" }, `${j.sources.join(", ")} to ${target}`)),
+      h("h3", {}, h("a", { href: "#job/" + encodeURIComponent(j.name), "data-focus": "open-" + j.name }, j.name)),
+      h("div", { className: "sub", title: `${j.sources.join(", ")} to ${target}` }, `${j.sources.slice(0, 2).map(shortPath).join(", ")}${j.sources.length > 2 ? ` and ${j.sources.length - 2} more` : ""} to ${target}`)),
     h("div", { className: "state" }, status(state), strip(j)),
     fact("Last backup", j.last_backup ? relative(j.last_backup.finished) : "None yet", j.last_backup && when(j.last_backup.finished)),
-    fact("Next run", j.next_run ? relative(j.next_run) : j.schedule ? "Never" : "Manual only", j.next_run && `${when(j.next_run)} (${j.schedule})`),
+    fact("Next run", j.next_run ? relative(j.next_run) : j.schedule ? "Never" : "Manual only", j.next_run && `${when(j.next_run)}. ${describeSchedule(j.schedule)}`),
     fact("Size", bytes(j.last_backup?.stats?.total_bytes)),
     h("div", { className: "act" },
       h("button", { type: "button", "aria-disabled": String(!!j.running_since), "data-focus": "run-" + j.name, "aria-label": `Run ${j.name} now`,
         onclick: (e) => runJob(j.name, e.currentTarget) }, j.running_since ? "Running" : "Run now")),
-    extra,
-    j.missed && h("div", { className: "extra warning" },
-      "A scheduled run was missed, probably because cbr or this computer was off. Run it now, or set catch_up = true for this job."));
+    notices(j, missedShown));
 }
 
-function renderJobs(jobs) {
+/** What needs to be said about a job right now: progress, errors, missed runs. */
+function notices(j, missedShown = false) {
+  const state = stateOf(j);
+  return [
+    j.running_since ? runningBox(j)
+      : j.last?.messages.length && state !== "success" ? h("div", { className: "extra " + state }, j.last.messages.join("\n")) : null,
+    j.missed && !missedShown && h("div", { className: "extra warning" },
+      "A scheduled run was missed, probably because cbr or this computer was off. Run it now, or set catch_up = true for this job."),
+  ];
+}
+
+/** Jobs with problems first. Uses the last result, so a job does not move when it is started. */
+function byUrgency(jobs) {
+  const rank = (j) => (j.last?.status === "failed" ? 0 : j.last?.status === "warning" || j.missed ? 1 : 2);
+  return [...jobs].sort((a, b) => rank(a) - rank(b)); // stable: otherwise by name
+}
+
+const SAMPLE = `[jobs.documents]
+repository = "nas"
+sources = ["/home/me/Documents"]
+schedule = "0 2 * * *"`;
+
+function renderJobs(all) {
   const box = $("job-list");
+  $("job-search").hidden = all.length < 7;
+  const query = $("job-search").value.trim().toLowerCase();
+  const jobs = byUrgency(all).filter((j) => !query || [j.name, j.repository, ...j.sources, ...j.settings.tags].some((t) => t.toLowerCase().includes(query)));
   // Relative times change by the minute, a running job all the time.
   const tick = jobs.some((j) => j.running_since) ? Date.now() : Math.floor(Date.now() / 30000);
-  render(box, tick + JSON.stringify(jobs), () => jobs.length
-    ? jobs.map(jobRow)
-    : empty("No jobs configured", "Add a [jobs.name] section to the config file and restart the daemon."));
+  // After downtime most jobs have missed a run: say it once instead of on every row.
+  const missed = jobs.filter((j) => j.missed).map((j) => j.name);
+  const together = missed.length > 1;
+  render(box, tick + query + JSON.stringify(jobs), () => jobs.length
+    ? [together && h("div", { className: "missed extra warning" }, `${missed.length} jobs missed a scheduled run, probably because cbr or this computer was off: ${missed.join(", ")}. Run them now, or set catch_up = true so they run by themselves.`),
+      ...jobs.map((j) => jobRow(j, together))]
+    : all.length ? empty("No matching jobs", "No job name, folder, repository or tag contains this text.")
+      : h("div", { className: "empty" }, h("strong", {}, "No jobs yet"), "Add one to the config file, then restart the daemon:", h("br"), h("pre", { className: "sample" }, SAMPLE)));
 }
 
 const checkState = (r) => (r.checking_since ? "running" : r.last_check ? r.last_check.status : "never");
@@ -247,7 +325,7 @@ function repoRow(r) {
   const fact = (label, value, title) => h("div", { className: "fact", title: title || "" }, h("span", {}, label), h("b", {}, value));
   const label = { success: "Verified", warning: "Incomplete", failed: "Check failed", running: "Checking", never: "Not checked" }[state];
   return h("article", { className: "job repo" },
-    h("div", { className: "who" }, h("h3", {}, r.name), h("div", { className: "sub" }, r.backend)),
+    h("div", { className: "who" }, h("h3", {}, r.name), h("div", { className: "sub" }, BACKENDS[r.backend] || r.backend)),
     h("div", { className: "state" }, h("span", { className: "status " + state }, icon(state), label)),
     fact("Last check", r.last_check ? relative(r.last_check.finished) : "None yet", r.last_check && when(r.last_check.finished)),
     fact("Next check", r.next_check ? relative(r.next_check) : "Manual only", r.next_check && when(r.next_check)),
@@ -286,6 +364,130 @@ function announceFinished(before, after) {
   }
 }
 
+// ---- one job -------------------------------------------------------------
+
+let jobName = null;
+
+/** Round up to 1, 2 or 5 times a power of the unit's base, for a clean axis. */
+function niceMax(v, base) {
+  let unit = 1;
+  while (v / unit >= base) unit *= base;
+  const x = v / unit;
+  const step = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000].find((n) => n >= x);
+  return (step && step < base ? step : base) * unit;
+}
+
+/** Column chart of one value per run. Runs without a value (failed) get a cross. */
+function columns(title, runs, value, format, base) {
+  const values = runs.map(value);
+  const max = niceMax(Math.max(...values.map((v) => v ?? 0), 1), base);
+  const known = values.filter((v) => v != null);
+  const average = known.length ? known.reduce((a, b) => a + b, 0) / known.length : 0;
+  const describe = (r, v) => `${v == null ? LABELS[r.status] : format(v)}\n${when(r.started)}${v == null || r.status === "success" ? "" : " · " + LABELS[r.status]}`;
+  const slots = runs.map((r, i) => {
+    const text = describe(r, values[i]);
+    const mark = values[i] == null ? h("b", {}, "×") : h("i");
+    if (values[i] != null) mark.style.height = (values[i] / max) * 100 + "%";
+    // One tab stop per chart; arrow keys move between the columns.
+    return h("div", { className: "slot", role: "img", "data-tip": text, "aria-label": text.replace("\n", ", "), tabIndex: i === runs.length - 1 ? 0 : -1 }, mark);
+  });
+  const line = (share) => {
+    const el = h("div", { className: "grid" }, h("span", {}, format(max * share)));
+    el.style.bottom = share * 100 + "%";
+    return el;
+  };
+  return h("div", { className: "panel chart" },
+    h("h3", {}, title), h("p", {}, `${format(average)} on average`),
+    h("div", { className: "plot", role: "group", "aria-label": title, onkeydown: (e) => {
+      const next = slots[slots.indexOf(document.activeElement) + ({ ArrowLeft: -1, ArrowRight: 1 }[e.key] || NaN)];
+      if (!next) return;
+      e.preventDefault();
+      document.activeElement.tabIndex = -1;
+      next.tabIndex = 0;
+      next.focus();
+    } }, line(1), line(0.5), slots),
+    h("div", { className: "axis" }, h("span", {}, when(runs[0].started)), h("span", {}, when(runs.at(-1).started))));
+}
+
+function retentionText(p) {
+  if (!p) return "Every snapshot is kept";
+  const parts = [["keep_last", "latest"], ["keep_hourly", "hourly"], ["keep_daily", "daily"], ["keep_weekly", "weekly"], ["keep_monthly", "monthly"], ["keep_yearly", "yearly"]]
+    .filter(([k]) => p[k]).map(([k, label]) => `${p[k]} ${label}`);
+  return "Keeps " + (parts.length > 1 ? parts.slice(0, -1).join(", ") + " and " + parts.at(-1) : parts[0]);
+}
+
+function settingsList(j) {
+  const s = j.settings;
+  const codes = (list) => list.map((v) => h("code", {}, v));
+  const rows = [
+    ["Backs up", codes(j.sources)],
+    ["Stored in", [j.repository]],
+    j.copy_to.length && ["Copied to", [j.copy_to.join(", ")]],
+    ["Schedule", [describeSchedule(j.schedule), describeSchedule(j.schedule) !== j.schedule && j.schedule ? h("code", { className: "muted" }, j.schedule) : null]],
+    ["Retention", [retentionText(s.retention), s.retention ? (s.prune ? ", and frees the space of removed snapshots" : ". Space is freed by the next prune") : ""]],
+    s.exclude.length && ["Leaves out", codes(s.exclude)],
+    s.tags.length && ["Tags", [s.tags.join(", ")]],
+    (s.pre_command || s.post_command) && ["Commands", [[s.pre_command && "One before", s.post_command && (s.pre_command ? "one after" : "One after")].filter(Boolean).join(" and ") + " the backup"]],
+    ["If a run is missed", [s.catch_up ? "It runs when cbr starts again" : "It waits for the next scheduled time"]],
+    s.one_file_system && ["File systems", ["Stays on the file system of each folder"]],
+  ].filter(Boolean);
+  return h("dl", { className: "panel settings" }, rows.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v.filter(Boolean)))));
+}
+
+function renderJobHead(j) {
+  const tick = j.running_since ? Date.now() : Math.floor(Date.now() / 30000);
+  render($("job-head"), tick + JSON.stringify(j), () => {
+    const st = j.last_backup?.stats;
+    const figures = [
+      ["Last backup", j.last_backup ? relative(j.last_backup.finished) : "None yet"],
+      ["Next run", j.next_run ? relative(j.next_run) : "Manual only"],
+      ["Size", bytes(st?.total_bytes)],
+      ["Files", number(st?.files)],
+    ];
+    return [
+      h("div", { className: "job-head" },
+        h("div", {}, h("h2", { id: "job-title" }, j.name), status(stateOf(j))),
+        h("div", { className: "buttons" },
+          h("button", { type: "button", "data-focus": "snaps", onclick: () => openRestore(j) }, "Browse snapshots"),
+          h("button", { type: "button", className: "primary", "data-focus": "run", "aria-disabled": String(!!j.running_since),
+            onclick: (e) => runJob(j.name, e.currentTarget) }, j.running_since ? "Running" : "Run now"))),
+      ...notices(j),
+      h("dl", { className: "figures" }, figures.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v)))),
+    ];
+  });
+}
+
+async function loadJob() {
+  const name = jobName;
+  const j = overview.jobs.find((x) => x.name === name);
+  if (!j) {
+    for (const id of ["job-charts", "job-runs", "job-settings"]) render($(id), "none", () => null);
+    return render($("job-head"), "gone" + name, () => h("h2", { id: "job-title" }, `There is no job called ${name}`));
+  }
+  renderJobHead(j);
+  render($("job-settings"), JSON.stringify([name, j.sources, j.schedule, j.copy_to, j.settings]), () => settingsList(j));
+  const runs = await api("history?" + new URLSearchParams({ job: name, limit: 30 }));
+  if (jobName !== name || view !== "job") return;
+  const key = name + JSON.stringify(runs);
+  render($("job-charts"), key, () => {
+    if (runs.length < 2) return null; // nothing to compare yet
+    const oldestFirst = [...runs].reverse();
+    return h("div", { className: "charts" },
+      columns("New data uploaded per run", oldestFirst, (r) => r.stats?.stored_bytes, bytes, 1024),
+      columns("Duration per run", oldestFirst, (r) => (r.stats ? (new Date(r.finished) - new Date(r.started)) / 1000 : null), axisSeconds, 60));
+  });
+  render($("job-runs"), key, () => runs.length ? runsTable(runs.slice(0, 10), false)
+    : h("div", { className: "panel" }, empty("No runs yet", "Run the job now, or wait for its schedule.")));
+}
+const axisSeconds = (s) => (s === 0 ? "0" : s < 60 ? `${+s.toFixed(1)} s` : s < 3600 ? `${+(s / 60).toFixed(1)} min` : `${+(s / 3600).toFixed(1)} h`);
+
+/** Open the restore view with this job's snapshots. */
+function openRestore(j) {
+  $("r-repo").value = j.repository;
+  $("r-job").replaceChildren(h("option", { value: j.name }, j.name)); // loadSnaps keeps it selected
+  location.hash = "#restore";
+}
+
 // ---- activity ------------------------------------------------------------
 
 let runLimit = 50;
@@ -305,23 +507,28 @@ async function loadRuns() {
       const filtered = $("f-job").value || $("f-status").value;
       return h("div", { className: "panel" }, filtered ? empty("No matching runs", "Change the filters to see more.") : empty("No runs yet", "Runs appear here once a job has finished."));
     }
-    const heads = [["Started"], ["Job"], ["Result"], ["Files", 1], ["Size", 1], ["Uploaded", 1], ["Duration", 1], ["Details"]];
-    return h("div", { className: "panel scroll" }, h("table", { className: "runs" },
-      h("thead", {}, h("tr", {}, heads.map(([t, num]) => h("th", { scope: "col", className: num ? "num" : "" }, t)))),
-      h("tbody", {}, shown.map(runRow))));
+    return runsTable(shown, true);
   });
 }
 
-function runRow(r) {
+/** `full` adds the job name and sizes. */
+function runsTable(runs, full) {
+  const heads = [["Started"], full && ["Job"], ["Result"], full && ["Files", 1], full && ["Size", 1], ["Uploaded", 1], ["Duration", 1], ["Details"]].filter(Boolean);
+  return h("div", { className: "panel scroll" }, h("table", { className: "runs" },
+    h("thead", {}, h("tr", {}, heads.map(([t, num]) => h("th", { scope: "col", className: num ? "num" : "" }, t)))),
+    h("tbody", {}, runs.map((r) => runRow(r, full)))));
+}
+
+function runRow(r, full) {
   const notes = [...r.messages];
   if (r.copied.length) notes.push(`Copied ${r.copied.join(", ")}`);
   if (r.forgotten_snapshots) notes.push(`Removed ${plural(r.forgotten_snapshots, "old snapshot")}`);
   const num = (v) => h("td", { className: "num" }, v);
   return h("tr", {},
-    h("td", { className: "nowrap" }, when(r.started)),
-    h("td", {}, jobTitle(r.job)),
+    h("td", { className: "nowrap time" }, when(r.started)),
+    full && h("td", { className: "job-name" }, r.job.startsWith(CHECK) ? jobTitle(r.job) : h("a", { href: "#job/" + encodeURIComponent(r.job) }, r.job)),
     h("td", {}, status(r.status)),
-    num(number(r.stats?.files)), num(bytes(r.stats?.total_bytes)), num(bytes(r.stats?.stored_bytes)), num(duration(r)),
+    full && num(number(r.stats?.files)), full && num(bytes(r.stats?.total_bytes)), num(bytes(r.stats?.stored_bytes)), num(duration(r)),
     h("td", { className: "msg" }, r.snapshot && h("div", {}, "Snapshot ", h("code", {}, r.snapshot.slice(0, 8))), notes.map((m) => h("div", {}, m))));
 }
 
@@ -357,14 +564,31 @@ async function loadSnaps() {
   }
 }
 
+function dayName(t) {
+  const d = new Date(t);
+  const midnight = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const ago = Math.round((midnight(new Date()) - midnight(d)) / 86400000);
+  if (ago === 0) return "Today";
+  if (ago === 1) return "Yesterday";
+  const year = d.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+  return d.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric", year });
+}
+
 function renderSnaps() {
   const job = $("r-job").value;
   const list = restore.snaps.filter((s) => !job || s.job === job);
-  $("snaps").replaceChildren(...(list.length ? list.map((s) => h("button", {
+  let lastDay = null;
+  const heading = (s) => {
+    const day = dayName(s.time);
+    if (day === lastDay) return [];
+    lastDay = day;
+    return [h("div", { className: "day" }, day)];
+  };
+  $("snaps").replaceChildren(...(list.length ? list.flatMap((s) => [...heading(s), h("button", {
     type: "button", className: "snap", "aria-pressed": String(restore.snap?.id === s.id), "data-id": s.id,
     onclick: () => openSnap(s) },
-    h("b", {}, when(s.time)),
-    h("span", {}, `${s.job} on ${s.hostname} · ${plural(s.stats.files, "file")} · ${bytes(s.stats.total_bytes)}`)))
+    h("b", {}, new Date(s.time).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })),
+    h("span", {}, `${s.job} on ${s.hostname} · ${plural(s.stats.files, "file")} · ${bytes(s.stats.total_bytes)}`))])
     : [empty("No snapshots", "This repository has no restore points yet.")]));
 }
 
@@ -514,25 +738,35 @@ async function copy(value, element) {
 
 // ---- page ----------------------------------------------------------------
 
-const VIEWS = ["jobs", "activity", "restore"];
+const VIEWS = ["jobs", "job", "activity", "restore"];
 let view = null;
 
 function route() {
   const wanted = location.hash.slice(1);
   if (wanted === "main") return; // skip link
-  const next = VIEWS.includes(wanted) ? wanted : "jobs";
-  if (next === view) return;
+  let next = VIEWS.includes(wanted) && wanted !== "job" ? wanted : "jobs";
+  let name = null;
+  if (wanted.startsWith("job/")) {
+    try {
+      name = decodeURIComponent(wanted.slice(4));
+      next = "job";
+    } catch { /* a damaged link: show all jobs */ }
+  }
+  if (next === view && name === jobName) return;
+  jobName = name;
+  showTip(null);
   view = next;
   scrollTo(0, 0);
   for (const v of VIEWS) $("view-" + v).hidden = v !== view;
   for (const a of document.querySelectorAll("nav a")) {
-    if (a.hash === "#" + view) a.setAttribute("aria-current", "page");
+    if (a.hash === "#" + (view === "job" ? "jobs" : view)) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   }
   if (overview) enterView();
 }
 
 function enterView() {
+  if (view === "job") loadJob().catch(showOffline);
   if (view === "activity") loadRuns().catch(showOffline);
   if (view === "restore") loadSnaps();
 }
@@ -582,6 +816,7 @@ async function refresh() {
     renderRepos(data.repositories);
     if (first) enterView();
     else if (view === "activity") await loadRuns();
+    else if (view === "job") await loadJob();
     if (data.jobs.some((j) => j.running_since) || data.repositories.some((r) => r.checking_since)) delay = 1500;
   } catch (e) {
     showOffline(e);
@@ -616,16 +851,22 @@ $("more").addEventListener("click", () => { runLimit = Math.min(runLimit + 100, 
 $("r-repo").addEventListener("change", loadSnaps);
 $("r-job").addEventListener("change", renderSnaps);
 
-document.addEventListener("mouseover", (e) => {
-  const el = e.target.closest?.("[data-tip]");
+$("job-search").addEventListener("input", () => overview && renderJobs(overview.jobs));
+
+function showTip(target) {
+  const el = target?.closest?.("[data-tip]");
   const tip = $("tip");
+  tipOwner = el || null;
   tip.hidden = !el;
   if (!el) return;
   tip.textContent = el.dataset.tip;
   const r = el.getBoundingClientRect();
   tip.style.left = Math.max(8, Math.min(r.left + r.width / 2 - tip.offsetWidth / 2, innerWidth - tip.offsetWidth - 8)) + "px";
   tip.style.top = (r.top > tip.offsetHeight + 16 ? r.top - tip.offsetHeight - 8 : r.bottom + 8) + "px";
-});
+}
+document.addEventListener("mouseover", (e) => showTip(e.target));
+document.addEventListener("focusin", (e) => showTip(e.target.matches(":focus-visible") ? e.target : null));
+document.addEventListener("focusout", () => showTip(null));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 addEventListener("hashchange", route);
 

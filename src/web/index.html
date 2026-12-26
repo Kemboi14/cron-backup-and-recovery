@@ -35,8 +35,22 @@
 
   <section id="view-jobs" aria-label="Jobs" hidden>
     <div id="health" class="health"></div>
+    <div class="list-head">
+      <h2>Jobs</h2>
+      <input type="search" id="job-search" placeholder="Find a job" aria-label="Find a job" hidden>
+    </div>
     <div id="job-list" class="jobs"></div>
     <div id="repos"></div>
+  </section>
+
+  <section id="view-job" aria-labelledby="job-title" hidden>
+    <a class="back" href="#jobs">All jobs</a>
+    <div id="job-head"></div>
+    <div id="job-charts"></div>
+    <div class="columns">
+      <div><h3 class="part">Recent runs</h3><div id="job-runs"></div></div>
+      <div><h3 class="part">Settings</h3><div id="job-settings"></div></div>
+    </div>
   </section>
 
   <section id="view-activity" aria-labelledby="activity-title" hidden>

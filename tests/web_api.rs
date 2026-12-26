@@ -33,7 +33,12 @@ async fn start(token: Option<&str>) -> Server {
     config.repositories.insert("r".into(), rc);
     config.jobs.insert(
         "j".into(),
-        JobConfig { repository: "r".into(), sources: vec![src], ..Default::default() },
+        JobConfig {
+            repository: "r".into(),
+            sources: vec![src],
+            post_command: Some("true secret-in-command".into()),
+            ..Default::default()
+        },
     );
     let (stop, stopped) = watch::channel(false);
     let listener = web::bind("127.0.0.1:0", false).await.unwrap();
@@ -72,6 +77,8 @@ async fn run_a_job_and_browse_its_snapshot() {
     }
     assert_eq!(job["last"]["status"], "success", "{job}");
     assert_eq!(job["recent"].as_array().unwrap().len(), 1);
+    assert_eq!(job["settings"]["post_command"], true);
+    assert!(!job.to_string().contains("secret-in-command"), "commands may hold secrets");
 
     assert_eq!(s.json("/api/history?status=success&job=j").await.as_array().unwrap().len(), 1);
     assert!(s.json("/api/history?status=failed").await.as_array().unwrap().is_empty());
