@@ -336,7 +336,12 @@ async fn overview(State(st): State<AppState>) -> Response {
                     && schedule
                         .zip(s.last)
                         .is_some_and(|(sch, last)| scheduler::missed_run(&sch, last.started, grace)),
-                sources: job.sources.iter().map(|p| p.display().to_string()).collect(),
+                sources: job
+                    .sources
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .chain(job.databases.iter().map(|d| d.label()))
+                    .collect(),
                 copy_to: &job.copy_to,
                 running_since: active.map(|r| r.since),
                 progress: active.map(|r| ProgressView {
@@ -384,6 +389,7 @@ async fn overview(State(st): State<AppState>) -> Response {
     Json(json!({
         "hostname": crate::repo::hostname(),
         "version": env!("CARGO_PKG_VERSION"),
+        "windows": cfg!(windows),
         "now": Utc::now().to_rfc3339(),
         "jobs": jobs,
         "repositories": repositories,

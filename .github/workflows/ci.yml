@@ -34,3 +34,45 @@ jobs:
           key: backends-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo build --locked --release
       - run: PATH="$PATH:/usr/sbin" scripts/test-backends.sh
+  databases:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y postgresql mariadb-server redis-server sqlite3
+      - run: sudo systemctl stop postgresql mariadb redis-server || true
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: backends-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --locked --release
+      - run: PATH="$(echo /usr/lib/postgresql/*/bin | cut -d' ' -f1):$PATH:/usr/sbin" scripts/test-databases.sh
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --locked --lib --test end_to_end --test resilience --test web_api
+      - run: cargo build --locked --release
+      # The runner is an administrator, so shadow copies and the installer can be tested too.
+      - run: powershell -ExecutionPolicy Bypass -File scripts\test-windows.ps1 target\release\cbr.exe -Vss
+      - name: Install, open the dashboard and uninstall
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\deploy\install-windows.ps1 -Cbr target\release\cbr.exe
+          Start-Sleep 5
+          Invoke-RestMethod http://127.0.0.1:8484/api/overview
+          .\deploy\install-windows.ps1 -Uninstall
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cbr-windows-x64
+          path: |
+            target/release/cbr.exe
+            deploy/install-windows.ps1

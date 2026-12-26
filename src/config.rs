@@ -1,5 +1,6 @@
 //! Configuration file handling (TOML).
 
+use crate::database::DatabaseConfig;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -86,6 +87,10 @@ fn default_state_dir() -> PathBuf {
     if let Some(dir) = crate::ssh::original_state_home() {
         return PathBuf::from(dir).join("cbr");
     }
+    if cfg!(windows) {
+        let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("ProgramData"));
+        return PathBuf::from(base.unwrap_or_else(|| "C:\\ProgramData".into())).join("cbr");
+    }
     if let Ok(home) = std::env::var("HOME") {
         return PathBuf::from(home).join(".local/state/cbr");
     }
@@ -121,7 +126,11 @@ pub struct RepoConfig {
 #[serde(deny_unknown_fields)]
 pub struct JobConfig {
     pub repository: String,
+    #[serde(default)]
     pub sources: Vec<PathBuf>,
+    /// Databases to back up with their own tools.
+    #[serde(default)]
+    pub databases: Vec<DatabaseConfig>,
     /// Cron expression, e.g. "0 2 * * *" (5 fields), "0 0 2 * * *" (6 fields) or "@daily".
     pub schedule: Option<String>,
     #[serde(default)]
@@ -139,6 +148,9 @@ pub struct JobConfig {
     /// Do not cross filesystem boundaries while scanning sources.
     #[serde(default)]
     pub one_file_system: bool,
+    /// Windows: read from a shadow copy, so that files in use can be backed up.
+    #[serde(default)]
+    pub vss: bool,
     /// Shell command run before the backup; a failure aborts the job.
     pub pre_command: Option<String>,
     /// Shell command run after the job (gets CBR_JOB, CBR_STATUS, CBR_SNAPSHOT).
@@ -190,10 +202,15 @@ impl Config {
     }
 
     /// Default config location: $CBR_CONFIG, /etc/cbr/cbr.toml or ~/.config/cbr/cbr.toml.
+    /// Windows: %ProgramData%\cbr\cbr.toml or %APPDATA%\cbr\cbr.toml.
     pub fn default_path() -> PathBuf {
-        let system = PathBuf::from("/etc/cbr/cbr.toml");
-        if let Ok(home) = std::env::var("HOME") {
-            let user = PathBuf::from(home).join(".config/cbr/cbr.toml");
+        let (system, user) = if cfg!(windows) {
+            let data = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
+            (PathBuf::from(data).join("cbr").join("cbr.toml"), std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("cbr").join("cbr.toml")))
+        } else {
+            (PathBuf::from("/etc/cbr/cbr.toml"), std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/cbr/cbr.toml")))
+        };
+        if let Some(user) = user {
             if user.exists() || !system.exists() {
                 return user;
             }
@@ -229,8 +246,18 @@ impl Config {
                     bail!("job '{name}' cannot copy to its own repository");
                 }
             }
-            if job.sources.is_empty() {
-                bail!("job '{name}' has no sources");
+            if job.sources.is_empty() && job.databases.is_empty() {
+                bail!("job '{name}' has no sources and no databases");
+            }
+            let mut dumps = std::collections::HashSet::new();
+            for db in &job.databases {
+                db.validate().with_context(|| format!("job '{name}'"))?;
+                if !dumps.insert(db.repo_path()) {
+                    bail!("job '{name}' has two databases called '{}'; give them different names", db.label());
+                }
+            }
+            if job.vss && !cfg!(windows) {
+                bail!("job '{name}': `vss` works only on Windows");
             }
             if let Some(expr) = &job.schedule {
                 crate::scheduler::parse_schedule(expr)
@@ -275,7 +302,7 @@ impl Config {
         if let Some(r) = self.repositories.get(name) {
             return Ok(r.clone());
         }
-        if name.contains('/') {
+        if name.contains('/') || (cfg!(windows) && name.contains('\\')) {
             let mut options = BTreeMap::new();
             options.insert("root".to_string(), name.to_string());
             return Ok(RepoConfig {

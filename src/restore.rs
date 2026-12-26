@@ -59,7 +59,29 @@ fn safe_join(target: &Path, node: &Node) -> Result<PathBuf> {
             _ => bail!("refusing unsafe path in snapshot: {}", node.path),
         }
     }
+    #[cfg(windows)]
+    {
+        // "name:stream" would write to a hidden stream of another file.
+        if node.path.contains([':', '\\']) {
+            bail!("Windows does not allow this file name: {}", node.path);
+        }
+        if target == Path::new("/") || target == Path::new("\\") {
+            return Ok(original_location(&node.path));
+        }
+    }
     Ok(target.join(rel_path))
+}
+
+/// Reverse of the repository path of a Windows path: "C/x" is `C:\x`, "nas/share/x" is `\\nas\share\x`.
+#[cfg(windows)]
+fn original_location(path: &str) -> PathBuf {
+    let (first, rest) = path.split_once('/').unwrap_or((path, ""));
+    let rest = rest.replace('/', "\\");
+    if first.len() == 1 {
+        PathBuf::from(format!("{first}:\\{rest}"))
+    } else {
+        PathBuf::from(format!("\\\\{first}\\{rest}"))
+    }
 }
 
 fn system_time(node: &Node) -> SystemTime {
@@ -105,7 +127,15 @@ fn set_metadata(path: &Path, node: &Node) -> u64 {
 }
 
 fn set_mtime(path: &Path, node: &Node) {
-    if let Ok(f) = std::fs::File::open(path) {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS to open a folder
+        std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(path)
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path);
+    if let Ok(f) = file {
         let _ = f.set_modified(system_time(node));
     }
 }
@@ -131,6 +161,8 @@ enum FileOutcome {
 /// Create a temporary file only the current user can read. An existing file (or a symlink
 /// planted by someone else) is removed, never written through.
 fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    crate::windows::make_writable(path);
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -186,6 +218,8 @@ async fn write_file(repo: &Repo, node: &Node, tmp: &Path, dest: &Path) -> Result
     let _ = std_file.set_modified(system_time(node));
     drop(std_file);
     let attributes_failed = set_metadata(tmp, node);
+    #[cfg(windows)]
+    crate::windows::make_writable(dest);
     tokio::fs::rename(tmp, dest)
         .await
         .with_context(|| format!("moving into place {}", dest.display()))?;
@@ -282,8 +316,17 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
         }
         #[cfg(unix)]
         let res = std::os::unix::fs::symlink(target, &dest);
-        #[cfg(not(unix))]
-        let res: std::io::Result<()> = Err(std::io::Error::other("symlinks unsupported"));
+        #[cfg(windows)]
+        let res = {
+            // Files and folders were restored before, so the kind of the target is known.
+            let is_dir = dest.parent().is_some_and(|p| p.join(&target).is_dir());
+            if is_dir {
+                std::os::windows::fs::symlink_dir(&target, &dest)
+                    .or_else(|e| if crate::windows::junction(Path::new(&target), &dest) { Ok(()) } else { Err(e) })
+            } else {
+                std::os::windows::fs::symlink_file(&target, &dest)
+            }
+        };
         match res {
             Ok(()) => {
                 set_owner(&dest, n);

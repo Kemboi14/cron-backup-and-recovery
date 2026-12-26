@@ -1,4 +1,4 @@
-use cron_backup_recovery::backup::{backup, BackupOptions};
+use cron_backup_recovery::backup::{backup, repo_path, BackupOptions};
 use cron_backup_recovery::config::{RepoConfig, Retention};
 use cron_backup_recovery::repo::Repo;
 use cron_backup_recovery::restore::{restore, RestoreOptions};
@@ -39,7 +39,7 @@ fn write(path: &Path, data: &[u8]) {
 fn assert_same_tree(src: &Path, restored_root: &Path) {
     for entry in walkdir::WalkDir::new(src) {
         let entry = entry.unwrap();
-        let rel = entry.path().to_string_lossy().trim_start_matches('/').to_string();
+        let rel = repo_path(entry.path()).0;
         let dest = restored_root.join(rel);
         let ft = entry.file_type();
         if ft.is_file() {
@@ -135,8 +135,8 @@ async fn full_lifecycle() {
         .await
         .unwrap();
     assert_eq!(st.errors, 0);
-    let restored_src = out1.join(src.to_string_lossy().trim_start_matches('/'));
-    assert_eq!(std::fs::read(restored_src.join("media/big.bin")).unwrap(), v1_big);
+    let restored_src = out1.join(repo_path(&src).0);
+    assert!(std::fs::read(restored_src.join("media/big.bin")).unwrap() == v1_big, "big.bin differs");
     assert!(restored_src.join("docs/empty.txt").exists());
     assert!(!restored_src.join("cache/skip.tmp").exists());
     assert_same_tree_rel(&v1_dir, &restored_src);
@@ -150,12 +150,12 @@ async fn full_lifecycle() {
 
     // --- partial restore of the latest snapshot -----------------------------------
     let out2 = tmp.path().join("restore2");
-    let include = format!("{}/docs", src.to_string_lossy().trim_start_matches('/'));
+    let include = format!("{}/docs", repo_path(&src).0);
     let st = restore(&repo, &s2.id, &RestoreOptions { target: out2.clone(), include: vec![include], overwrite: true, ..Default::default() })
         .await
         .unwrap();
     assert_eq!(st.files, 2);
-    let r2 = out2.join(src.to_string_lossy().trim_start_matches('/'));
+    let r2 = out2.join(repo_path(&src).0);
     assert_eq!(std::fs::read(r2.join("docs/new.txt")).unwrap(), b"brand new");
     assert!(!r2.join("media").exists());
 
@@ -188,7 +188,7 @@ async fn full_lifecycle() {
     restore(&offsite, &s2.id, &RestoreOptions { target: out4.clone(), overwrite: true, ..Default::default() })
         .await
         .unwrap();
-    let r4 = out4.join(src.to_string_lossy().trim_start_matches('/'));
+    let r4 = out4.join(repo_path(&src).0);
     assert_eq!(std::fs::read(r4.join("media/big.bin")).unwrap(), big);
 
     // --- corruption is detected ------------------------------------------------------

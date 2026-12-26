@@ -157,22 +157,13 @@ impl JobRun {
 }
 
 async fn run_hook(cmd: &str, envs: &[(&str, String)], timeout: Option<Duration>) -> Result<()> {
-    #[cfg(unix)]
-    let mut command = {
-        let mut c = tokio::process::Command::new("sh");
-        c.arg("-c").arg(cmd);
-        if timeout.is_some() {
-            c.process_group(0); // so that everything the command started can be stopped
-        }
-        c
-    };
-    #[cfg(not(unix))]
-    let mut command = {
-        let mut c = tokio::process::Command::new("cmd");
-        c.arg("/C").arg(cmd);
-        c
-    };
+    let mut command = crate::database::shell_command(cmd);
     crate::ssh::restore_env(&mut command);
+    let mut command = tokio::process::Command::from(command);
+    #[cfg(unix)]
+    if timeout.is_some() {
+        command.process_group(0); // so that everything the command started can be stopped
+    }
     command.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     for (k, v) in envs {
         command.env(k, v);
@@ -234,6 +225,16 @@ async fn kill_group(child: &mut tokio::process::Child) {
             return;
         }
         unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        // Also stops what the command started.
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
     }
     let _ = child.kill().await;
 }
@@ -443,6 +444,8 @@ async fn run_steps(
             exclude: job.exclude.clone(),
             tags: job.tags.clone(),
             one_file_system: job.one_file_system,
+            databases: job.databases.clone(),
+            vss: job.vss,
             progress: Some(progress.backup.clone()),
         },
     )
@@ -704,9 +707,18 @@ pub async fn shutdown_signal() {
             _ = term.recv() => {}
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        use tokio::signal::windows;
+        let mut close = windows::ctrl_close().expect("install close handler");
+        let mut brk = windows::ctrl_break().expect("install break handler");
+        let mut shutdown = windows::ctrl_shutdown().expect("install shutdown handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = close.recv() => {}
+            _ = brk.recv() => {}
+            _ = shutdown.recv() => {}
+        }
     }
 }
 

@@ -138,3 +138,18 @@ post_command = "echo \"job $CBR_JOB finished: $CBR_STATUS ($CBR_SNAPSHOT)\" | lo
 [jobs.database.retention]
 keep_daily = 14
 keep_monthly = 6
+
+# Databases are backed up with their own tools; see "Databases" in the README.
+# [jobs.databases]
+# repository = "local"
+# schedule = "0 1 * * *"
+#
+# [[jobs.databases.databases]]
+# type = "postgresql"             # mysql, mariadb, mongodb, redis, sqlite, mssql, hana, command
+# run_as = "postgres"
+#
+# [[jobs.databases.databases]]
+# type = "hana"
+# database = "HDB"
+# user_key = "CBRBACKUP"          # made with hdbuserstore
+# staging_dir = "/hana/backup/cbr"

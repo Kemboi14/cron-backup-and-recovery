@@ -8,11 +8,13 @@ use cron_backup_recovery::repo::Repo;
 use cron_backup_recovery::restore::{restore, RestoreOptions};
 use cron_backup_recovery::scheduler::{self, Status};
 use cron_backup_recovery::{copy, maintenance, open_repo, ssh, storage};
+use futures::StreamExt;
 use humansize::{format_size, BINARY};
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 
 #[derive(Parser)]
 #[command(
@@ -21,7 +23,8 @@ use std::sync::Arc;
     about = "Cron Backup and Recovery: scheduled, deduplicated, encrypted backups to S3 and many other backends"
 )]
 struct Cli {
-    /// Config file [default: /etc/cbr/cbr.toml or ~/.config/cbr/cbr.toml]
+    /// Config file [default: /etc/cbr/cbr.toml or ~/.config/cbr/cbr.toml;
+    /// on Windows %ProgramData%\cbr\cbr.toml or %APPDATA%\cbr\cbr.toml]
     #[arg(short, long, global = true, env = "CBR_CONFIG")]
     config: Option<PathBuf>,
     /// More logging (-v debug, -vv trace)
@@ -71,6 +74,9 @@ enum Command {
         tag: Vec<String>,
         #[arg(short = 'x', long)]
         one_file_system: bool,
+        /// Windows: read from a shadow copy, so that files in use are included (needs administrator)
+        #[arg(long)]
+        vss: bool,
     },
     /// List snapshots (restore points)
     Snapshots {
@@ -112,6 +118,18 @@ enum Command {
         /// Only show what would be restored
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Write one file of a snapshot to standard output, e.g. to pipe a dump into a database
+    Cat {
+        #[command(flatten)]
+        repo: RepoArg,
+        /// Snapshot id (prefix) or `latest`
+        snapshot: String,
+        /// Path of the file, as printed by `cbr ls`
+        path: String,
+        /// With `latest`: pick the latest snapshot of this job
+        #[arg(long)]
+        job: Option<String>,
     },
     /// Show what changed between two snapshots
     Diff {
@@ -449,11 +467,11 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             });
         }
 
-        Command::Backup { repo, paths, job, exclude, tag, one_file_system } => {
+        Command::Backup { repo, paths, job, exclude, tag, one_file_system, vss } => {
             let r = open_repo(&config, &repo.repo, true).await?;
             let snap = backup(
                 &r,
-                &BackupOptions { job, sources: paths, exclude, tags: tag, one_file_system, progress: None },
+                &BackupOptions { job, sources: paths, exclude, tags: tag, one_file_system, vss, databases: Vec::new(), progress: None },
             )
             .await?;
             let st = &snap.stats;
@@ -573,6 +591,25 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             if st.errors > 0 {
                 return Ok(3);
             }
+        }
+
+        Command::Cat { repo, snapshot, path, job } => {
+            let r = open_repo(&config, &repo.repo, true).await?;
+            let snap = r.find_snapshot(&snapshot, job.as_deref()).await?;
+            let tree = r.load_tree(&snap.id).await?;
+            let path = path.trim_start_matches('/');
+            let node = tree
+                .nodes
+                .iter()
+                .find(|n| n.path == path && n.kind == NodeKind::File)
+                .with_context(|| format!("snapshot {} has no file '{path}'", snap.short_id()))?;
+            quiet_broken_pipe();
+            let mut out = tokio::io::stdout();
+            let mut chunks = futures::stream::iter(&node.chunks).map(|id| r.get_chunk(id)).buffered(4);
+            while let Some(data) = chunks.next().await {
+                out.write_all(&data?).await?;
+            }
+            out.flush().await?;
         }
 
         Command::Diff { repo, from, to } => {
@@ -767,7 +804,12 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                     job.repository,
                     job.schedule.as_deref().unwrap_or("-"),
                     next,
-                    job.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                    job.sources
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .chain(job.databases.iter().map(|d| d.label()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 );
             }
         }

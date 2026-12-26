@@ -105,7 +105,12 @@ fn pid_scope() -> Option<String> {
     Some(format!("{}/{}", boot.trim(), ns.display()))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn pid_scope() -> Option<String> {
+    crate::windows::machine_id()
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn pid_scope() -> Option<String> {
     None
 }
@@ -118,10 +123,8 @@ pub(crate) fn process_exists(pid: u32) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn process_exists(_pid: u32) -> bool {
-    true
-}
+#[cfg(windows)]
+pub(crate) use crate::windows::process_exists;
 
 /// A held repository lock, renewed in the background until released.
 /// Release it with [`Repo::unlock`].

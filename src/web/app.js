@@ -534,7 +534,7 @@ function runRow(r, full) {
 
 // ---- restore -------------------------------------------------------------
 
-const restore = { repo: null, snaps: [], snap: null, path: "", query: "", picked: new Set(), target: "/tmp/restore", overwrite: true, dry: true };
+const restore = { repo: null, snaps: [], snap: null, path: "", query: "", picked: new Set(), target: null, overwrite: true, dry: true };
 
 const parentsPicked = (path) => [...restore.picked].some((p) => path.startsWith(p + "/"));
 
@@ -691,19 +691,23 @@ function renderFiles(list, query) {
   }
 }
 
-const quote = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
+// PowerShell and Unix shells write a quote inside quotes differently.
+const quote = (s) => (/^[\w%+=:./-]+$/.test(s) ? s : `'${s.replaceAll("'", overview.windows ? "''" : `'\\''`)}'`);
 /** Escape glob characters, so that a file called `a[1]*.txt` matches only itself. */
-const literal = (path) => path.replace(/[\\*?[\]{}]/g, "\\$&");
+const literal = (path) => path.replace(/[*?[\]{}]/g, "[$&]").replaceAll("\\", "\\\\");
+
+const defaultTarget = () => (overview.windows ? "C:\\restore" : "/tmp/restore");
 
 function commandText() {
-  const lines = [`cbr restore -r ${quote(restore.repo)} ${restore.snap.id.slice(0, 12)} --target ${quote(restore.target || "/tmp/restore")}`];
+  const lines = [`cbr restore -r ${quote(restore.repo)} ${restore.snap.id.slice(0, 12)} --target ${quote(restore.target || defaultTarget())}`];
   for (const p of [...restore.picked].sort()) lines.push(`-i ${quote(literal(p))}`);
   if (!restore.overwrite) lines.push("--no-overwrite");
   if (restore.dry) lines.push("--dry-run");
-  return lines.join(" \\\n  ");
+  return lines.join(overview.windows ? " " : " \\\n  ");
 }
 
 function buildCommand() {
+  restore.target ??= defaultTarget();
   const text = h("pre", { tabIndex: 0 }, commandText());
   const summary = h("h3", {});
   const update = () => {
@@ -722,7 +726,7 @@ function buildCommand() {
     text,
     h("div", { className: "row" },
       h("button", { type: "button", className: "primary", onclick: () => copy(commandText(), text) }, "Copy command"),
-      h("span", { className: "muted" }, "Run it in a terminal on the server.")));
+      h("span", { className: "muted" }, overview.windows ? "Run it in PowerShell on the server." : "Run it in a terminal on the server.")));
 }
 
 async function copy(value, element) {

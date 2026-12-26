@@ -1,7 +1,10 @@
 //! File names that are not valid UTF-8, and extended attributes (including POSIX ACLs).
 
 use crate::model::Node;
-use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -62,16 +65,15 @@ pub fn read_xattrs(path: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-#[cfg(not(unix))]
-pub fn read_xattrs(_path: &Path) -> BTreeMap<String, String> {
-    BTreeMap::new()
-}
+#[cfg(windows)]
+pub use crate::windows::read_attributes as read_xattrs;
 
 /// Set the recorded attributes; returns how many could not be set.
 #[cfg(unix)]
 pub fn write_xattrs(path: &Path, node: &Node) -> u64 {
     let mut failed = 0;
-    for (name, value) in &node.xattrs {
+    // Windows permissions mean nothing here.
+    for (name, value) in node.xattrs.iter().filter(|(n, _)| !n.starts_with("windows.")) {
         let res = hex::decode(value)
             .map_err(anyhow::Error::from)
             .and_then(|v| Ok(xattr::set(path, name, &v)?));
@@ -83,9 +85,9 @@ pub fn write_xattrs(path: &Path, node: &Node) -> u64 {
     failed
 }
 
-#[cfg(not(unix))]
-pub fn write_xattrs(_path: &Path, node: &Node) -> u64 {
-    node.xattrs.len() as u64
+#[cfg(windows)]
+pub fn write_xattrs(path: &Path, node: &Node) -> u64 {
+    crate::windows::write_attributes(path, &node.xattrs)
 }
 
 #[cfg(all(test, unix))]

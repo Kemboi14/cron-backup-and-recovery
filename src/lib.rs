@@ -6,6 +6,7 @@ pub mod browse;
 pub mod config;
 pub mod copy;
 pub mod crypto;
+pub mod database;
 pub mod maintenance;
 pub mod meta;
 pub mod model;
@@ -16,6 +17,8 @@ pub mod scheduler;
 pub mod ssh;
 pub mod storage;
 pub mod web;
+#[cfg(windows)]
+mod windows;
 
 use anyhow::{bail, Result};
 use config::Config;

@@ -239,3 +239,11 @@ async fn scheduled_check_finds_damage() {
     assert!(bad.messages[0].contains("1 damaged"), "{:?}", bad.messages);
     assert!(repo.list_locks().await.unwrap().is_empty());
 }
+
+/// The dashboard writes special characters of picked files like this, as `\` is no escape on Windows.
+#[test]
+fn bracketed_patterns_match_literally() {
+    let set = cron_backup_recovery::backup::build_globset(&["C/a [[]1[]][*][{]x[}].txt".into()]).unwrap();
+    assert!(set.is_match("C/a [1]*{x}.txt"));
+    assert!(!set.is_match("C/a 1bx.txt"));
+}

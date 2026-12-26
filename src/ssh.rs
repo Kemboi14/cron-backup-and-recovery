@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+#[cfg(unix)]
 const PREFIX: &str = "cbr-ssh-";
 const STATE_VAR: &str = "XDG_STATE_HOME";
 
@@ -47,7 +48,7 @@ pub fn original_state_home() -> Option<OsString> {
 }
 
 /// Give a child process the environment cbr was started with.
-pub fn restore_env(command: &mut tokio::process::Command) {
+pub fn restore_env(command: &mut Command) {
     if let Some(p) = PRIVATE.get() {
         match &p.original {
             Some(v) => command.env(STATE_VAR, v),

@@ -6,6 +6,7 @@
 //! the parent snapshot are not read again (changed-block style incrementals).
 
 use crate::crypto::Keys;
+use crate::database::{self, DatabaseConfig};
 use crate::meta::{encode_name, read_xattrs};
 use crate::model::{Node, NodeKind, Snapshot, SnapshotStats, Tree};
 use crate::repo::{hostname, ChunkerParams, LockGuard, Repo};
@@ -31,6 +32,9 @@ pub struct BackupOptions {
     pub exclude: Vec<String>,
     pub tags: Vec<String>,
     pub one_file_system: bool,
+    pub databases: Vec<DatabaseConfig>,
+    /// Windows: read from a shadow copy.
+    pub vss: bool,
     /// Updated while the backup runs, for live display.
     pub progress: Option<Arc<Progress>>,
 }
@@ -70,12 +74,33 @@ fn is_excluded(set: &GlobSet, path: &Path) -> bool {
         && (set.is_match(path) || path.file_name().is_some_and(|n| set.is_match(n)))
 }
 
+/// Repository path of a Windows path: `C:\Users\x` is `C/Users/x`, `\\server\share` is `server/share`.
+fn windows_repo_path(path: &str) -> String {
+    let path = simplify(path).replace('\\', "/");
+    let path = path.trim_start_matches('/').trim_end_matches('/');
+    match path.split_once(':') {
+        Some((drive, rest)) if drive.len() == 1 => format!("{}{rest}", drive.to_uppercase()),
+        _ => path.to_string(),
+    }
+}
+
+/// Remove the `\\?\` that Windows puts before full paths. Patterns are written without it.
+fn simplify(path: &str) -> String {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => rest.to_string(),
+        },
+        None => path.to_string(),
+    }
+}
+
 /// Repository path of a source path: absolute path without the leading '/'. The second
 /// part holds the exact bytes (hex) of a path that is not valid UTF-8.
 pub fn repo_path(path: &Path) -> (String, Option<String>) {
     let (text, raw) = encode_name(path.strip_prefix("/").unwrap_or(path).as_os_str());
     if cfg!(windows) {
-        return (text.replace('\\', "/").trim_start_matches('/').to_string(), None);
+        return (windows_repo_path(&text), None);
     }
     (text, raw)
 }
@@ -118,7 +143,10 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
     for s in &opts.sources {
         let abs = std::fs::canonicalize(s)
             .with_context(|| format!("source {} is not accessible", s.display()))?;
-        sources.push(abs);
+        sources.push(match abs.to_str() {
+            Some(text) if cfg!(windows) => PathBuf::from(simplify(text)),
+            _ => abs,
+        });
     }
     let host = hostname();
 
@@ -169,8 +197,13 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
     debug!("using {workers} chunking threads");
     let one_fs = opts.one_file_system;
     let scan_sources = sources.clone();
+    let databases = opts.databases.clone();
+    let vss = opts.vss;
     let producer = tokio::task::spawn_blocking(move || {
-        scan(scan_sources, excludes, one_fs, parent_files, shared, workers)
+        // First, so that a database that cannot be backed up fails the job early.
+        let dumps = dump_databases(&databases, &shared)?;
+        let (sources, _shadow) = read_from(scan_sources, vss)?;
+        scan(sources, dumps, excludes, one_fs, parent_files, shared, workers)
     });
 
     let progress = opts.progress.clone().unwrap_or_default();
@@ -222,7 +255,11 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
         time: Utc::now(),
         hostname: host,
         job: opts.job.clone(),
-        paths: sources.iter().map(|p| p.display().to_string()).collect(),
+        paths: sources
+            .iter()
+            .map(|p| p.display().to_string())
+            .chain(opts.databases.iter().map(DatabaseConfig::label))
+            .collect(),
         tags: opts.tags.clone(),
         parent: parent.map(|p| p.id),
         stats,
@@ -253,11 +290,79 @@ impl Shared {
     }
 }
 
+/// A source folder and where to read it: the same place, or in a shadow copy.
+struct Source {
+    path: PathBuf,
+    read: PathBuf,
+}
+
+impl Source {
+    /// The original path of something found below `read`.
+    fn original(&self, found: &Path) -> PathBuf {
+        match found.strip_prefix(&self.read) {
+            Ok(rest) if self.read != self.path && rest.as_os_str().is_empty() => self.path.clone(),
+            Ok(rest) if self.read != self.path => self.path.join(rest),
+            _ => found.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(windows)]
+type Shadow = Vec<crate::windows::ShadowCopy>;
+#[cfg(not(windows))]
+type Shadow = ();
+
+/// Decide where to read the sources. The shadow copies exist until the second value is dropped.
+fn read_from(paths: Vec<PathBuf>, vss: bool) -> Result<(Vec<Source>, Shadow)> {
+    #[cfg(windows)]
+    if vss && !paths.is_empty() {
+        let (read, shadow) = crate::windows::shadow_paths(&paths)?;
+        return Ok((paths.into_iter().zip(read).map(|(path, read)| Source { path, read }).collect(), shadow));
+    }
+    let _ = vss;
+    let sources = paths.into_iter().map(|p| Source { read: p.clone(), path: p }).collect();
+    Ok((sources, Shadow::default()))
+}
+
+/// Stream database dumps into the repository; returns their paths in the snapshot.
+fn dump_databases(databases: &[DatabaseConfig], shared: &Shared) -> Result<HashSet<String>> {
+    let mut paths = HashSet::new();
+    for db in databases {
+        database::dump(db, &mut |path, reader| {
+            let (chunks, size) = chunk_reader(reader, shared)?;
+            let now = Utc::now();
+            paths.insert(path.to_string());
+            shared.send(Msg::Node {
+                node: Node {
+                    path: path.to_string(),
+                    kind: NodeKind::File,
+                    size,
+                    mode: 0o600,
+                    mtime: now.timestamp(),
+                    mtime_nsec: 0,
+                    uid: None,
+                    gid: None,
+                    ctime_ns: None,
+                    chunks,
+                    link_target: None,
+                    raw_path: None,
+                    raw_link: None,
+                    xattrs: Default::default(),
+                },
+                unchanged: false,
+            })?;
+            Ok(size)
+        })?;
+    }
+    Ok(paths)
+}
+
 type WorkQueue = Arc<Mutex<std_mpsc::Receiver<(PathBuf, Node)>>>;
 
 /// Walk the sources on this thread; read, chunk and seal files on `workers` threads.
 fn scan(
-    sources: Vec<PathBuf>,
+    sources: Vec<Source>,
+    dumps: HashSet<String>,
     excludes: GlobSet,
     one_file_system: bool,
     parent: HashMap<String, Node>,
@@ -275,7 +380,7 @@ fn scan(
         .collect();
     drop(queue);
 
-    let mut result = walk(sources, excludes, one_file_system, parent, &shared, &work_tx);
+    let mut result = walk(sources, dumps, excludes, one_file_system, parent, &shared, &work_tx);
     drop(work_tx); // workers stop when the queue is drained
     for h in handles {
         let r = h.join().map_err(|_| anyhow!("chunking thread panicked"))?;
@@ -325,7 +430,8 @@ fn owner_of(_md: &std::fs::Metadata) -> (Option<u32>, Option<u32>) {
 }
 
 fn walk(
-    sources: Vec<PathBuf>,
+    sources: Vec<Source>,
+    dumps: HashSet<String>,
     excludes: GlobSet,
     one_file_system: bool,
     parent: HashMap<String, Node>,
@@ -334,11 +440,11 @@ fn walk(
 ) -> Result<()> {
     let mut seen: HashSet<String> = HashSet::new();
     for src in sources {
-        let walker = WalkDir::new(&src)
+        let walker = WalkDir::new(&src.read)
             .follow_links(false)
             .same_file_system(one_file_system)
             .into_iter()
-            .filter_entry(|e| !is_excluded(&excludes, e.path()));
+            .filter_entry(|e| !is_excluded(&excludes, &src.original(e.path())));
         for entry in walker {
             let entry = match entry {
                 Ok(e) => e,
@@ -348,7 +454,11 @@ fn walk(
                 }
             };
             let path = entry.path();
-            let (rel, raw_path) = repo_path(path);
+            let (rel, raw_path) = repo_path(&src.original(path));
+            if dumps.contains(&rel) {
+                shared.send(Msg::Error(format!("{}: a database dump has the same path", path.display())))?;
+                continue;
+            }
             if !seen.insert(rel.clone()) {
                 continue; // overlapping sources
             }
@@ -416,9 +526,12 @@ fn walk(
 
 /// Store a file's chunks; returns their ids and the number of bytes read.
 fn chunk_file(path: &Path, shared: &Shared) -> Result<(Vec<String>, u64)> {
+    chunk_reader(std::fs::File::open(path)?, shared)
+}
+
+fn chunk_reader(input: impl std::io::Read, shared: &Shared) -> Result<(Vec<String>, u64)> {
     let params = &shared.chunker;
-    let file = std::fs::File::open(path)?;
-    let cdc = fastcdc::v2020::StreamCDC::new(file, params.min, params.avg, params.max);
+    let cdc = fastcdc::v2020::StreamCDC::new(input, params.min, params.avg, params.max);
     let mut ids = Vec::new();
     let mut size = 0;
     for chunk in cdc {
@@ -438,4 +551,22 @@ fn chunk_file(path: &Path, shared: &Shared) -> Result<(Vec<String>, u64)> {
         ids.push(id);
     }
     Ok((ids, size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_paths() {
+        for (path, expected) in [
+            (r"C:\Users\anna\a.txt", "C/Users/anna/a.txt"),
+            (r"\\?\d:\data", "D/data"),
+            (r"C:\", "C"),
+            (r"\\?\UNC\nas\share\x", "nas/share/x"),
+            (r"\\nas\share", "nas/share"),
+        ] {
+            assert_eq!(windows_repo_path(path), expected);
+        }
+    }
 }

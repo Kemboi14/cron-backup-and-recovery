@@ -1,6 +1,6 @@
 [package]
 name = "cron-backup-recovery"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Cron Backup and Recovery (cbr): scheduled, deduplicated, encrypted backups to S3 and many other storage backends"
 license = "Apache-2.0"
@@ -10,11 +10,6 @@ rust-version = "1.89"
 [[bin]]
 name = "cbr"
 path = "src/main.rs"
-
-[features]
-default = ["sftp"]
-# SFTP relies on the system `ssh` client at runtime (Unix only).
-sftp = ["opendal/services-sftp"]
 
 [dependencies]
 opendal = { version = "0.54.1", default-features = false, features = [
@@ -73,6 +68,18 @@ rpassword = "7"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 xattr = "1"
+# SFTP relies on the system `ssh` client at runtime and does not build on Windows.
+opendal = { version = "0.54.1", default-features = false, features = ["services-sftp"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile = "3"

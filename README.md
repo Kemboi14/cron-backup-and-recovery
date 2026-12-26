@@ -1,6 +1,8 @@
 # Cron Backup and Recovery (`cbr`)
 
-Scheduled, deduplicated, compressed and encrypted backups, written in pure Rust.
+Scheduled, deduplicated, compressed and encrypted backups for Linux and Windows, written in
+Rust. It backs up files and running databases: SAP HANA, PostgreSQL, MySQL, MariaDB, SQL
+Server, MongoDB, Redis, SQLite, and anything else that has a dump command.
 `cbr` keeps forever-incremental restore points of files and folders on local disks,
 NAS, Amazon S3 and any S3-compatible service, Azure, Google Cloud, Backblaze B2,
 SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
@@ -148,6 +150,114 @@ Put passwords and credentials in `/etc/cbr/cbr.env` (mode 600), for example
 
 If you prefer plain cron, skip the daemon and call `cbr run <job>` from crontab.
 
+### Databases
+
+Copying the files of a running database gives a broken backup. `cbr` runs the database's own
+backup tool instead, so that tool must be installed where `cbr` runs:
+
+```toml
+[jobs.databases]
+repository = "nas"
+schedule = "0 1 * * *"
+
+[[jobs.databases.databases]]
+type = "postgresql"
+host = "db1"
+user = "backup"
+password = "${PG_PASSWORD}"     # given to the tool privately, not on its command line
+database = "shop"               # leave out to back up all databases
+```
+
+| `type` | Tool | Needs | In the snapshot | Tested against |
+|---|---|---|---|---|
+| `postgresql` | `pg_dump`, `pg_dumpall` | | `databases/postgresql/NAME.dump`, or `all.sql` with roles | real server |
+| `mysql` | `mysqldump` | | `databases/mysql/NAME.sql` | real server |
+| `mariadb` | `mariadb-dump` | | `databases/mariadb/NAME.sql` | real server |
+| `mongodb` | `mongodump` | | `databases/mongodb/NAME.archive` | real server |
+| `redis` | `redis-cli` | | `databases/redis/NAME.rdb` | real server |
+| `sqlite` | `sqlite3` | `path` | `databases/sqlite/NAME.db` | real database |
+| `mssql` | `sqlcmd` | `database`, `staging_dir` | `databases/mssql/NAME/….bak` | **not yet on a real server** |
+| `hana` | `hdbsql` | `user_key`, `staging_dir` | `databases/hana/NAME/…_databackup_…` | **not yet on a real server** |
+| `command` | any | `name`, `command` | `databases/command/NAME` | |
+
+* If a dump fails, the job fails and no snapshot is made. Older ones stay as they were.
+* More options: `port`, `name`, `args` (extra arguments), `program` (full path of the tool)
+  and `run_as` (system user, when `cbr` runs as root; e.g. `run_as = "postgres"`).
+* MySQL and MariaDB dumps are consistent for InnoDB tables. MongoDB dumps of a busy replica
+  set need `args = ["--oplog"]`.
+* `type = "command"` stores what a command prints, for example
+  `docker exec app tar c /data`, `slapcat` or `virsh dumpxml vm1`. In a pipeline only the last
+  command's failure is seen, unless the shell supports `set -o pipefail`.
+
+`cbr cat` writes a dump straight into a database, without a file in between:
+
+```sh
+cbr cat -r nas latest databases/postgresql/shop.dump --job databases | pg_restore -d shop_restored
+cbr cat -r nas latest databases/mariadb/shop.sql --job databases | mariadb
+cbr cat -r nas latest databases/mongodb/all.archive --job databases | mongorestore --archive
+```
+
+On Windows use `cmd` for such pipes; Windows PowerShell changes binary data. For Redis and
+SQLite, stop the program and put the restored file in place of the old one.
+
+#### SAP HANA
+
+```toml
+[jobs.hana]
+repository = "nas"
+schedule = "0 1 * * *"
+sources = ["/hana/backup/log"]          # HANA's log backups, for recovery to a point in time
+
+[[jobs.hana.databases]]                 # the system database
+type = "hana"
+name = "SYSTEMDB"
+user_key = "CBRBACKUP"
+staging_dir = "/hana/backup/cbr"
+run_as = "hdbadm"
+program = "/usr/sap/HDB/HDB00/exe/hdbsql"
+
+[[jobs.hana.databases]]                 # one entry per tenant
+type = "hana"
+database = "HDB"
+user_key = "CBRBACKUP"
+staging_dir = "/hana/backup/cbr"
+run_as = "hdbadm"
+program = "/usr/sap/HDB/HDB00/exe/hdbsql"
+```
+
+1. Create a database user in SYSTEMDB with the privileges for backups (`BACKUP ADMIN`,
+   `CATALOG READ`, and `DATABASE BACKUP ADMIN` for tenants).
+2. As `hdbadm`, store its login: `hdbuserstore -i SET CBRBACKUP HOST:30013 USER` (instance 00).
+3. Create the staging folder, owned by `hdbadm`, with room for one full data backup.
+
+HANA writes a complete data backup (`BACKUP DATA … USING FILE`) to the staging folder. `cbr`
+stores it and then deletes its own files there. To recover, restore the files from the
+snapshot and use SAP HANA cockpit or `RECOVER DATA … USING FILE` with their common prefix.
+Schedule the job more often if you need newer log backups off the server.
+
+This uses backups to files. It is not an SAP-certified Backint agent. **Try a backup and a
+recovery on a test system first**: this has been tested only with a stand-in for `hdbsql`.
+
+### Windows
+
+Build with `cargo build --release` or take `cbr.exe` from the CI run, then as administrator:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy\install-windows.ps1 -Cbr .\cbr.exe
+```
+
+This installs a background task that starts with Windows. The config is
+`C:\ProgramData\cbr\cbr.toml`; write paths in single quotes: `sources = ['C:\Users']`.
+
+* `vss = true` reads from a shadow copy, so that files in use are backed up too. It needs an
+  administrator and local drives. It does not prepare databases: use a `databases` entry for them.
+  If `cbr` is killed, the shadow copy stays; `vssadmin list shadows` shows it.
+* Permissions, owners, times, hidden and read-only attributes, long paths, symlinks and folder
+  links are kept. Alternate data streams and NTFS encryption are not.
+* `C:\Users\anna` appears in a snapshot as `C/Users/anna`. `--target /` restores to the
+  original drives. Exclude patterns use forward slashes: `"**/AppData/Local/Temp/**"`.
+* The SFTP backend is not available. `cbr` backs up files, not a bootable system image.
+
 ### Web dashboard
 
 ```toml
@@ -209,6 +319,7 @@ A useful alert is a job without a recent backup, whatever the reason:
 | `backup -r REPO PATH... [--job N] [-e GLOB]` | Ad-hoc backup |
 | `snapshots -r REPO [--job N] [--json]` | List restore points |
 | `ls -r REPO SNAP [PREFIX]` | List files in a snapshot |
+| `cat -r REPO SNAP PATH [--job N]` | Write one file of a snapshot to standard output |
 | `restore -r REPO SNAP -t DIR [-i GLOB]... [--dry-run] [--no-overwrite]` | Restore everything or selected paths (`-t /` restores in place) |
 | `diff -r REPO SNAP1 SNAP2` | Changes between snapshots |
 | `forget -r REPO --keep-daily 7 ... [--job N] [--prune] [--dry-run]` | Apply retention |
@@ -254,14 +365,13 @@ Locks are renewed while an operation runs. A lock counts as stale once its proce
 
 ## Limitations
 
-* Files and folders only. There is no image-level, VM or application-aware backup;
-  use `pre_command` to dump databases first.
+* No image-level backup of whole disks or virtual machines. Databases are backed up in full
+  each time; only changed data is uploaded.
 * Hard links are restored as separate files, and sparse files are filled in. Restoring
   ownership, and some attributes, needs root. SELinux labels are not stored.
 * A job never runs twice at the same time on one machine, as long as the daemon and
   `cbr run` use the same `state_dir`.
-* The `sftp` backend runs the system `ssh` client and works on Unix only. Build with
-  `--no-default-features` to leave it out.
+* The `sftp` backend runs the system `ssh` client and is not available on Windows.
 * An FTP server can keep a truncated chunk if the connection breaks at the wrong moment.
   Prefer SFTP, or verify all data regularly (`check_data_percent = 100`).
 * Locks are advisory files, and need a backend that lists new files immediately. Do not
@@ -273,6 +383,7 @@ Locks are renewed while an operation runs. A lock counts as stale once its proce
 ```sh
 cargo test                    # unit, end-to-end, damage/recovery and web API tests
 cargo clippy --all-targets
+scripts/test-databases.sh     # real database servers, if installed
 scripts/test-backends.sh      # full lifecycle on real S3, SFTP, WebDAV and FTP servers
 ```
 

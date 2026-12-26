@@ -36,7 +36,7 @@ async fn start(token: Option<&str>) -> Server {
         JobConfig {
             repository: "r".into(),
             sources: vec![src],
-            post_command: Some("true secret-in-command".into()),
+            post_command: Some("echo secret-in-command".into()),
             ..Default::default()
         },
     );
