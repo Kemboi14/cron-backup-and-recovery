@@ -56,10 +56,13 @@ function bytes(n) {
   while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
   return `${i && n < 100 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
 }
+// 24 hours everywhere, like the schedules in the config.
+const CLOCK = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+const clock = (t) => new Date(t).toLocaleTimeString(undefined, CLOCK);
 function when(t) {
   const d = new Date(t);
   const year = d.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
-  return d.toLocaleString(undefined, { year, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleString(undefined, { year, month: "short", day: "numeric", ...CLOCK });
 }
 function relative(t) {
   const s = Math.round((new Date(t) - Date.now()) / 1000);
@@ -264,7 +267,7 @@ function runningBox(j) {
 
 function jobRow(j, missedShown) {
   const state = stateOf(j);
-  const fact = (label, value, title) => h("div", { className: "fact", title: title || "" }, h("span", {}, label), h("b", {}, value));
+  const fact = (label, value, title, tag) => h("div", { className: "fact", title: title || "" }, h("span", {}, label), h("b", {}, value), tag && h("small", {}, tag));
   const target = [j.repository, ...j.copy_to].join(" → ");
   return h("article", { className: "job" },
     h("div", { className: "who" },
@@ -272,7 +275,8 @@ function jobRow(j, missedShown) {
       h("div", { className: "sub", title: `${j.sources.join(", ")} to ${target}` }, `${j.sources.slice(0, 2).map(shortPath).join(", ")}${j.sources.length > 2 ? ` and ${j.sources.length - 2} more` : ""} to ${target}`)),
     h("div", { className: "state" }, status(state), strip(j)),
     fact("Last backup", j.last_backup ? relative(j.last_backup.finished) : "None yet", j.last_backup && when(j.last_backup.finished)),
-    fact("Next run", j.next_run ? relative(j.next_run) : j.schedule ? "Never" : "Manual only", j.next_run && `${when(j.next_run)}. ${describeSchedule(j.schedule)}`),
+    fact("Next run", j.next_run ? relative(j.next_run) : j.schedule ? "Never" : "Manual only", j.next_run && `${when(j.next_run)}. ${describeSchedule(j.schedule)}`,
+      j.missed && missedShown && "Missed the last one"),
     fact("Size", bytes(j.last_backup?.stats?.total_bytes)),
     h("div", { className: "act" },
       h("button", { type: "button", "aria-disabled": String(!!j.running_since), "data-focus": "run-" + j.name, "aria-label": `Run ${j.name} now`,
@@ -291,11 +295,23 @@ function notices(j, missedShown = false) {
   ];
 }
 
-/** Jobs with problems first. Uses the last result, so a job does not move when it is started. */
-function byUrgency(jobs) {
-  const rank = (j) => (j.last?.status === "failed" ? 0 : j.last?.status === "warning" || j.missed ? 1 : 2);
-  return [...jobs].sort((a, b) => rank(a) - rank(b)); // stable: otherwise by name
+/** 0 failed, 1 needs a look, 2 fine. Uses the last result, so a job does not move when it is started. */
+const rank = (j) => (j.last?.status === "failed" ? 0 : j.last?.status === "warning" || j.missed ? 1 : 2);
+/** Jobs with problems first, otherwise by name. */
+const byUrgency = (jobs) => [...jobs].sort((a, b) => rank(a) - rank(b));
+
+async function runAll(names, button) {
+  if (button.getAttribute("aria-disabled") === "true") return;
+  button.setAttribute("aria-disabled", "true");
+  const results = await Promise.allSettled(names.map((n) => api(`jobs/${encodeURIComponent(n)}/run`, { method: "POST" })));
+  const failed = names.filter((_, i) => results[i].status === "rejected");
+  toast(failed.length ? `Could not start ${failed.join(", ")}` : `Started ${plural(names.length, "job")}`);
+  if (failed.length) button.setAttribute("aria-disabled", "false");
+  refresh();
 }
+
+/** Column names, once for the whole list. Narrow screens show them in every row instead. */
+const heads = (...names) => h("div", { className: "job heads", "aria-hidden": "true" }, names.map((n) => h("span", {}, n)));
 
 const SAMPLE = `[jobs.documents]
 repository = "nas"
@@ -312,9 +328,17 @@ function renderJobs(all) {
   // After downtime most jobs have missed a run: say it once instead of on every row.
   const missed = jobs.filter((j) => j.missed).map((j) => j.name);
   const together = missed.length > 1;
+  const waiting = jobs.filter((j) => j.missed && !j.running_since).map((j) => j.name);
+  const urgent = jobs.filter((j) => rank(j) < 2);
+  const fine = jobs.filter((j) => rank(j) === 2);
+  const group = (title, list, state) => list.length ? [h("h3", { className: "group-row " + state }, title, h("span", {}, number(list.length))), ...list.map((j) => jobRow(j, together))] : [];
   render(box, tick + query + JSON.stringify(jobs), () => jobs.length
-    ? [together && h("div", { className: "missed extra warning" }, `${missed.length} jobs missed a scheduled run, probably because cbr or this computer was off: ${missed.join(", ")}. Run them now, or set catch_up = true so they run by themselves.`),
-      ...jobs.map((j) => jobRow(j, together))]
+    ? [heads("Job", "Last runs", "Last backup", "Next run", "Size", ""),
+      together && h("div", { className: "missed extra warning" },
+        h("p", {}, h("b", {}, `${missed.length} jobs missed a scheduled run.`), ` cbr or this computer was probably off. Set catch_up = true to make up for this by itself.`),
+        waiting.length > 0 && h("button", { type: "button", "data-focus": "run-missed", onclick: (e) => runAll(waiting, e.currentTarget) }, `Run ${waiting.length === 1 ? "it" : `all ${waiting.length}`} now`)),
+      // One kind of job needs no headings.
+      ...(urgent.length && fine.length ? [...group("Needs attention", urgent, "warning"), ...group("No problems", fine, "")] : jobs.map((j) => jobRow(j, together)))]
     : all.length ? empty("No matching jobs", "No job name, folder, repository or tag contains this text.")
       : h("div", { className: "empty" }, h("strong", {}, "No jobs yet"), "Add one to the config file, then restart the daemon:", h("br"), h("pre", { className: "sample" }, SAMPLE)));
 }
@@ -338,7 +362,7 @@ function repoRow(r) {
 
 function renderRepos(repos) {
   render($("repos"), Math.floor(Date.now() / 30000) + JSON.stringify(repos), () => repos.length
-    ? [h("h2", {}, "Repositories"), h("div", { className: "jobs" }, repos.map(repoRow))] : null);
+    ? [h("h2", {}, "Repositories"), h("div", { className: "jobs" }, heads("Repository", "State", "Last check", "Next check", ""), repos.map(repoRow))] : null);
 }
 
 async function start(path, label, button) {
@@ -377,9 +401,9 @@ function renderReadyNote(findings, jobs) {
   const open = findings.filter((f) => f.level !== "ok");
   const worst = open.some((f) => f.level === "problem") ? "failed" : "warning";
   render($("ready-note"), JSON.stringify([worst, open.length, jobs.length]), () => jobs.length && open.length
-    ? h("a", { className: "ready-note extra " + worst, href: "#emergency" }, icon(worst),
+    ? h("a", { className: "ready-note " + worst, href: "#emergency" }, icon(worst),
       h("span", {}, worst === "failed" ? "Not ready for an emergency" : "Could be better prepared for an emergency"),
-      h("b", {}, `${open.length} of ${findings.length} to improve`)) : null);
+      h("b", {}, `See ${plural(open.length, "thing")} to improve`)) : null);
 }
 
 /** `code` in the texts of the server becomes a code element. */
@@ -402,7 +426,7 @@ function renderEmergency(data) {
   render($("drills"), Math.floor(Date.now() / 30000) + JSON.stringify(data.jobs.map((j) => [j.name, j.drill])), () => data.jobs.length
     ? [h("h2", { className: "group" }, "Restore drills"),
       h("p", { className: "about" }, "A drill restores the newest backup into a scratch folder, checks every file and database dump, and deletes it again. Your own files are not touched."),
-      h("div", { className: "jobs" }, data.jobs.map(drillRow))] : null);
+      h("div", { className: "jobs" }, heads("Job", "Result", "Last drill", "Time needed", ""), data.jobs.map(drillRow))] : null);
   render($("lost"), String(data.windows), () => [h("h2", { className: "group" }, "If this computer is lost"),
     h("p", { className: "about" }, "This page is gone then too. A recovery kit has the settings, keys, this program and the steps for a new computer. Make it here, then keep it somewhere else:"),
     h("div", { className: "kit" }, h("code", {}, "cbr recovery-kit"), h("button", { type: "button", onclick: (e) => copy("cbr recovery-kit", e.currentTarget.previousSibling) }, "Copy"))]);
@@ -503,12 +527,15 @@ function renderJobHead(j) {
       ["Next run", j.next_run ? relative(j.next_run) : "Manual only"],
       ["Size", bytes(st?.total_bytes)],
       ["Files", number(st?.files)],
+      ["Restore tested", j.drill.running_since ? "Testing now" : !j.drill.last ? "Never" : (j.drill.last.status === "failed" ? "Failed " : "") + relative(j.drill.last.finished)],
     ];
     return [
       h("div", { className: "job-head" },
         h("div", {}, h("h2", { id: "job-title" }, j.name), status(stateOf(j))),
         h("div", { className: "buttons" },
-          h("button", { type: "button", "data-focus": "snaps", onclick: () => openRestore(j) }, "Browse snapshots"),
+          h("button", { type: "button", "data-focus": "snaps", onclick: () => openRestore(j) }, "Restore files"),
+          h("button", { type: "button", "data-focus": "drill", "aria-disabled": String(!!j.drill.running_since), title: "Restores the newest backup to a scratch folder, checks it and deletes it again",
+            onclick: (e) => drillJob(j.name, e.currentTarget) }, j.drill.running_since ? "Testing" : "Test restore"),
           h("button", { type: "button", className: "primary", "data-focus": "run", "aria-disabled": String(!!j.running_since),
             onclick: (e) => runJob(j.name, e.currentTarget) }, j.running_since ? "Running" : "Run now"))),
       ...notices(j),
@@ -571,34 +598,45 @@ async function loadRuns() {
   });
 }
 
-/** `full` adds the job name and sizes. */
+/** `full` adds the job name and sizes, and groups the runs by day. */
 function runsTable(runs, full) {
+  let day = null;
+  const rows = runs.flatMap((r) => {
+    const heading = full && dayName(r.started) !== day && (day = dayName(r.started));
+    return [heading && h("tr", { className: "day-row" }, h("th", { colSpan: 8, scope: "colgroup" }, heading)), runRow(r, full)].filter(Boolean);
+  });
   const heads = [["Started"], full && ["Job"], ["Result"], full && ["Files", 1], full && ["Size", 1], ["Uploaded", 1], ["Duration", 1], ["Details"]].filter(Boolean);
   return h("div", { className: "panel scroll" }, h("table", { className: "runs" },
     h("thead", {}, h("tr", {}, heads.map(([t, num]) => h("th", { scope: "col", className: num ? "num" : "" }, t)))),
-    h("tbody", {}, runs.map((r) => runRow(r, full)))));
+    h("tbody", {}, rows)));
 }
 
 function runRow(r, full) {
-  const notes = [...r.messages];
-  if (r.copied.length) notes.push(`Copied ${r.copied.join(", ")}`);
-  if (r.forgotten_snapshots) notes.push(`Removed ${plural(r.forgotten_snapshots, "old snapshot")}`);
+  // Routine facts share one line; messages get their own.
+  const saved = r.snapshot && !r.job.startsWith(DRILL);
+  const routine = [
+    saved && h("a", { href: `#restore/${encodeURIComponent(r.repository)}/${r.snapshot}`, title: "Browse and restore its files" }, "Snapshot ", r.snapshot.slice(0, 8)),
+    r.copied.length > 0 && `copied to ${[...new Set(r.copied.map((c) => c.split(":")[0]))].join(", ")}`,
+    r.forgotten_snapshots > 0 && `${number(r.forgotten_snapshots)} old removed`,
+  ].filter(Boolean).flatMap((part, i) => (i ? [" · ", part] : [part]));
   const num = (v) => h("td", { className: "num" }, v);
   return h("tr", {},
-    h("td", { className: "nowrap time" }, when(r.started)),
+    h("td", { className: "nowrap time", title: when(r.started) }, full ? clock(r.started) : when(r.started)),
     full && h("td", { className: "job-name" }, r.job.startsWith(CHECK) || r.job.startsWith(DRILL) ? jobTitle(r.job) : h("a", { href: "#job/" + encodeURIComponent(r.job) }, r.job)),
     h("td", {}, status(r.status)),
     full && num(number(r.stats?.files)), full && num(bytes(r.stats?.total_bytes)), num(bytes(r.stats?.stored_bytes)), num(duration(r)),
-    h("td", { className: "msg" }, r.snapshot && h("div", {}, "Snapshot ", h("code", {}, r.snapshot.slice(0, 8))), notes.map((m) => h("div", {}, m))));
+    h("td", { className: "msg" }, r.messages.map((m) => h("div", { className: r.status === "success" ? "" : "said" }, m)), routine.length > 0 && h("div", {}, routine)));
 }
 
 // ---- restore -------------------------------------------------------------
 
-const restore = { repo: null, snaps: [], snap: null, path: "", query: "", picked: new Set(), target: null, overwrite: true, dry: true };
+const restore = { repo: null, snaps: [], snap: null, path: "", query: "", picked: new Set(), target: null, original: false, overwrite: true, dry: true, wanted: null, jobChosen: false };
 
 const parentsPicked = (path) => [...restore.picked].some((p) => path.startsWith(p + "/"));
 
 async function loadSnaps() {
+  if (restore.link && overview.repositories.some((r) => r.name === restore.link)) $("r-repo").value = restore.link;
+  restore.link = null;
   const repo = $("r-repo").value;
   restore.repo = repo;
   restore.snap = null;
@@ -612,11 +650,17 @@ async function loadSnaps() {
     const snaps = await api(`repositories/${encodeURIComponent(repo)}/snapshots`);
     if (restore.repo !== repo) return;
     restore.snaps = snaps;
-    const wanted = $("r-job").value;
+    const linked = restore.wanted && snaps.find((s) => s.id === restore.wanted);
+    const missing = restore.wanted && !linked;
+    restore.wanted = null;
+    const wanted = linked ? linked.job : $("r-job").value;
     const names = [...new Set(snaps.map((s) => s.job))].sort();
     $("r-job").replaceChildren(h("option", { value: "" }, "All jobs"), ...names.map((n) => h("option", { value: n }, n)));
-    $("r-job").value = names.includes(wanted) ? wanted : "";
+    // One job at a time is what people look for; "All jobs" stays if it was chosen.
+    $("r-job").value = names.includes(wanted) ? wanted : restore.jobChosen ? "" : snaps[0]?.job || "";
     renderSnaps();
+    if (missing) toast("That snapshot no longer exists. Showing the newest one.");
+    openFirst(linked);
   } catch (e) {
     if (restore.repo !== repo) return;
     $("snaps").replaceChildren(h("div", { className: "empty" }, h("strong", {}, "Could not list snapshots"), h("p", {}, e.message),
@@ -634,9 +678,19 @@ function dayName(t) {
   return d.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric", year });
 }
 
+/** Show files right away: the given snapshot, or the newest in the list. */
+function openFirst(snap) {
+  const job = $("r-job").value;
+  const first = snap || restore.snaps.find((s) => !job || s.job === job);
+  if (!first) return showBrowserHint();
+  openSnap(first, true);
+  $("snaps").querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest" });
+}
+
 function renderSnaps() {
   const job = $("r-job").value;
   const list = restore.snaps.filter((s) => !job || s.job === job);
+  const hosts = new Set(list.map((s) => s.hostname)).size > 1;
   let lastDay = null;
   const heading = (s) => {
     const day = dayName(s.time);
@@ -647,8 +701,8 @@ function renderSnaps() {
   $("snaps").replaceChildren(...(list.length ? list.flatMap((s) => [...heading(s), h("button", {
     type: "button", className: "snap", "aria-pressed": String(restore.snap?.id === s.id), "data-id": s.id,
     onclick: () => openSnap(s) },
-    h("b", {}, new Date(s.time).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })),
-    h("span", {}, `${s.job} on ${s.hostname} · ${plural(s.stats.files, "file")} · ${bytes(s.stats.total_bytes)}`))])
+    h("b", {}, clock(s.time), !job && ` ${s.job}`, s === list[0] && h("em", {}, "Newest")),
+    h("span", {}, [hosts && s.hostname, plural(s.stats.files, "file"), bytes(s.stats.total_bytes)].filter(Boolean).join(" · ")))])
     : [empty("No snapshots", "This repository has no restore points yet.")]));
 }
 
@@ -656,8 +710,11 @@ function showBrowserHint() {
   $("browser").replaceChildren(empty("Choose a snapshot", "Then browse its files and pick what to restore."));
 }
 
-function openSnap(s) {
+/** `quiet`: opened by the page itself, so do not scroll there. */
+function openSnap(s, quiet = false) {
+  const before = restore.snap;
   restore.snap = s;
+  history.replaceState(null, "", `#restore/${encodeURIComponent(restore.repo)}/${s.id}`);
   restore.picked.clear();
   restore.query = "";
   for (const b of $("snaps").querySelectorAll(".snap")) b.setAttribute("aria-pressed", String(b.dataset.id === s.id));
@@ -675,10 +732,11 @@ function openSnap(s) {
     h("div", { className: "command", id: "command" }));
   // Start in the folder that was backed up instead of at the root of the disk.
   const source = s.paths.length === 1 ? s.paths[0].replaceAll("\\", "/").replace(/^\/+/, "") : "";
-  restore.path = source;
+  // Going through older versions of the same job: stay in the folder.
+  if (before?.job !== s.job) restore.path = source;
   buildCommand();
   loadFiles();
-  if (matchMedia("(max-width: 860px)").matches) $("browser").scrollIntoView();
+  if (!quiet && matchMedia("(max-width: 860px)").matches) $("browser").scrollIntoView();
 }
 
 function go(path) {
@@ -721,7 +779,7 @@ function renderFiles(list, query) {
   const box = $("files");
   box.scrollTop = 0;
   if (!list.total) {
-    box.replaceChildren(query ? empty("Nothing found", "No file or folder name contains this text.") : empty("Empty folder", "This folder had no files in it."));
+    box.replaceChildren(query ? empty("Nothing found", "No file or folder name contains this text.") : empty("Nothing here", "In this snapshot the folder was empty or did not exist."));
     return;
   }
   const row = (e) => {
@@ -759,7 +817,7 @@ const literal = (path) => path.replace(/[*?[\]{}]/g, "[$&]").replaceAll("\\", "\
 const defaultTarget = () => (overview.windows ? "C:\\restore" : "/tmp/restore");
 
 function commandText() {
-  const lines = [`cbr restore -r ${quote(restore.repo)} ${restore.snap.id.slice(0, 12)} --target ${quote(restore.target || defaultTarget())}`];
+  const lines = [`cbr restore -r ${quote(restore.repo)} ${restore.snap.id.slice(0, 12)} --target ${quote(restore.original ? "/" : restore.target || defaultTarget())}`];
   for (const p of [...restore.picked].sort()) lines.push(`-i ${quote(literal(p))}`);
   if (!restore.overwrite) lines.push("--no-overwrite");
   if (restore.dry) lines.push("--dry-run");
@@ -770,19 +828,32 @@ function buildCommand() {
   restore.target ??= defaultTarget();
   const text = h("pre", { tabIndex: 0 }, commandText());
   const summary = h("h3", {});
+  const note = h("p", { className: "note" });
   const update = () => {
     text.textContent = commandText();
     summary.textContent = restore.picked.size ? `Restore ${plural(restore.picked.size, "selected item")}` : "Restore the whole snapshot";
+    const danger = restore.original && restore.overwrite && !restore.dry;
+    note.className = "note" + (danger ? " extra warning" : "");
+    note.textContent = restore.dry ? "This only lists what would be restored. Turn off \"Preview only\" when the list looks right."
+      : danger ? "Files that changed since this snapshot are replaced with their older version."
+        : restore.original ? "Only missing files are put back. Existing files stay as they are."
+          : "Your current files are not touched.";
+    folder.disabled = restore.original;
   };
+  const folder = h("input", { type: "text", value: restore.target, spellcheck: false, "aria-label": "Folder to restore into",
+    oninput: (e) => { restore.target = e.target.value.trim(); update(); } });
+  const place = (label, original) => h("label", {}, h("input", { type: "radio", name: "place", checked: restore.original === original,
+    onchange: () => { restore.original = original; update(); } }), label);
   update();
   const check = (label, get, set) => h("label", {}, h("input", { type: "checkbox", checked: get(), onchange: (e) => { set(e.target.checked); update(); } }), label);
   $("command").replaceChildren(
     summary,
     h("div", { className: "row" },
-      h("label", {}, "Restore into", h("input", { type: "text", value: restore.target, spellcheck: false, title: "Use / to restore to the original location",
-        oninput: (e) => { restore.target = e.target.value.trim(); update(); } })),
+      place("Into a separate folder", false), folder, place("Back to the original place", true)),
+    h("div", { className: "row" },
       check("Replace changed files", () => restore.overwrite, (v) => { restore.overwrite = v; }),
       check("Preview only", () => restore.dry, (v) => { restore.dry = v; })),
+    note,
     text,
     h("div", { className: "row" },
       h("button", { type: "button", className: "primary", onclick: () => copy(commandText(), text) }, "Copy command"),
@@ -815,6 +886,16 @@ function route() {
       name = decodeURIComponent(wanted.slice(4));
       next = "job";
     } catch { /* a damaged link: show all jobs */ }
+  }
+  if (wanted.startsWith("restore/")) {
+    next = "restore";
+    const [, repo, id] = wanted.split("/");
+    if (view === "restore" && restore.snap?.id === id) return;
+    try {
+      restore.link = decodeURIComponent(repo);
+      restore.wanted = id || null;
+    } catch { /* a damaged link: show the newest snapshot */ }
+    if (view === "restore" && overview) return void loadSnaps();
   }
   if (next === view && name === jobName) return;
   jobName = name;
@@ -917,7 +998,7 @@ for (const id of ["f-job", "f-status"]) {
 }
 $("more").addEventListener("click", () => { runLimit = Math.min(runLimit + 100, 999); loadRuns().catch(showOffline); });
 $("r-repo").addEventListener("change", loadSnaps);
-$("r-job").addEventListener("change", renderSnaps);
+$("r-job").addEventListener("change", () => { restore.jobChosen = true; restore.snap = null; renderSnaps(); openFirst(); });
 
 $("job-search").addEventListener("input", () => overview && renderJobs(overview.jobs));
 

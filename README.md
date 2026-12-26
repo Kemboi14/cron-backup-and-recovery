@@ -36,7 +36,7 @@ sudo deploy/install-linux.sh             # program, systemd service and a first 
 cbr completions bash | sudo tee /usr/share/bash-completion/completions/cbr >/dev/null   # optional
 ```
 
-For Windows see [below](#windows). Pushing a version tag such as `v0.7.0` to GitHub builds a release
+For Windows see [below](#windows). Pushing a version tag such as `v0.7.1` to GitHub builds a release
 with programs for Linux (x64, ARM) and Windows.
 
 ## Quick start (no config file)
@@ -345,7 +345,7 @@ and open http://127.0.0.1:8484.
 
 ![A job's page: recent runs, upload and duration charts, and its settings (example data)](docs/job.png)
 
-* **Jobs**: overall health, jobs with problems first, each job's recent runs, next run and live progress, and the last
+* **Jobs**: overall health, jobs that need attention first, each job's recent runs, next run and live progress, and the last
   check of each repository. "Run now" and "Check now" start straight away; a job never runs
   twice at the same time.
 * **Job page** (click a job): upload size and duration of the last 30 runs, recent results, and
@@ -353,8 +353,9 @@ and open http://127.0.0.1:8484.
   failed hook includes its command, so keep secrets in environment variables or files.
 * **Activity**: every run with its result, sizes and messages, filtered by job or result.
 * **Emergency**: whether you could recover today, what to improve, and a "Test restore" button for every job.
-* **Restore**: browse or search the files of any snapshot and select what you need. The
-  page builds the matching `cbr restore` command to run on the server.
+* **Restore**: opens the newest snapshot of a job. Browse or search its files, go back to older
+  versions of the same folder, and choose a separate folder or the original place. The page builds
+  the matching `cbr restore` command to run on the server. Snapshots in the activity list link here.
 
 Security defaults:
 * It listens on localhost only, unless a `token` is set. Clients then send
