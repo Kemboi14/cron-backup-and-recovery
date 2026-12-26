@@ -1,0 +1,11 @@
+[Unit]
+Description=cron-backup restore drill (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cron-backup -c /etc/cron-backup/%i.conf drill
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=idle

@@ -1,0 +1,13 @@
+# Alternative to cron: systemctl enable --now cron-backup@backup.timer cron-backup-drill@backup.timer
+# (%i = the config name in /etc/cron-backup/%i.conf)
+[Unit]
+Description=cron-backup run (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cron-backup -c /etc/cron-backup/%i.conf run
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=idle

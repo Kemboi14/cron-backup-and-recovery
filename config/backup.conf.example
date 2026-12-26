@@ -1,0 +1,50 @@
+# /etc/cron-backup/backup.conf — one file per thing you back up (root, mode 600).
+# Copy, rename and run with:  cron-backup -c /etc/cron-backup/<file> run
+
+# Name of this backup; sets are called <NAME>-<time>.
+NAME=myapp
+
+# --- What to back up (either or both) ---
+# PostgreSQL connection. Use a role that can read every row (a superuser, or
+# one with BYPASSRLS if the database uses row-level security).
+DATABASE_URL=postgres://backup@localhost:5432/myapp
+# Run the PostgreSQL tools somewhere else (keep the -i). Examples:
+#PG_EXEC="docker exec -i postgres"
+#PG_EXEC="kubectl -n myapp exec -i deploy/postgres --"
+# Folders to archive, separated by spaces (uploads, config, ...).
+FOLDERS="/srv/myapp/uploads"
+# Dump the database roles too (no passwords). Needs permission to read roles.
+#DUMP_ROLES=yes
+
+# --- Where ---
+BACKUP_ROOT=/var/backups/cron-backup/myapp
+# Sets kept on this machine; keep the long history off the server.
+KEEP_LOCAL=7
+# Refuse to run unless this is a mount point (e.g. an encrypted volume).
+#REQUIRE_MOUNT=/srv
+
+# --- Off-server copy (strongly advised) ---
+# rclone destination (set up the remote with `rclone config`).
+OFFSITE_REMOTE=offsite:my-backups/myapp
+# age public key(s), one per line. The private key stays OFF this machine.
+AGE_RECIPIENTS=/etc/cron-backup/myapp.recipients
+
+# --- Restore drill ---
+# Tables that must not be empty in a restored copy.
+#CORE_TABLES="users orders"
+#DRILL_SPACE_FACTOR=6
+
+# --- Alerts ---
+# `cron-backup check` fails when the last good backup is older than this,
+# or the last good drill older than DRILL_MAX_AGE_DAYS.
+MAX_AGE_HOURS=26
+DRILL_MAX_AGE_DAYS=8
+# Optional dead-man's switch (healthchecks.io or compatible): pinged on
+# start, success and failure; it alerts you if a ping never arrives.
+#HEARTBEAT_URL=https://hc-ping.com/<uuid>
+#DRILL_HEARTBEAT_URL=https://hc-ping.com/<uuid>
+# Optional command run on any failure, e.g. to send an SMS. It gets
+# CRON_BACKUP_NAME, CRON_BACKUP_KIND and CRON_BACKUP_DETAIL.
+#ON_FAILURE="/usr/local/bin/notify-me"
+# Wait for this lock file to be free before dumping (e.g. during deploys).
+#WAIT_LOCK=/run/deploy.lock

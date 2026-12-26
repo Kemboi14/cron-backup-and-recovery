@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+# cron-backup — scheduled backup, restore drill and recovery for a PostgreSQL
+# database and any folders, with an encrypted off-server copy.
+#
+#   cron-backup [-c CONFIG] run                 back up now
+#   cron-backup [-c CONFIG] drill [SET]         restore the newest (or named) set
+#                                               into a scratch database, check it, drop it
+#   cron-backup [-c CONFIG] restore SET --db URL [--files DIR] [--force]
+#                                               recover: load a set into a database
+#   cron-backup [-c CONFIG] check [-v]          exit 1 if a backup or drill is overdue
+#                                               or failed; silent when all is well, so
+#                                               cron mails only problems
+#   cron-backup [-c CONFIG] status | list
+#
+# CONFIG defaults to /etc/cron-backup/backup.conf. See config/backup.conf.example.
+set -Eeuo pipefail
+
+CONFIG=/etc/cron-backup/backup.conf
+if [[ ${1:-} == -c ]]; then
+  CONFIG=${2:?-c needs a file}
+  shift 2
+fi
+[[ -f $CONFIG ]] || { echo "cron-backup: no config at $CONFIG" >&2; exit 2; }
+# shellcheck source=/dev/null
+. "$CONFIG"
+
+NAME=${NAME:-backup}
+DATABASE_URL=${DATABASE_URL:-}
+# Prefix for every PostgreSQL client command, to run them where the database
+# is, e.g. "kubectl -n app exec -i deploy/postgres --" or
+# "docker exec -i postgres". Empty: the client tools on this machine.
+PG_EXEC=${PG_EXEC:-}
+FOLDERS=${FOLDERS:-}
+DUMP_ROLES=${DUMP_ROLES:-yes}
+BACKUP_ROOT=${BACKUP_ROOT:-/var/backups/cron-backup/$NAME}
+KEEP_LOCAL=${KEEP_LOCAL:-7}
+OFFSITE_REMOTE=${OFFSITE_REMOTE:-}
+AGE_RECIPIENTS=${AGE_RECIPIENTS:-/etc/cron-backup/$NAME.recipients}
+REQUIRE_MOUNT=${REQUIRE_MOUNT:-}
+WAIT_LOCK=${WAIT_LOCK:-}
+CORE_TABLES=${CORE_TABLES:-}
+DRILL_SPACE_PATH=${DRILL_SPACE_PATH:-$BACKUP_ROOT}
+DRILL_SPACE_FACTOR=${DRILL_SPACE_FACTOR:-6}
+MAX_AGE_HOURS=${MAX_AGE_HOURS:-26}
+DRILL_MAX_AGE_DAYS=${DRILL_MAX_AGE_DAYS:-8}
+HEARTBEAT_URL=${HEARTBEAT_URL:-}
+DRILL_HEARTBEAT_URL=${DRILL_HEARTBEAT_URL:-}
+ON_FAILURE=${ON_FAILURE:-}
+STATE_DIR=${STATE_DIR:-/var/lib/cron-backup/$NAME}
+
+log() { echo "[cron-backup:$NAME] $*"; }
+now() { date -u +%FT%TZ; }
+pg() { $PG_EXEC "$@"; } # word-splitting of PG_EXEC is intended
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+
+# A database URL with its database name replaced (query string kept).
+db_url() { # <url> <dbname>
+  local url=$1 db=$2 query=""
+  [[ $url == *\?* ]] && query="?${url#*\?}" && url=${url%%\?*}
+  echo "${url%/*}/$db$query"
+}
+
+ping_url() { # <url> [suffix] [body]
+  [[ -n $1 ]] || return 0
+  curl -fsS -m 10 --retry 3 -o /dev/null --data-raw "${3:-}" "$1${2:-}" ||
+    log "WARNING: heartbeat ping to the monitor failed"
+}
+
+# Every run, success or failure, as one line: time kind outcome set detail.
+record() { # <kind> <outcome> <set> <detail>
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(now)" "$1" "$2" "$3" "$4" >>"$STATE_DIR/history"
+  local url=$HEARTBEAT_URL
+  [[ $1 == DRILL ]] && url=$DRILL_HEARTBEAT_URL
+  if [[ $2 == SUCCESS ]]; then
+    ping_url "$url" "" "$3 $4"
+  else
+    ping_url "$url" /fail "$3 $4"
+    if [[ -n $ON_FAILURE ]]; then
+      CRON_BACKUP_NAME=$NAME CRON_BACKUP_KIND=$1 CRON_BACKUP_DETAIL=$4 \
+        sh -c "$ON_FAILURE" || log "WARNING: ON_FAILURE command failed"
+    fi
+  fi
+}
+
+latest_set() {
+  find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name "$NAME-*" ! -name '*.partial' | sort | tail -1
+}
+
+do_run() {
+  local started set dir tables="" sha="" size offsite=NOT_CONFIGURED detail=""
+  started=$(now)
+  set="$NAME-$(date -u +%Y%m%dT%H%M%SZ)"
+  dir="$BACKUP_ROOT/$set"
+  fail() {
+    log "FAILED: $1"
+    rm -rf "${dir:?}.partial"
+    record BACKUP FAILURE "$set" "$1"
+    exit 1
+  }
+  trap 'fail "unexpected error at line $LINENO"' ERR
+  ping_url "$HEARTBEAT_URL" /start
+
+  [[ -n $DATABASE_URL || -n $FOLDERS ]] || fail "nothing to back up: set DATABASE_URL and/or FOLDERS"
+  if [[ -n $REQUIRE_MOUNT ]] && ! mountpoint -q "$REQUIRE_MOUNT"; then
+    fail "$REQUIRE_MOUNT is not mounted; not writing a backup to the wrong disk"
+  fi
+  umask 077
+  mkdir -p "$BACKUP_ROOT" "$dir.partial"
+  chmod 700 "$BACKUP_ROOT"
+
+  if [[ -n $DATABASE_URL ]]; then
+    if [[ -n $WAIT_LOCK ]]; then
+      exec 8>"$WAIT_LOCK"
+      flock -w 1800 8 || fail "$WAIT_LOCK was held for 30 minutes"
+    fi
+    log "dumping the database"
+    # Owners and grants stay in the dump, so a restored database still
+    # gives every role the access it had.
+    pg pg_dump --format=custom --dbname="$DATABASE_URL" >"$dir.partial/db.dump" ||
+      fail "pg_dump failed"
+    if [[ $DUMP_ROLES == yes ]]; then
+      pg pg_dumpall --dbname="$DATABASE_URL" --roles-only --no-role-passwords \
+        >"$dir.partial/roles.sql" || fail "dumping roles failed (set DUMP_ROLES=no if not permitted)"
+    fi
+    [[ -n $WAIT_LOCK ]] && flock -u 8
+    [[ -s $dir.partial/db.dump ]] || fail "pg_dump wrote an empty file"
+    tables=$(pg pg_restore --list <"$dir.partial/db.dump" | grep -c ' TABLE DATA ') ||
+      fail "the dump does not read back (pg_restore --list)"
+    sha=$(sha256sum "$dir.partial/db.dump" | cut -d' ' -f1)
+  fi
+
+  local i=0 f
+  for f in $FOLDERS; do
+    i=$((i + 1))
+    [[ -d $f ]] || fail "folder $f does not exist"
+    log "archiving $f"
+    tar -C "$f" -czf "$dir.partial/files-$i.tar.gz" . || fail "archiving $f failed"
+    echo "files-$i.tar.gz $f" >>"$dir.partial/folders"
+  done
+
+  size=$(du -cb "$dir.partial"/* | tail -1 | cut -f1)
+  cat >"$dir.partial/manifest" <<EOF
+set=$set
+host=$(uname -n)
+started=$started
+tables=$tables
+db_sha256=$sha
+bytes=$size
+EOF
+  (cd "$dir.partial" && sha256sum -- * >SHA256SUMS)
+  mv "$dir.partial" "$dir"
+  log "backup set $set: ${tables:-no} tables, $size bytes"
+
+  if [[ -n $OFFSITE_REMOTE ]]; then
+    if offsite_copy "$dir"; then
+      offsite=COPIED
+    else
+      offsite=FAILED
+    fi
+  else
+    log "WARNING: OFFSITE_REMOTE is not set; this backup exists only on this machine"
+  fi
+
+  find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name "$NAME-*" ! -name '*.partial' |
+    sort -r | tail -n +$((KEEP_LOCAL + 1)) | xargs -r rm -rf
+  find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name "$NAME-*.partial" -mmin +1440 \
+    -exec rm -rf {} +
+
+  trap - ERR
+  detail="tables=${tables:-0} bytes=$size offsite=$offsite sha256=$sha"
+  if [[ $offsite == FAILED ]]; then
+    record BACKUP FAILURE "$set" "backup kept on this machine, but the off-server copy failed; $detail"
+    exit 1
+  fi
+  record BACKUP SUCCESS "$set" "$detail"
+  log "done (off-server: $offsite)"
+}
+
+# Encrypt every file of the set to the off-server key(s) and copy it off.
+# Unencrypted data never leaves the machine.
+offsite_copy() { # <set dir>
+  local dir=$1 set stage f
+  set=$(basename "$dir")
+  if ! grep -q '^age1' "$AGE_RECIPIENTS" 2>/dev/null; then
+    log "off-server copy refused: no age public key in $AGE_RECIPIENTS"
+    return 1
+  fi
+  stage="$dir/.offsite"
+  mkdir -p "$stage"
+  for f in "$dir"/*; do
+    [[ -f $f ]] || continue
+    age -R "$AGE_RECIPIENTS" -o "$stage/$(basename "$f").age" "$f" || { rm -rf "$stage"; return 1; }
+  done
+  (cd "$stage" && stat -c '%s %n' -- *.age) >"$dir/offsite-sizes"
+  log "copying $set to $OFFSITE_REMOTE"
+  if rclone copy --no-traverse "$stage" "$OFFSITE_REMOTE/$set" && offsite_matches "$dir"; then
+    rm -rf "$stage"
+    return 0
+  fi
+  rm -rf "$stage"
+  return 1
+}
+
+offsite_matches() { # <set dir>
+  local dir=$1 remote
+  remote=$(rclone lsf --format sp --separator ' ' "$OFFSITE_REMOTE/$(basename "$dir")" | sort -k2) ||
+    return 1
+  [[ $remote == "$(sort -k2 "$dir/offsite-sizes")" ]] || {
+    log "the off-server copy of $(basename "$dir") does not match what was sent"
+    return 1
+  }
+}
+
+# Load a set's roles and database dump into <target url>. Used by both drill and restore.
+load_db() { # <set dir> <target url>
+  local dir=$1 target=$2
+  if [[ -s $dir/roles.sql ]]; then
+    # Roles that already exist give harmless "already exists" errors.
+    pg psql -q --dbname="$(db_url "$target" postgres)" <"$dir/roles.sql" >/dev/null 2>&1 || true
+  fi
+  pg pg_restore --dbname="$target" --exit-on-error <"$dir/db.dump"
+}
+
+do_drill() {
+  local started dir set scratch scratch_url t0 secs tables expected n empty="" offsite="not configured"
+  started=$(now)
+  dir=${1:+$BACKUP_ROOT/$1}
+  dir=${dir:-$(latest_set)}
+  set=$(basename "${dir:-none}")
+  scratch="drill_$(date -u +%Y%m%d%H%M%S)"
+  scratch_url=$(db_url "$DATABASE_URL" "$scratch")
+  drop_scratch() { pg dropdb --if-exists --maintenance-db="$(db_url "$DATABASE_URL" postgres)" "$scratch" >/dev/null 2>&1 || true; }
+  fail() {
+    log "DRILL FAILED: $1"
+    drop_scratch
+    record DRILL FAILURE "$set" "$1"
+    exit 1
+  }
+  trap 'fail "unexpected error at line $LINENO"' ERR
+  ping_url "$DRILL_HEARTBEAT_URL" /start
+
+  [[ -n $dir && -d $dir ]] || fail "no backup set to test${1:+ (looked for $1)}"
+  log "restore drill of $set"
+  (cd "$dir" && sha256sum --quiet -c SHA256SUMS) || fail "checksums do not match (SHA256SUMS)"
+
+  if [[ -f $dir/db.dump ]]; then
+    [[ -n $DATABASE_URL ]] || fail "the set has a database dump but DATABASE_URL is not set"
+    local need avail
+    need=$(($(stat -c %s "$dir/db.dump") * DRILL_SPACE_FACTOR))
+    avail=$(df -B1 --output=avail "$DRILL_SPACE_PATH" | tail -1)
+    [[ $avail -ge $need ]] || fail "not enough free disk for a scratch copy ($avail bytes free, want $need)"
+    expected=$(awk -F= '$1=="tables"{print $2}' "$dir/manifest")
+    t0=$(date +%s)
+    pg createdb --maintenance-db="$(db_url "$DATABASE_URL" postgres)" "$scratch" ||
+      fail "could not create the scratch database"
+    load_db "$dir" "$scratch_url" || fail "pg_restore failed"
+    secs=$(($(date +%s) - t0))
+    tables=$(pg psql -At --dbname="$scratch_url" \
+      -c "select count(*) from pg_tables where schemaname not in ('pg_catalog','information_schema')")
+    [[ $tables -ge $expected ]] || fail "restored $tables tables, the dump has $expected"
+    for t in $CORE_TABLES; do
+      n=$(pg psql -At --dbname="$scratch_url" -c "select count(*) from $t") ||
+        fail "table $t is missing from the restored copy"
+      [[ $n -gt 0 ]] || empty+=" $t"
+    done
+    [[ -z $empty ]] || fail "empty in the restored copy:$empty"
+  fi
+  local archive
+  while read -r archive _; do
+    tar -tzf "$dir/$archive" >/dev/null || fail "$archive does not read back"
+  done < <(cat "$dir/folders" 2>/dev/null)
+  if [[ -n $OFFSITE_REMOTE && -f $dir/offsite-sizes ]]; then
+    offsite_matches "$dir" || fail "the off-server copy is missing or changed"
+    offsite=present
+  fi
+  drop_scratch
+  trap - ERR
+  record DRILL SUCCESS "$set" "tables=${tables:-0} restore_seconds=${secs:-0} offsite=$offsite"
+  log "drill passed: ${tables:-0} tables restored in ${secs:-0}s; off-server copy $offsite"
+}
+
+do_restore() { # <set> --db URL [--files DIR] [--force]
+  local set=${1:-} target="" files="" force=no dir
+  shift || true
+  while (($#)); do
+    case $1 in
+      --db) target=$2; shift 2 ;;
+      --files) files=$2; shift 2 ;;
+      --force) force=yes; shift ;;
+      *) echo "unknown option $1" >&2; exit 2 ;;
+    esac
+  done
+  [[ -n $set ]] || { echo "usage: cron-backup restore SET --db URL [--files DIR] [--force]" >&2; exit 2; }
+  dir=$BACKUP_ROOT/$set
+  [[ -d $dir ]] || { log "no set $set in $BACKUP_ROOT (decrypt an off-server copy into it first)"; exit 1; }
+  (cd "$dir" && sha256sum --quiet -c SHA256SUMS) || { log "checksums do not match; refusing"; exit 1; }
+  if [[ -n $target ]]; then
+    local existing
+    existing=$(pg psql -At --dbname="$target" \
+      -c "select count(*) from pg_tables where schemaname not in ('pg_catalog','information_schema')") ||
+      { log "cannot connect to the target database; create it first (createdb)"; exit 1; }
+    if [[ $existing -gt 0 && $force != yes ]]; then
+      log "the target database already has $existing tables; refusing without --force"
+      exit 1
+    fi
+    log "restoring the database from $set"
+    load_db "$dir" "$target"
+    log "database restored"
+  fi
+  if [[ -n $files ]]; then
+    local archive orig
+    while read -r archive orig; do
+      mkdir -p "$files/$(basename "$orig")"
+      tar -C "$files/$(basename "$orig")" -xzf "$dir/$archive"
+      log "restored $orig into $files/$(basename "$orig")"
+    done < <(cat "$dir/folders" 2>/dev/null)
+  fi
+}
+
+# Exit 1 with a message when something needs a person. Run it from cron with
+# MAILTO set, and every problem is mailed.
+do_check() {
+  local problems=() last_ok last kind outcome when
+  local now_s
+  now_s=$(date +%s)
+  for kind in BACKUP DRILL; do
+    last_ok=$(awk -F'\t' -v k=$kind '$2==k && $3=="SUCCESS"{t=$1} END{print t}' "$STATE_DIR/history" 2>/dev/null)
+    last=$(awk -F'\t' -v k=$kind '$2==k{l=$0} END{print l}' "$STATE_DIR/history" 2>/dev/null)
+    local limit=$((MAX_AGE_HOURS * 3600))
+    [[ $kind == DRILL ]] && limit=$((DRILL_MAX_AGE_DAYS * 86400))
+    if [[ -z $last_ok ]]; then
+      problems+=("no successful ${kind,,} recorded")
+    elif ((now_s - $(date -d "$last_ok" +%s) > limit)); then
+      problems+=("no successful ${kind,,} since $last_ok")
+    fi
+    outcome=$(cut -f3 <<<"$last")
+    when=$(cut -f1 <<<"$last")
+    [[ $outcome != FAILURE ]] || problems+=("the last ${kind,,} ($when) failed: $(cut -f5 <<<"$last")")
+  done
+  if ((${#problems[@]})); then
+    echo "cron-backup $NAME on $(uname -n): needs attention"
+    printf ' - %s\n' "${problems[@]}"
+    return 1
+  fi
+  [[ ${1:-} == -v ]] && echo "cron-backup $NAME: ok"
+  return 0
+}
+
+cmd=${1:-}
+shift || true
+case $cmd in
+  run | drill)
+    exec 9>"$STATE_DIR/lock"
+    flock -n 9 || { log "another run of $NAME is in progress"; exit 0; }
+    if [[ $cmd == run ]]; then do_run; else do_drill "${1:-}"; fi
+    ;;
+  restore) do_restore "$@" ;;
+  check) do_check "${1:-}" ;;
+  status)
+    echo "backups in $BACKUP_ROOT, off-server: ${OFFSITE_REMOTE:-NOT CONFIGURED}"
+    tail -5 "$STATE_DIR/history" 2>/dev/null || echo "no runs yet"
+    do_check -v || true
+    ;;
+  list) find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name "$NAME-*" ! -name '*.partial' -printf '%f\n' 2>/dev/null | sort ;;
+  *)
+    sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

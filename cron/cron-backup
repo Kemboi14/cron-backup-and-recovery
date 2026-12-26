@@ -1,0 +1,11 @@
+# /etc/cron.d/cron-backup — schedule for cron-backup (times are the server's).
+# Output of a failing job is mailed to MAILTO (needs a working `mail` setup).
+MAILTO=root
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Nightly backup at 01:30
+30 1 * * *  root  cron-backup -c /etc/cron-backup/backup.conf run   >/dev/null
+# Weekly restore drill, Sunday 03:30
+30 3 * * 0  root  cron-backup -c /etc/cron-backup/backup.conf drill >/dev/null
+# Hourly check: mails you only when a backup or drill is overdue or failed
+15 * * * *  root  cron-backup -c /etc/cron-backup/backup.conf check
