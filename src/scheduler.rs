@@ -3,6 +3,7 @@
 use crate::backup::{backup, BackupOptions, Progress};
 use crate::config::{Config, JobConfig, WebhookOn};
 use crate::model::{Snapshot, SnapshotStats};
+use crate::drill::{self, DrillOptions, DRILL_PREFIX};
 use crate::{copy, maintenance, open_repo};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Local, Utc};
@@ -147,7 +148,7 @@ pub struct JobRun {
 }
 
 impl JobRun {
-    fn warn(&mut self, msg: String) {
+    pub(crate) fn warn(&mut self, msg: String) {
         warn!("{msg}");
         if self.status == Status::Success {
             self.status = Status::Warning;
@@ -156,7 +157,7 @@ impl JobRun {
     }
 }
 
-async fn run_hook(cmd: &str, envs: &[(&str, String)], timeout: Option<Duration>) -> Result<()> {
+pub(crate) async fn run_hook(cmd: &str, envs: &[(&str, String)], timeout: Option<Duration>) -> Result<()> {
     let mut command = tokio::process::Command::from(crate::database::shell_command(cmd));
     #[cfg(unix)]
     if timeout.is_some() {
@@ -249,34 +250,37 @@ impl JobProgress {
         *self.phase.lock().unwrap()
     }
 
-    fn enter(&self, phase: &'static str) {
+    pub(crate) fn enter(&self, phase: &'static str) {
         *self.phase.lock().unwrap() = phase;
     }
 }
 
+/// A job name as a file name.
+pub(crate) fn file_safe(name: &str) -> String {
+    name.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => (b as char).to_string(),
+            _ => format!("%{b:02x}"),
+        })
+        .collect()
+}
+
 /// Marks a job as running for every cbr process that uses the same state directory.
 /// The operating system releases the lock when the process ends, even after a crash.
-struct JobLock {
+pub(crate) struct JobLock {
     _file: std::fs::File,
 }
 
 impl JobLock {
     /// `Ok(None)` when another process is running the job.
-    fn acquire(config: &Config, name: &str) -> std::io::Result<Option<JobLock>> {
+    pub(crate) fn acquire(config: &Config, name: &str) -> std::io::Result<Option<JobLock>> {
         let dir = config.general.state_dir.join("running");
         std::fs::create_dir_all(&dir)?;
-        let file_name: String = name
-            .bytes()
-            .map(|b| match b {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => (b as char).to_string(),
-                _ => format!("%{b:02x}"),
-            })
-            .collect();
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join(file_name))?;
+            .open(dir.join(file_safe(name)))?;
         match file.try_lock() {
             Ok(()) => Ok(Some(JobLock { _file: file })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -286,7 +290,7 @@ impl JobLock {
 }
 
 impl JobRun {
-    fn new(config: &Config, name: &str) -> JobRun {
+    pub(crate) fn new(config: &Config, name: &str) -> JobRun {
         JobRun {
             job: name.into(),
             hostname: crate::repo::hostname(),
@@ -295,7 +299,7 @@ impl JobRun {
             finished: Utc::now(),
             repository: match name.strip_prefix(CHECK_PREFIX) {
                 Some(repo) => repo.to_string(),
-                None => config.jobs.get(name).map(|j| j.repository.clone()).unwrap_or_default(),
+                None => config.jobs.get(job_of(name)).map(|j| j.repository.clone()).unwrap_or_default(),
             },
             snapshot: None,
             stats: None,
@@ -307,12 +311,20 @@ impl JobRun {
     }
 }
 
+/// The configured job that a run or a drill belongs to.
+fn job_of(name: &str) -> &str {
+    name.strip_prefix(DRILL_PREFIX).unwrap_or(name)
+}
+
 /// Run a job end to end. Failures are part of the result; `None` means that another
 /// process is already running this job.
 pub async fn run_job(config: &Config, name: &str, progress: &JobProgress) -> Option<JobRun> {
     let mut run = JobRun::new(config, name);
     if name.starts_with(CHECK_PREFIX) {
         return run_check(config, run, progress).await;
+    }
+    if let Some(job) = name.strip_prefix(DRILL_PREFIX) {
+        return drill::run(config, job, &DrillOptions::default(), progress).await;
     }
     let job = match config.job(name) {
         Ok(j) => j.clone(),
@@ -400,11 +412,11 @@ async fn run_check(config: &Config, mut run: JobRun, progress: &JobProgress) -> 
 }
 
 /// Write a finished run to the history and notify the webhook.
-async fn finish_run(config: &Config, run: &JobRun) {
+pub(crate) async fn finish_run(config: &Config, run: &JobRun) {
     if let Err(e) = record_history(config, run) {
         warn!("could not write job history: {e:#}");
     }
-    let job = config.jobs.get(&run.job);
+    let job = config.jobs.get(job_of(&run.job));
     let when = job.and_then(|j| j.webhook_on).unwrap_or(config.general.webhook_on);
     if when == WebhookOn::Problems && run.status == Status::Success {
         return;
@@ -728,6 +740,9 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
         if let Some(expr) = &job.schedule {
             scheduled.push((name.clone(), parse_schedule(expr)?));
         }
+        if let Some(expr) = &job.drill_schedule {
+            scheduled.push((format!("{DRILL_PREFIX}{name}"), parse_schedule(expr)?));
+        }
     }
     for (name, repo) in &config.repositories {
         if let Some(expr) = &repo.check_schedule {
@@ -766,6 +781,7 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
             }
         }));
     }
+    drill::remove_leftovers(&config);
     let history = read_history(&config, usize::MAX).unwrap_or_default();
     for (name, schedule) in scheduled {
         let overdue = config.jobs.get(&name).is_some_and(|j| j.catch_up)

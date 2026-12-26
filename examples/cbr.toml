@@ -5,6 +5,7 @@
 [general]
 state_dir = "/var/lib/cbr"          # job history lives here
 concurrency = 8                     # parallel uploads/downloads
+# drill_dir = "/mnt/scratch"         # where restore drills put files for a moment
 # lock_wait_secs = 600              # wait this long for another operation on a repository
 # webhook_on = "problems"           # only report warnings and failures
 # webhook_url = "https://hooks.example.com/cbr"   # JSON POST after each job
@@ -112,6 +113,8 @@ tags = ["daily"]
 copy_to = ["s3"]                    # 3-2-1: replicate to offsite storage
 prune = true                        # reclaim space after retention
 catch_up = true                     # run at startup if the last run was missed
+drill_schedule = "0 14 1 * *"       # monthly: really restore the newest backup, check it, delete it
+drill_repository = "s3"             # from the offsite copy (downloads all of it)
 [jobs.home.retention]
 keep_last = 3
 keep_daily = 7

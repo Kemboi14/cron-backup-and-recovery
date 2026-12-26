@@ -50,6 +50,11 @@ fn canonical_scheme(name: &str) -> &str {
     }
 }
 
+/// Whether the backend stores files in a folder of this system.
+pub fn is_local(backend: &str) -> bool {
+    matches!(canonical_scheme(&backend.to_lowercase()), "fs" | "memory")
+}
+
 /// Check a repository's backend name and options without touching the backend.
 pub fn check_config(cfg: &RepoConfig) -> Result<()> {
     let lower = cfg.backend.to_lowercase();

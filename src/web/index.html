@@ -21,6 +21,7 @@
       <a href="#jobs">Jobs</a>
       <a href="#activity">Activity</a>
       <a href="#restore">Restore</a>
+      <a href="#emergency">Emergency</a>
     </nav>
     <div class="tools">
       <span id="live" class="live">Loading</span>
@@ -35,6 +36,7 @@
 
   <section id="view-jobs" aria-label="Jobs" hidden>
     <div id="health" class="health"></div>
+    <div id="ready-note"></div>
     <div class="list-head">
       <h2>Jobs</h2>
       <input type="search" id="job-search" placeholder="Find a job" aria-label="Find a job" hidden>
@@ -84,6 +86,13 @@
       <div id="snaps" class="panel snaps"></div>
       <div id="browser" class="panel browser"></div>
     </div>
+  </section>
+
+  <section id="view-emergency" aria-label="Emergency" hidden>
+    <div id="ready-head" class="health"></div>
+    <div id="ready-list" class="jobs"></div>
+    <div id="drills"></div>
+    <div id="lost"></div>
   </section>
 </main>
 

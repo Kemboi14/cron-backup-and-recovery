@@ -44,7 +44,7 @@ function icon(name) {
 
 const LABELS = { success: "Success", warning: "Warning", failed: "Failed", running: "Running", never: "Never run" };
 const PHASES = { "pre-command": "Running pre-command", backup: "Backing up", retention: "Removing old snapshots",
-  check: "Verifying the repository", copy: "Copying to other repositories", "post-command": "Running post-command" };
+  check: "Verifying the repository", drill: "Testing a restore", copy: "Copying to other repositories", "post-command": "Running post-command" };
 const status = (s) => h("span", { className: "status " + s }, icon(s), LABELS[s]);
 
 const number = (n) => (n == null ? "–" : n.toLocaleString());
@@ -200,7 +200,9 @@ let overview = null;
 const stateOf = (j) => (j.running_since ? "running" : j.last ? j.last.status : "never");
 
 const CHECK = "check:";
-const jobTitle = (name) => (name.startsWith(CHECK) ? `Check of ${name.slice(CHECK.length)}` : name);
+const DRILL = "drill:";
+const jobTitle = (name) => (name.startsWith(CHECK) ? `Check of ${name.slice(CHECK.length)}`
+  : name.startsWith(DRILL) ? `Restore drill of ${name.slice(DRILL.length)}` : name);
 
 function healthOf(jobs, repos) {
   const damaged = repos.filter((r) => r.last_check?.status === "failed");
@@ -355,6 +357,8 @@ async function start(path, label, button) {
 const runJob = (name, button) => start(`jobs/${encodeURIComponent(name)}/run`, name, button);
 const checkRepo = (name, button) => start(`repositories/${encodeURIComponent(name)}/check`, `check of ${name}`, button);
 
+const drillJob = (name, button) => start(`jobs/${encodeURIComponent(name)}/drill`, `restore drill of ${name}`, button);
+
 function announceFinished(before, after) {
   const now = new Map(after.map((j) => [j.name, j]));
   for (const old of before) {
@@ -362,6 +366,61 @@ function announceFinished(before, after) {
     if (!old.running_since || !j || j.running_since) continue;
     toast({ success: `${j.name} finished`, warning: `${j.name} finished with warnings`, failed: `${j.name} failed` }[j.last?.status] || `${j.name} stopped`);
   }
+}
+
+// ---- emergency -----------------------------------------------------------
+
+const LEVELS = { ok: "success", advice: "warning", problem: "failed" };
+
+/** On the jobs page: one line, only when recovery is in doubt. */
+function renderReadyNote(findings, jobs) {
+  const open = findings.filter((f) => f.level !== "ok");
+  const worst = open.some((f) => f.level === "problem") ? "failed" : "warning";
+  render($("ready-note"), JSON.stringify([worst, open.length, jobs.length]), () => jobs.length && open.length
+    ? h("a", { className: "ready-note extra " + worst, href: "#emergency" }, icon(worst),
+      h("span", {}, worst === "failed" ? "Not ready for an emergency" : "Could be better prepared for an emergency"),
+      h("b", {}, `${open.length} of ${findings.length} to improve`)) : null);
+}
+
+/** `code` in the texts of the server becomes a code element. */
+const withCode = (text) => text.split("`").map((part, i) => (i % 2 ? h("code", {}, part) : part));
+
+function renderEmergency(data) {
+  const findings = data.readiness;
+  const problems = findings.filter((f) => f.level === "problem").length;
+  const advice = findings.filter((f) => f.level === "advice").length;
+  const [state, title, text] = problems ? ["failed", "Not ready for an emergency", "Fix the red items first: with these, data would be lost."]
+    : advice ? ["warning", "Almost ready for an emergency", "Recovery should work, but some of it is unproven."]
+      : ["success", "Ready for an emergency", "Backups are recent, kept away from here and proven to restore."];
+  render($("ready-head"), state + problems + advice, () => h("div", { className: "say " + state }, icon(state), h("div", {}, h("h2", {}, title), h("p", {}, text))));
+  const order = { problem: 0, advice: 1, ok: 2 };
+  render($("ready-list"), JSON.stringify(findings), () => [...findings].sort((a, b) => order[a.level] - order[b.level]).map((f) =>
+    h("article", { className: "finding " + LEVELS[f.level] }, icon(LEVELS[f.level]),
+      h("div", {}, h("h3", {}, f.title),
+        f.details.length > 0 && h("ul", {}, f.details.map((d) => h("li", {}, d))),
+        f.fix && h("p", {}, withCode(f.fix))))));
+  render($("drills"), Math.floor(Date.now() / 30000) + JSON.stringify(data.jobs.map((j) => [j.name, j.drill])), () => data.jobs.length
+    ? [h("h2", { className: "group" }, "Restore drills"),
+      h("p", { className: "about" }, "A drill restores the newest backup into a scratch folder, checks every file and database dump, and deletes it again. Your own files are not touched."),
+      h("div", { className: "jobs" }, data.jobs.map(drillRow))] : null);
+  render($("lost"), String(data.windows), () => [h("h2", { className: "group" }, "If this computer is lost"),
+    h("p", { className: "about" }, "This page is gone then too. A recovery kit has the settings, keys, this program and the steps for a new computer. Make it here, then keep it somewhere else:"),
+    h("div", { className: "kit" }, h("code", {}, "cbr recovery-kit"), h("button", { type: "button", onclick: (e) => copy("cbr recovery-kit", e.currentTarget.previousSibling) }, "Copy"))]);
+}
+
+function drillRow(j) {
+  const { last, running_since, next } = j.drill;
+  const state = running_since ? "running" : last ? last.status : "never";
+  const label = { success: "Restorable", warning: "Restorable, with warnings", failed: "Drill failed", running: "Restoring", never: "Never tested" }[state];
+  const fact = (name, value, title) => h("div", { className: "fact", title: title || "" }, h("span", {}, name), h("b", {}, value));
+  return h("article", { className: "job repo" },
+    h("div", { className: "who" }, h("h3", {}, h("a", { href: "#job/" + encodeURIComponent(j.name) }, j.name)), h("div", { className: "sub" }, j.last_backup?.stats ? `${bytes(j.last_backup.stats.total_bytes)} to restore` : "No backup yet")),
+    h("div", { className: "state" }, h("span", { className: "status " + state }, icon(state), label)),
+    fact("Last drill", last ? relative(last.finished) : "None yet", last && when(last.finished)),
+    fact("Time needed", last && last.status !== "failed" ? duration(last) : "–"),
+    h("div", { className: "act" }, h("button", { type: "button", "aria-disabled": String(!!running_since), "data-focus": "drill-" + j.name, "aria-label": `Test a restore of ${j.name}`,
+      title: next ? `Next drill ${relative(next)}` : "Not scheduled", onclick: (e) => drillJob(j.name, e.currentTarget) }, running_since ? "Testing" : "Test restore")),
+    last?.messages.length > 0 && !running_since && h("div", { className: "extra " + (state === "success" ? "plain" : state) }, last.messages.join("\n")));
 }
 
 // ---- one job -------------------------------------------------------------
@@ -429,6 +488,7 @@ function settingsList(j) {
     s.tags.length && ["Tags", [s.tags.join(", ")]],
     (s.pre_command || s.post_command) && ["Commands", [[s.pre_command && "One before", s.post_command && (s.pre_command ? "one after" : "One after")].filter(Boolean).join(" and ") + " the backup"]],
     ["If a run is missed", [s.catch_up ? "It runs when cbr starts again" : "It waits for the next scheduled time"]],
+    ["Restore drills", [j.drill.next ? `Next ${relative(j.drill.next)}` : "Not scheduled"]],
     s.one_file_system && ["File systems", ["Stays on the file system of each folder"]],
   ].filter(Boolean);
   return h("dl", { className: "panel settings" }, rows.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v.filter(Boolean)))));
@@ -465,7 +525,7 @@ async function loadJob() {
     return render($("job-head"), "gone" + name, () => h("h2", { id: "job-title" }, `There is no job called ${name}`));
   }
   renderJobHead(j);
-  render($("job-settings"), JSON.stringify([name, j.sources, j.schedule, j.copy_to, j.settings]), () => settingsList(j));
+  render($("job-settings"), JSON.stringify([name, j.sources, j.schedule, j.copy_to, j.settings, j.drill.next && relative(j.drill.next)]), () => settingsList(j));
   const runs = await api("history?" + new URLSearchParams({ job: name, limit: 30 }));
   if (jobName !== name || view !== "job") return;
   const key = name + JSON.stringify(runs);
@@ -526,7 +586,7 @@ function runRow(r, full) {
   const num = (v) => h("td", { className: "num" }, v);
   return h("tr", {},
     h("td", { className: "nowrap time" }, when(r.started)),
-    full && h("td", { className: "job-name" }, r.job.startsWith(CHECK) ? jobTitle(r.job) : h("a", { href: "#job/" + encodeURIComponent(r.job) }, r.job)),
+    full && h("td", { className: "job-name" }, r.job.startsWith(CHECK) || r.job.startsWith(DRILL) ? jobTitle(r.job) : h("a", { href: "#job/" + encodeURIComponent(r.job) }, r.job)),
     h("td", {}, status(r.status)),
     full && num(number(r.stats?.files)), full && num(bytes(r.stats?.total_bytes)), num(bytes(r.stats?.stored_bytes)), num(duration(r)),
     h("td", { className: "msg" }, r.snapshot && h("div", {}, "Snapshot ", h("code", {}, r.snapshot.slice(0, 8))), notes.map((m) => h("div", {}, m))));
@@ -742,7 +802,7 @@ async function copy(value, element) {
 
 // ---- page ----------------------------------------------------------------
 
-const VIEWS = ["jobs", "job", "activity", "restore"];
+const VIEWS = ["jobs", "job", "activity", "restore", "emergency"];
 let view = null;
 
 function route() {
@@ -805,6 +865,8 @@ async function refresh() {
       announceFinished(overview.jobs, data.jobs);
       const checks = (d) => d.repositories.map((r) => ({ name: `Check of ${r.name}`, running_since: r.checking_since, last: r.last_check }));
       announceFinished(checks(overview), checks(data));
+      const drills = (d) => d.jobs.map((j) => ({ name: jobTitle(DRILL + j.name), running_since: j.drill.running_since, last: j.drill.last }));
+      announceFinished(drills(overview), drills(data));
     }
     overview = data;
     $("host").textContent = `${data.hostname} · v${data.version}`;
@@ -813,15 +875,17 @@ async function refresh() {
     $("offline").hidden = true;
     const bad = data.jobs.filter((j) => stateOf(j) === "failed").length;
     document.title = (bad ? `(${bad} failed) ` : "") + "Backup and Recovery";
-    fillSelect($("f-job"), [...data.jobs.map((j) => j.name), ...data.repositories.map((r) => CHECK + r.name)], "All jobs");
+    fillSelect($("f-job"), [...data.jobs.map((j) => j.name), ...data.jobs.filter((j) => j.drill.last).map((j) => DRILL + j.name), ...data.repositories.map((r) => CHECK + r.name)], "All jobs");
     fillSelect($("r-repo"), data.repositories.map((r) => r.name));
     renderHealth(data.jobs, data.repositories);
     renderJobs(data.jobs);
     renderRepos(data.repositories);
+    renderReadyNote(data.readiness, data.jobs);
+    renderEmergency(data);
     if (first) enterView();
     else if (view === "activity") await loadRuns();
     else if (view === "job") await loadJob();
-    if (data.jobs.some((j) => j.running_since) || data.repositories.some((r) => r.checking_since)) delay = 1500;
+    if (data.jobs.some((j) => j.running_since || j.drill.running_since) || data.repositories.some((r) => r.checking_since)) delay = 1500;
   } catch (e) {
     showOffline(e);
   } finally {

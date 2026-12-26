@@ -256,6 +256,17 @@ impl Repo {
         concurrency: usize,
     ) -> Result<Repo> {
         let meta = Self::read_meta(&op).await?;
+        Self::open_with(name, op, meta, password, concurrency)
+    }
+
+    /// Unlock a repository with metadata from elsewhere, e.g. a recovery kit.
+    pub fn open_with(
+        name: &str,
+        op: Operator,
+        meta: RepoMeta,
+        password: Option<&str>,
+        concurrency: usize,
+    ) -> Result<Repo> {
         let keys = match (&meta.encryption, &meta.id_key) {
             (Some(info), _) => {
                 let pw = password.ok_or_else(|| anyhow!("repository '{name}' needs a password"))?;
@@ -283,6 +294,11 @@ impl Repo {
             bail!("the new password is empty");
         }
         self.meta.encryption = Some(self.keys.seal_with_password(new_password)?);
+        self.save_meta().await
+    }
+
+    /// Write the repository metadata, which includes the sealed keys.
+    pub async fn save_meta(&self) -> Result<()> {
         self.write_object(CONFIG_PATH, serde_json::to_vec_pretty(&self.meta)?).await?;
         Ok(())
     }
@@ -576,10 +592,15 @@ impl Repo {
 
     /// Find a snapshot by id prefix, or `latest` (optionally restricted to a job).
     pub async fn find_snapshot(&self, spec: &str, job: Option<&str>) -> Result<Snapshot> {
+        self.find_snapshot_of(spec, job, None).await
+    }
+
+    /// The same, optionally restricted to backups of one computer.
+    pub async fn find_snapshot_of(&self, spec: &str, job: Option<&str>, host: Option<&str>) -> Result<Snapshot> {
         let snaps = self.list_snapshots().await?;
         let candidates: Vec<&Snapshot> = snaps
             .iter()
-            .filter(|s| job.is_none_or(|j| s.job == j))
+            .filter(|s| job.is_none_or(|j| s.job == j) && host.is_none_or(|h| s.hostname == h))
             .collect();
         if spec == "latest" {
             return candidates

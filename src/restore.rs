@@ -2,7 +2,7 @@
 
 use crate::backup::build_globset;
 use crate::meta::{decode_name, write_xattrs};
-use crate::model::{Node, NodeKind};
+use crate::model::{Node, NodeKind, Tree};
 use crate::repo::Repo;
 use anyhow::{bail, Context, Result};
 use futures::{StreamExt, TryStreamExt};
@@ -20,6 +20,8 @@ pub struct RestoreOptions {
     pub dry_run: bool,
     /// Replace existing files that differ. Unchanged files are always skipped.
     pub overwrite: bool,
+    /// Read every restored file back from the disk and compare it.
+    pub verify: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -47,6 +49,13 @@ fn selected(include: &Option<GlobSet>, path: &str) -> bool {
         }
     }
     false
+}
+
+/// Number and total size of the files that a restore with these patterns would write.
+pub fn selection(tree: &Tree, include: &[String]) -> Result<(u64, u64)> {
+    let include = if include.is_empty() { None } else { Some(build_globset(include)?) };
+    let files = tree.nodes.iter().filter(|n| n.kind == NodeKind::File && selected(&include, &n.path));
+    Ok(files.fold((0, 0), |(n, size), f| (n + 1, size + f.size)))
 }
 
 /// Join a repository path onto the target, refusing anything that escapes it.
@@ -174,15 +183,15 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     o.open(path)
 }
 
-async fn restore_file(repo: &Repo, node: &Node, dest: PathBuf, overwrite: bool) -> Result<FileOutcome> {
+async fn restore_file(repo: &Repo, node: &Node, dest: PathBuf, opts: &RestoreOptions) -> Result<FileOutcome> {
     if is_unchanged(&dest, node) {
-        if overwrite {
+        if opts.overwrite {
             // The content is right, but permissions may have changed since the backup.
             set_metadata(&dest, node);
         }
         return Ok(FileOutcome::Skipped);
     }
-    if !overwrite && std::fs::symlink_metadata(&dest).is_ok() {
+    if !opts.overwrite && std::fs::symlink_metadata(&dest).is_ok() {
         return Ok(FileOutcome::Skipped);
     }
     if let Some(parent) = dest.parent() {
@@ -193,22 +202,27 @@ async fn restore_file(repo: &Repo, node: &Node, dest: PathBuf, overwrite: bool) 
     name.push(dest.file_name().context("the snapshot has a file without a name")?);
     name.push(".cbr-partial");
     let tmp = dest.with_file_name(name);
-    let res = write_file(repo, node, &tmp, &dest).await;
+    let res = write_file(repo, node, &tmp, &dest, opts.verify).await;
     if res.is_err() {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
     res
 }
 
-async fn write_file(repo: &Repo, node: &Node, tmp: &Path, dest: &Path) -> Result<FileOutcome> {
+async fn write_file(repo: &Repo, node: &Node, tmp: &Path, dest: &Path, verify: bool) -> Result<FileOutcome> {
     let file = create_private(tmp).with_context(|| format!("creating {}", tmp.display()))?;
     let mut file = tokio::fs::File::from_std(file);
     let mut written = 0u64;
-    let mut chunks = futures::stream::iter(node.chunks.iter())
-        .map(|id| repo.get_chunk(id))
+    // Owned ids: with borrowed ones the compiler cannot prove that this future is `Send`.
+    let mut chunks = futures::stream::iter(node.chunks.clone())
+        .map(|id| async move { repo.get_chunk(&id).await })
         .buffered(4);
+    let mut hash = blake3::Hasher::new();
     while let Some(data) = chunks.next().await {
         let data = data?;
+        if verify {
+            hash.update(&data);
+        }
         // Leave holes for empty areas of disk images.
         if data.len() >= 4096 && data.iter().all(|b| *b == 0) {
             file.seek(std::io::SeekFrom::Current(data.len() as i64)).await?;
@@ -223,6 +237,18 @@ async fn write_file(repo: &Repo, node: &Node, tmp: &Path, dest: &Path) -> Result
     std_file.sync_all()?;
     let _ = std_file.set_modified(system_time(node));
     drop(std_file);
+    if verify {
+        let path = tmp.to_path_buf();
+        let found = tokio::task::spawn_blocking(move || -> std::io::Result<blake3::Hash> {
+            let mut hash = blake3::Hasher::new();
+            std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+            Ok(hash.finalize())
+        })
+        .await??;
+        if written != node.size || found != hash.finalize() {
+            bail!("the restored file differs from the backup");
+        }
+    }
     let attributes_failed = set_metadata(tmp, node);
     #[cfg(windows)]
     crate::windows::make_writable(dest);
@@ -276,14 +302,16 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
     }
 
     // 2. files, in parallel
-    let files: Vec<(&Node, PathBuf)> = nodes
+    let files: Vec<(usize, PathBuf)> = nodes
         .iter()
-        .filter(|n| n.kind == NodeKind::File)
-        .map(|n| Ok((*n, safe_join(&opts.target, n)?)))
+        .enumerate()
+        .filter(|(_, n)| n.kind == NodeKind::File)
+        .map(|(i, n)| Ok((i, safe_join(&opts.target, n)?)))
         .collect::<Result<_>>()?;
+    let all = &nodes;
     let results: Vec<(PathBuf, Result<FileOutcome>)> = futures::stream::iter(files)
-        .map(|(node, dest)| async move {
-            let r = restore_file(repo, node, dest.clone(), opts.overwrite).await;
+        .map(|(i, dest)| async move {
+            let r = restore_file(repo, all[i], dest.clone(), opts).await;
             Ok::<_, anyhow::Error>((dest, r))
         })
         .buffer_unordered(repo.concurrency)

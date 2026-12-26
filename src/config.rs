@@ -20,6 +20,9 @@ pub struct Config {
     #[serde(default)]
     pub web: WebConfig,
     pub backint: Option<BackintConfig>,
+    /// The file this was loaded from.
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
 }
 
 /// Used when SAP HANA calls cbr through its Backint interface.
@@ -67,6 +70,8 @@ pub struct General {
     /// When to call webhooks (overridable per job).
     #[serde(default)]
     pub webhook_on: WebhookOn,
+    /// Where restore drills put the restored files for a moment. Default: in `state_dir`.
+    pub drill_dir: Option<PathBuf>,
 }
 
 /// Which job results are sent to the webhook.
@@ -87,6 +92,7 @@ impl Default for General {
             concurrency: default_concurrency(),
             lock_wait_secs: default_lock_wait(),
             webhook_on: WebhookOn::default(),
+            drill_dir: None,
         }
     }
 }
@@ -187,6 +193,15 @@ pub struct JobConfig {
     pub catch_up: bool,
     pub webhook_url: Option<String>,
     pub webhook_on: Option<WebhookOn>,
+    /// When the daemon tests a restore of the newest backup (cron expression). Unset = never.
+    pub drill_schedule: Option<String>,
+    /// Restore only matching paths in a drill, for jobs too big to restore in full.
+    #[serde(default)]
+    pub drill_include: Vec<String>,
+    /// Test the restore from this repository, e.g. the offsite copy. Default: `repository`.
+    pub drill_repository: Option<String>,
+    /// Shell command that tests the restored files in CBR_DRILL_DIR; a failure fails the drill.
+    pub drill_command: Option<String>,
 }
 
 /// Grandfather-father-son retention policy.
@@ -220,9 +235,10 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config file {}", path.display()))?;
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         cfg.validate()?;
+        cfg.file = Some(path.to_path_buf());
         Ok(cfg)
     }
 
@@ -244,6 +260,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.general.drill_dir.as_ref().is_some_and(|d| d.is_relative()) {
+            bail!("[general] drill_dir must be an absolute path");
+        }
         if self.general.concurrency == 0 {
             bail!("[general] concurrency must be at least 1");
         }
@@ -267,6 +286,20 @@ impl Config {
             }
             if name.starts_with(crate::scheduler::CHECK_PREFIX) {
                 bail!("job name '{name}' is reserved for repository checks");
+            }
+            if name.starts_with(crate::drill::DRILL_PREFIX) {
+                bail!("job name '{name}' is reserved for restore drills");
+            }
+            if let Some(expr) = &job.drill_schedule {
+                crate::scheduler::parse_schedule(expr)
+                    .with_context(|| format!("job '{name}' has an invalid drill_schedule"))?;
+            }
+            crate::backup::build_globset(&job.drill_include)
+                .with_context(|| format!("job '{name}' has an invalid drill_include"))?;
+            if let Some(r) = &job.drill_repository {
+                if *r != job.repository && !job.copy_to.contains(r) {
+                    bail!("job '{name}': drill_repository '{r}' must be its repository or one of its copies");
+                }
             }
             if !self.repositories.contains_key(&job.repository) {
                 bail!("job '{name}' references unknown repository '{}'", job.repository);

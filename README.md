@@ -23,6 +23,7 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 | **Retention (GFS)** | keep-last / hourly / daily / weekly / monthly / yearly per job, with optional automatic prune. |
 | **Backup copy (3-2-1)** | Replicate a job's snapshots to an offsite repository. The copy can use a different backend and password, and only missing data is sent. |
 | **Restore** | Restore a whole snapshot, or matching paths only, to the original location or anywhere else. Restores are atomic per file, keep permissions, ownership (when run as root), ACLs, extended attributes, mtimes, symlinks and names in any encoding, and skip files that are already up to date. |
+| **Emergencies** | Scheduled restore drills that really restore and check the newest backup, a recovery kit for a new computer, and `cbr ready`, which says what is still missing. See the [emergency plan](docs/EMERGENCY.md). |
 | **Verification** | `cbr check` finds missing data. `--read-data` downloads and verifies every chunk, so corruption or tampering is reported. `--repair` lets the next backup replace damaged chunks. The daemon can do this on a schedule and show the result in the dashboard. |
 | **Databases, disks, machines** | SAP HANA, PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Redis, SQLite, whole disks, and KVM virtual machines while they run. |
 | **Job pipeline** | Pre/post hooks, job history, JSON webhook notifications, Prometheus metrics, exit codes for monitoring. |
@@ -35,7 +36,7 @@ sudo deploy/install-linux.sh             # program, systemd service and a first 
 cbr completions bash | sudo tee /usr/share/bash-completion/completions/cbr >/dev/null   # optional
 ```
 
-For Windows see [below](#windows). Pushing a version tag such as `v0.6.0` to GitHub builds a release
+For Windows see [below](#windows). Pushing a version tag such as `v0.7.0` to GitHub builds a release
 with programs for Linux (x64, ARM) and Windows.
 
 ## Quick start (no config file)
@@ -119,6 +120,10 @@ A run that was due while the daemon was off is skipped, and the dashboard says s
 | `pre_command`, `post_command` | Shell commands around the job. A failing `pre_command` aborts it. |
 | `hook_timeout_secs` | Stop a command that runs longer than this (default: no limit) |
 | `catch_up` | Make up for a missed run when the daemon starts |
+| `drill_schedule` | When the daemon tests a restore of the newest backup (cron expression, e.g. `"@monthly"`) |
+| `drill_repository` | Test the restore from this copy instead of `repository` |
+| `drill_include` | Restore only these paths in a drill, for jobs too big for a full one |
+| `drill_command` | Your own test of the restored files in `$CBR_DRILL_DIR`, e.g. loading a dump into a scratch database |
 | `webhook_url`, `webhook_on` | Where to report results, and when: `"always"` (default) or `"problems"`. Also in `[general]`. |
 
 ### Repository options
@@ -129,14 +134,33 @@ A run that was due while the daemon was off is skipped, and the dashboard says s
 | `check_data_percent` | Share of the data to download and verify each time, picked at random (default 5). 0 only checks that everything is present. Cloud providers may charge for downloads. |
 | `upload_limit_kib` | Average upload rate limit in KiB/s |
 
-A backup you have never verified is a hope, not a backup: set `check_schedule` on every
-repository, and try a restore now and then.
+A backup you have never restored is a hope, not a backup: set `check_schedule` on every
+repository and `drill_schedule` on every job.
 
 In `[general]`, `lock_wait_secs` (default 600) is how long an operation waits for another
 one, such as a prune, to release the repository.
 
 If a snapshot has no files although earlier ones did, the source is probably not mounted.
 The job then ends with a warning and removes no old snapshots.
+
+### Ready for an emergency
+
+```sh
+cbr ready                 # could I recover today? (exit code 0 yes, 3 could be better, 1 no)
+cbr drill --all           # restore every job's newest backup to a scratch folder and check it
+cbr recovery-kit          # settings, keys, program and instructions for a new computer
+```
+
+![The Emergency page: what would go wrong today, and how to fix it (example data)](docs/emergency.png)
+
+* A **drill** restores into a private folder, reads every file back, and tests database dumps:
+  with `pg_restore` and `sqlite3` if installed, otherwise by their start and end marks. Then it
+  deletes the files. It needs free space for the whole job plus 1 GiB, or it stops before it starts.
+  `drill_dir` in `[general]` picks another disk (default: in `state_dir`).
+* The **recovery kit** contains no passwords unless you add `--with-passwords` or they are written
+  in `cbr.toml`. Keep it away from the computer.
+* The [emergency plan](docs/EMERGENCY.md) says what to prepare, and what to do after a fire,
+  ransomware or a mistake.
 
 ### Running as a service
 
@@ -328,6 +352,7 @@ and open http://127.0.0.1:8484.
   its settings in plain words. Hook commands are left out of the settings, but the error of a
   failed hook includes its command, so keep secrets in environment variables or files.
 * **Activity**: every run with its result, sizes and messages, filtered by job or result.
+* **Emergency**: whether you could recover today, what to improve, and a "Test restore" button for every job.
 * **Restore**: browse or search the files of any snapshot and select what you need. The
   page builds the matching `cbr restore` command to run on the server.
 
@@ -345,9 +370,10 @@ For remote access, put it behind a TLS reverse proxy or an SSH tunnel
 
 | API | |
 |---|---|
-| `GET /api/overview` | Jobs (last run, next run, running), repositories |
+| `GET /api/overview` | Jobs (last run, next run, running), repositories, readiness |
 | `GET /api/history?limit=N` | Recent job runs, newest first |
 | `POST /api/jobs/{name}/run` | Start a job (needs `X-CBR: 1`) |
+| `POST /api/jobs/{name}/drill` | Test a restore of the job (needs `X-CBR: 1`) |
 | `POST /api/repositories/{name}/check` | Verify a repository (needs `X-CBR: 1`) |
 | `GET /api/repositories/{name}/snapshots` | Snapshots of a configured repository |
 | `GET /api/repositories/{name}/snapshots/{id}/files?path=DIR` | One folder of a snapshot; `?q=TEXT` searches instead |
@@ -358,7 +384,8 @@ For remote access, put it behind a TLS reverse proxy or an SSH tunnel
 
 A useful alert is a job without a recent backup, whatever the reason:
 `time() - cbr_job_last_backup_timestamp_seconds > 2 * 86400`. Checks appear as
-`check:REPOSITORY`: `cbr_job_last_status{job=~"check:.*"} == 2` means a failed check.
+`check:REPOSITORY`: `cbr_job_last_status{job=~"check:.*"} == 2` means a failed check, and
+`drill:JOB` a restore drill.
 
 ## Commands
 
@@ -370,7 +397,10 @@ A useful alert is a job without a recent backup, whatever the reason:
 | `snapshots -r REPO [--job N] [--json]` | List restore points |
 | `ls -r REPO SNAP [PREFIX]` | List files in a snapshot |
 | `cat -r REPO SNAP PATH [--job N]` | Write one file of a snapshot to standard output |
-| `restore -r REPO SNAP -t DIR [-i GLOB]... [--dry-run] [--no-overwrite]` | Restore everything or selected paths (`-t /` restores in place) |
+| `restore -r REPO SNAP -t DIR [-i GLOB]... [--host H] [--verify] [--dry-run] [--no-overwrite]` | Restore everything or selected paths (`-t /` restores in place) |
+| `drill JOB... \| --all [--from REPO] [--keep]` | Test restores |
+| `ready [--json]` | What is missing for an emergency |
+| `recovery-kit [-o DIR] [--with-passwords]`, `restore-key -r REPO FILE` | Prepare for, and recover from, a lost computer |
 | `diff -r REPO SNAP1 SNAP2` | Changes between snapshots |
 | `forget -r REPO --keep-daily 7 ... [--job N] [--prune] [--dry-run]` | Apply retention |
 | `prune -r REPO [--dry-run]` | Delete unreferenced data |

@@ -8,7 +8,9 @@ use cron_backup_recovery::model::{NodeKind, Tree};
 use cron_backup_recovery::repo::Repo;
 use cron_backup_recovery::restore::{restore, RestoreOptions};
 use cron_backup_recovery::scheduler::{self, Status};
-use cron_backup_recovery::{copy, maintenance, open_repo, storage};
+use cron_backup_recovery::drill::{self, DrillOptions};
+use cron_backup_recovery::readiness::{self, Level};
+use cron_backup_recovery::{copy, kit, maintenance, open_repo, storage};
 use futures::StreamExt;
 use humansize::{format_size, BINARY};
 use std::collections::HashMap;
@@ -113,12 +115,18 @@ enum Command {
         /// With `latest`: pick the latest snapshot of this job
         #[arg(long)]
         job: Option<String>,
+        /// With `latest`: only backups of this computer, if several share the repository
+        #[arg(long)]
+        host: Option<String>,
         /// Do not replace existing files that differ
         #[arg(long)]
         no_overwrite: bool,
         /// Only show what would be restored
         #[arg(long)]
         dry_run: bool,
+        /// Read every restored file back from the disk and compare it
+        #[arg(long)]
+        verify: bool,
     },
     /// Write one file of a snapshot to standard output, e.g. to pipe a dump into a database
     Cat {
@@ -131,6 +139,9 @@ enum Command {
         /// With `latest`: pick the latest snapshot of this job
         #[arg(long)]
         job: Option<String>,
+        /// With `latest`: only backups of this computer, if several share the repository
+        #[arg(long)]
+        host: Option<String>,
     },
     /// Show what changed between two snapshots
     Diff {
@@ -203,6 +214,42 @@ enum Command {
     Stats {
         #[command(flatten)]
         repo: RepoArg,
+    },
+    /// Restore drill: restore the newest backup to a scratch folder, verify it, delete it again
+    Drill {
+        /// Job name(s); `--all` tests every job
+        jobs: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        /// Restore from this repository, e.g. the offsite copy
+        #[arg(long, value_name = "REPO")]
+        from: Option<String>,
+        /// Leave the restored files in place
+        #[arg(long)]
+        keep: bool,
+    },
+    /// Could I recover today? Checks backups, copies, drills and the recovery kit
+    Ready {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make a folder with everything needed to restore on a new computer
+    RecoveryKit {
+        /// New folder for the kit [default: cbr-recovery-HOST-DATE here]
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Also put the passwords and key files in it. Whoever has the kit can then read
+        /// every backup: lock it away
+        #[arg(long)]
+        with_passwords: bool,
+    },
+    /// Put back the lost key file of a repository from a recovery kit
+    RestoreKey {
+        #[command(flatten)]
+        repo: RepoArg,
+        /// keys/REPO.json from the kit
+        file: PathBuf,
     },
     /// Check the config file: syntax, schedules, variables, passwords and sources
     Validate,
@@ -318,6 +365,19 @@ fn validate_config(config: &Config) -> i32 {
         println!("warning  {w}");
     }
     i32::from(errors > 0)
+}
+
+/// Exit code of several runs: the worst result.
+fn exit_code(worst: Status) -> i32 {
+    match worst {
+        Status::Success => 0,
+        Status::Warning => 3,
+        Status::Failed => 1,
+    }
+}
+
+fn worse(a: Status, b: Status) -> Status {
+    if b as u8 > a as u8 { b } else { a }
 }
 
 fn print_check(report: &maintenance::CheckReport) {
@@ -460,15 +520,98 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                 for m in &run.messages {
                     println!("  {m}");
                 }
-                if run.status == Status::Failed || (run.status == Status::Warning && worst == Status::Success) {
-                    worst = run.status;
+                worst = worse(worst, run.status);
+            }
+            return Ok(exit_code(worst));
+        }
+
+        Command::Drill { jobs, all, from, keep } => {
+            let names: Vec<String> = if all { config.jobs.keys().cloned().collect() } else { jobs };
+            if names.is_empty() {
+                bail!("name a job to test, or use --all");
+            }
+            let opts = DrillOptions { from, keep };
+            let mut worst = Status::Success;
+            for name in names {
+                config.job(&name)?;
+                let progress = scheduler::JobProgress::default();
+                let Some(run) = drill::run(&config, &name, &opts, &progress).await else {
+                    println!("restore drill of '{name}': already running");
+                    worst = Status::Failed;
+                    continue;
+                };
+                println!("restore drill of '{name}': {}", run.status);
+                for m in &run.messages {
+                    println!("  {m}");
                 }
+                worst = worse(worst, run.status);
+            }
+            return Ok(exit_code(worst));
+        }
+
+        Command::Ready { json } => {
+            let findings = readiness::assess(&config, &scheduler::read_history(&config, usize::MAX)?, Utc::now());
+            let worst = findings.iter().map(|f| f.level).max().unwrap_or(Level::Ok);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&findings)?);
+            } else {
+                for f in &findings {
+                    let mark = match f.level {
+                        Level::Ok => "ok      ",
+                        Level::Advice => "improve ",
+                        Level::Problem => "PROBLEM ",
+                    };
+                    println!("{mark} {}", f.title);
+                    for d in &f.details {
+                        println!("           - {d}");
+                    }
+                    if !f.fix.is_empty() {
+                        println!("           > {}", f.fix);
+                    }
+                }
+                println!(
+                    "\n{}",
+                    match worst {
+                        Level::Ok => "Ready for an emergency.",
+                        Level::Advice => "Recovery should work, but there is something to improve.",
+                        Level::Problem => "NOT ready for an emergency: fix the problems first.",
+                    }
+                );
             }
             return Ok(match worst {
-                Status::Success => 0,
-                Status::Warning => 3,
-                Status::Failed => 1,
+                Level::Ok => 0,
+                Level::Advice => 3,
+                Level::Problem => 1,
             });
+        }
+
+        Command::RecoveryKit { output, with_passwords } => {
+            let made = kit::create(&config, &output.unwrap_or_else(kit::default_dir), with_passwords).await?;
+            println!("recovery kit made in {}", made.dir.display());
+            println!("print RECOVERY.txt, and keep the folder away from this computer, e.g. on a USB stick in a safe");
+            if made.has_passwords {
+                println!("IT CONTAINS THE PASSWORDS: whoever has it can read every backup");
+            } else {
+                println!("passwords are not in it, unless cbr.toml has them: keep those in a password manager");
+            }
+            for w in &made.warnings {
+                println!("INCOMPLETE: {w}");
+            }
+            if !made.warnings.is_empty() {
+                return Ok(3);
+            }
+        }
+
+        Command::RestoreKey { repo, file } => {
+            let password = match config.repository(&repo.repo)?.resolve_password()? {
+                Some(p) => Some(p),
+                None if std::io::stdin().is_terminal() => {
+                    Some(rpassword::prompt_password(format!("Password for repository '{}': ", repo.repo))?)
+                }
+                None => None, // fine for an unencrypted repository
+            };
+            let n = kit::restore_key(&config, &repo.repo, &file, password.as_deref()).await?;
+            println!("the key file of '{}' is back; {n} snapshots can be read", repo.repo);
         }
 
         Command::Backup { repo, paths, job, exclude, tag, one_file_system, vss } => {
@@ -560,9 +703,9 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             }
         }
 
-        Command::Restore { repo, snapshot, target, include, job, no_overwrite, dry_run } => {
+        Command::Restore { repo, snapshot, target, include, job, host, no_overwrite, dry_run, verify } => {
             let r = open_repo(&config, &repo.repo, true).await?;
-            let snap = r.find_snapshot(&snapshot, job.as_deref()).await?;
+            let snap = r.find_snapshot_of(&snapshot, job.as_deref(), host.as_deref()).await?;
             println!(
                 "restoring snapshot {} ({}, job '{}') to {}",
                 snap.short_id(),
@@ -573,7 +716,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             let st = restore(
                 &r,
                 &snap.id,
-                &RestoreOptions { target, include, dry_run, overwrite: !no_overwrite },
+                &RestoreOptions { target, include, dry_run, overwrite: !no_overwrite, verify },
             )
             .await?;
             println!(
@@ -597,9 +740,9 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             }
         }
 
-        Command::Cat { repo, snapshot, path, job } => {
+        Command::Cat { repo, snapshot, path, job, host } => {
             let r = open_repo(&config, &repo.repo, true).await?;
-            let snap = r.find_snapshot(&snapshot, job.as_deref()).await?;
+            let snap = r.find_snapshot_of(&snapshot, job.as_deref(), host.as_deref()).await?;
             let tree = r.load_tree(&snap.id).await?;
             let path = path.trim_start_matches('/');
             let node = tree

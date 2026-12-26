@@ -17,6 +17,10 @@ backup() { # name, databases entry
   printf '[repositories.r]\nbackend = "fs"\noptions = { root = "%s" }\n[jobs.%s]\nrepository = "r"\n[[jobs.%s.databases]]\n%s\n' \
     "$T/repo-$1" "$1" "$1" "$2" >"$T/$1.toml"
   "$CBR" -c "$T/$1.toml" init -r r --no-encryption >/dev/null && "$CBR" -c "$T/$1.toml" run "$1" >"$T/$1.log" 2>&1 || { cat "$T/$1.log"; return 1; }
+  # A drill must be able to tell that this dump can be used.
+  "$CBR" -c "$T/$1.toml" drill "$1" >"$T/$1.drill" 2>/dev/null && ! grep -q 'install ' "$T/$1.drill" || FAILED=1
+  sed -n 's/^  \([A-Z][^:]*: .*\)/drill   \1/p' "$T/$1.drill"
+  [ $FAILED = 0 ] || cat "$T/$1.drill"
 }
 dump() { "$CBR" -c "$T/$1.toml" cat -r r latest "$2"; }
 

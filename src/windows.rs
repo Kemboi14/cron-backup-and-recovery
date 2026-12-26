@@ -174,6 +174,21 @@ pub fn make_writable(path: &Path) {
     }
 }
 
+/// Free space for the current user.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    let mut free = 0u64;
+    // SAFETY: the path is null-terminated and `free` outlives the call.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide_path(dir).as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
 /// Identifies this Windows installation, in which a process id has a meaning.
 pub fn machine_id() -> Option<String> {
     let (key, value) = (wide("SOFTWARE\\Microsoft\\Cryptography"), wide("MachineGuid"));

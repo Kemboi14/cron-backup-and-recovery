@@ -2,7 +2,9 @@
 
 use crate::browse;
 use crate::config::Retention;
+use crate::drill::DRILL_PREFIX;
 use crate::model::Tree;
+use crate::readiness;
 use crate::repo::Repo;
 use crate::scheduler::{self, JobRun, JobRunner, Status};
 use anyhow::{bail, Context, Result};
@@ -102,6 +104,7 @@ pub async fn serve(
         .route("/api/overview", get(overview))
         .route("/api/history", get(history))
         .route("/api/jobs/{name}/run", post(run_now))
+        .route("/api/jobs/{name}/drill", post(drill_now))
         .route("/api/repositories/{name}/check", post(check_now))
         .route("/api/repositories/{name}/snapshots", get(snapshots))
         .route("/api/repositories/{name}/snapshots/{id}/files", get(files))
@@ -290,7 +293,16 @@ struct JobView<'a> {
     last: Option<&'a JobRun>,
     last_backup: Option<&'a JobRun>,
     recent: Vec<&'a JobRun>,
+    drill: DrillView<'a>,
     settings: SettingsView<'a>,
+}
+
+/// Restore drills of a job.
+#[derive(Serialize)]
+struct DrillView<'a> {
+    last: Option<&'a JobRun>,
+    running_since: Option<DateTime<Utc>>,
+    next: Option<String>,
 }
 
 /// Job settings shown on the job page. Commands may contain secrets: only say they exist.
@@ -323,6 +335,8 @@ async fn overview(State(st): State<AppState>) -> Response {
             let none = JobSummary::default();
             let s = summaries.get(name.as_str()).unwrap_or(&none);
             let active = running.get(name);
+            let drill = format!("{DRILL_PREFIX}{name}");
+            let next_drill = job.drill_schedule.as_deref().and_then(|e| scheduler::next_run(e).ok().flatten());
             let schedule = job.schedule.as_deref().and_then(|e| scheduler::parse_schedule(e).ok());
             JobView {
                 name,
@@ -358,6 +372,11 @@ async fn overview(State(st): State<AppState>) -> Response {
                 last: s.last,
                 last_backup: s.last_backup,
                 recent: s.recent.clone(),
+                drill: DrillView {
+                    last: summaries.get(drill.as_str()).and_then(|s| s.last),
+                    running_since: running.get(&drill).map(|r| r.since),
+                    next: next_drill.map(|t| t.to_rfc3339()),
+                },
                 settings: SettingsView {
                     exclude: &job.exclude,
                     tags: &job.tags,
@@ -393,6 +412,7 @@ async fn overview(State(st): State<AppState>) -> Response {
         "now": Utc::now().to_rfc3339(),
         "jobs": jobs,
         "repositories": repositories,
+        "readiness": readiness::assess(cfg, &runs, Utc::now()),
     }))
     .into_response()
 }
@@ -425,6 +445,13 @@ async fn run_now(State(st): State<AppState>, Path(name): Path<String>) -> Respon
         return error(StatusCode::NOT_FOUND, format!("unknown job '{name}'"));
     }
     start(&st, name)
+}
+
+async fn drill_now(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    if !st.runner.config.jobs.contains_key(&name) {
+        return error(StatusCode::NOT_FOUND, format!("unknown job '{name}'"));
+    }
+    start(&st, format!("{DRILL_PREFIX}{name}"))
 }
 
 async fn check_now(State(st): State<AppState>, Path(name): Path<String>) -> Response {
@@ -512,6 +539,7 @@ async fn metrics(State(st): State<AppState>) -> Response {
     };
     let cfg = &st.runner.config;
     let mut names: Vec<String> = cfg.jobs.keys().cloned().collect();
+    names.extend(cfg.jobs.keys().map(|j| format!("{DRILL_PREFIX}{j}")));
     names.extend(cfg.repositories.keys().map(|r| format!("{}{r}", scheduler::CHECK_PREFIX)));
     let running = st.runner.running();
     let body = render_metrics(names.iter(), &runs, |j| running.contains_key(j));

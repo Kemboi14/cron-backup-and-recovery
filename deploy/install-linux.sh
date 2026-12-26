@@ -49,6 +49,7 @@ listen = "127.0.0.1:8484"
 # exclude = ["**/.cache/**"]
 # one_file_system = true
 # schedule = "0 2 * * *"
+# drill_schedule = "@monthly"
 # catch_up = true
 # retention = { keep_daily = 14, keep_weekly = 8, keep_monthly = 12 }
 # prune = true

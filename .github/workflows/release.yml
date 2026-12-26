@@ -29,7 +29,7 @@ jobs:
         run: |
           dir="cbr-$GITHUB_REF_NAME-${{ matrix.name }}"
           mkdir "$dir"
-          cp README.md LICENSE examples/cbr.toml "$dir/"
+          cp README.md LICENSE examples/cbr.toml docs/EMERGENCY.md "$dir/"
           if [ "$RUNNER_OS" = Windows ]; then
             cp target/release/cbr.exe deploy/install-windows.ps1 "$dir/"
             7z a "$dir.zip" "$dir"

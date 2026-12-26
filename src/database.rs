@@ -7,8 +7,8 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::collections::VecDeque;
-use std::ffi::OsString;
-use std::io::{BufRead, Read, Write};
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use tracing::{info, warn};
@@ -469,6 +469,181 @@ fn sql_error(lines: &[String]) -> bool {
             code.trim_start_matches('-').parse::<u32>().is_ok_and(|c| c != 0)
         })
     })
+}
+
+/// What a look inside a restored dump found.
+pub enum DumpState {
+    Good(String),
+    /// Nothing wrong was found, but the content was not tested.
+    Unknown(String),
+    Bad(String),
+}
+
+fn ends(path: &Path, tail: u64) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut head = Vec::new();
+    Read::by_ref(&mut file).take(16).read_to_end(&mut head)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(tail)))?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end)?;
+    Ok((head, end))
+}
+
+/// Another tool of the same database, next to the configured one if a full path was given.
+fn sibling(program: Option<&str>, name: &str) -> OsString {
+    match program.map(Path::new).and_then(Path::parent).filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(name).into(),
+        None => name.into(),
+    }
+}
+
+/// Run a tool that tests a dump. `Ok(None)`: the tool is not installed.
+fn test_with(program: OsString, args: &[&OsStr]) -> Result<Option<std::process::Output>> {
+    match Command::new(program).args(args).stdin(Stdio::null()).output() {
+        Ok(out) => Ok(Some(out)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Look inside a restored dump, with the database's own tools if they are installed.
+/// This finds damaged and unfinished dumps; it does not load them into a server.
+pub fn inspect(db: &DatabaseConfig, path: &Path) -> DumpState {
+    inspect_inner(db, path).unwrap_or_else(|e| DumpState::Bad(format!("cannot be read: {e:#}")))
+}
+
+fn inspect_inner(db: &DatabaseConfig, path: &Path) -> Result<DumpState> {
+    let good = |s: &str| Ok(DumpState::Good(s.into()));
+    let bad = |s: &str| Ok(DumpState::Bad(s.into()));
+    let untested = "restored exactly as it was saved. Only loading it into a server proves more";
+    if path.is_dir() || db.kind == Kind::Command {
+        return Ok(DumpState::Unknown(untested.into()));
+    }
+    let (head, end) = ends(path, 1024)?;
+    if head.is_empty() {
+        return bad("the dump is empty");
+    }
+    let has = |text: &str| end.windows(text.len()).any(|w| w == text.as_bytes());
+    let error = |out: &std::process::Output| {
+        String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("no message").chars().take(300).collect::<String>()
+    };
+    match db.kind {
+        Kind::Postgresql if db.database.is_some() => {
+            if !head.starts_with(b"PGDMP") {
+                return bad("this is not a PostgreSQL dump");
+            }
+            let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            let args = [OsStr::new("-f"), OsStr::new(null), path.as_os_str()];
+            Ok(match test_with(sibling(db.program.as_deref(), "pg_restore"), &args)? {
+                Some(out) if out.status.success() => DumpState::Good("pg_restore read the whole dump".into()),
+                Some(out) => DumpState::Bad(format!("pg_restore cannot read the dump: {}", error(&out))),
+                None => DumpState::Unknown("looks right; install pg_restore for a complete test".into()),
+            })
+        }
+        Kind::Postgresql | Kind::Mysql | Kind::Mariadb => {
+            let marker = if db.kind == Kind::Postgresql { "PostgreSQL database cluster dump complete" } else { "-- Dump completed" };
+            if has(marker) {
+                return good("the dump is complete to its last line");
+            }
+            // Extra arguments can turn the marker off.
+            match db.args.is_empty() {
+                true => bad("the dump ends too early"),
+                false => Ok(DumpState::Unknown("has no end marker, so it cannot be told whether it is complete".into())),
+            }
+        }
+        Kind::Mongodb => match head.starts_with(&[0x6d, 0xe2, 0x99, 0x81]) && end.ends_with(&[0xff; 4]) {
+            true => good("the archive has its start and end marks"),
+            false => bad("the archive is damaged or ends too early"),
+        },
+        // The end mark is followed by a checksum of 8 bytes.
+        Kind::Redis => match (head.starts_with(b"REDIS") || head.starts_with(b"VALKEY")) && end.len() > 9 && end[end.len() - 9] == 0xff {
+            true => good("the dump has its start and end marks"),
+            false => bad("the dump is damaged or ends too early"),
+        },
+        Kind::Sqlite => {
+            if !head.starts_with(b"SQLite format 3") {
+                return bad("this is not an SQLite database");
+            }
+            let args = [path.as_os_str(), OsStr::new("PRAGMA integrity_check")];
+            Ok(match test_with(db.program.as_deref().unwrap_or("sqlite3").into(), &args)? {
+                Some(out) if out.status.success() && out.stdout.trim_ascii() == b"ok" => DumpState::Good("SQLite found no errors in it".into()),
+                Some(out) => DumpState::Bad(format!("SQLite finds errors in it: {} {}",
+                    String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or(""), error(&out))),
+                None => DumpState::Unknown("looks right; install sqlite3 for a complete test".into()),
+            })
+        }
+        Kind::Mssql | Kind::Hana | Kind::Command => Ok(DumpState::Unknown(untested.into())),
+    }
+}
+
+impl DatabaseConfig {
+    /// How to load the restored dump `file` into a server, for people in a hurry.
+    pub fn restore_steps(&self, file: &str) -> Vec<String> {
+        let login = |host: &str, port: &str, user: &str| {
+            let mut s = String::new();
+            for (flag, v) in [(host, self.host.clone()), (port, self.port.map(|p| p.to_string())), (user, self.user.clone())] {
+                if let Some(v) = v {
+                    s.push_str(&format!(" {flag} {v}"));
+                }
+            }
+            s
+        };
+        let name = self.database.as_deref().unwrap_or("NAME");
+        let lines: Vec<String> = match self.kind {
+            Kind::Postgresql => {
+                let l = login("-h", "-p", "-U");
+                // The shell opens the file, as the database user may not be allowed to.
+                let user = self.run_as.as_ref().map(|u| format!("sudo -u {u} ")).unwrap_or_default();
+                match &self.database {
+                    // PowerShell has no `<`.
+                    Some(d) if cfg!(windows) => vec![format!("createdb{l} {d}"), format!("pg_restore{l} -d {d} \"{file}\"")],
+                    None if cfg!(windows) => vec![format!("psql{l} -d postgres -f \"{file}\"")],
+                    Some(d) => vec![format!("{user}createdb{l} {d}"), format!("{user}pg_restore{l} -d {d} < \"{file}\"")],
+                    None => vec![format!("{user}psql{l} -d postgres < \"{file}\"")],
+                }
+            }
+            Kind::Mysql | Kind::Mariadb => {
+                let tool = if self.kind == Kind::Mysql { "mysql" } else { "mariadb" };
+                let load = if cfg!(windows) { format!("-e \"source {}\"", file.replace('\\', "/")) } else { format!("< \"{file}\"") };
+                vec![format!("{tool}{} -p {load}", login("-h", "-P", "-u")),
+                     "(-p asks for the password. This replaces tables of the same name.)".into()]
+            }
+            Kind::Mongodb => vec![format!("mongorestore{} --archive=\"{file}\"", login("--host", "--port", "--username"))],
+            Kind::Redis => vec![
+                "Stop Redis. If its settings say `appendonly yes`, change that to `no` for now.".into(),
+                format!("Copy \"{file}\" to dump.rdb in the data folder of Redis, owned by its user."),
+                "Start Redis.".into(),
+            ],
+            Kind::Sqlite => {
+                let path = self.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                vec![format!("Stop the program that uses {path}."),
+                     format!("Delete {path}-wal and {path}-shm if they exist."),
+                     format!("Copy \"{file}\" to {path}, owned by the same user as before. Start the program.")]
+            }
+            Kind::Mssql => vec![
+                format!("Copy the .bak file from \"{file}\" to a folder the server can read, then in sqlcmd:"),
+                format!("RESTORE DATABASE [{}] FROM DISK = N'FOLDER\\FILE.bak' WITH REPLACE, CHECKSUM", name.replace(']', "]]")),
+                "(Not yet tested with a real SQL Server.)".into(),
+            ],
+            Kind::Hana => {
+                let mut v = vec![
+                    format!("Copy the files from \"{file}\" to a folder the HANA system user can read."),
+                    "PREFIX below is that folder and the part of the file names before _databackup_.".into(),
+                ];
+                v.push(match &self.database {
+                    None => "Stop HANA. As its system user: HDBSettings.sh recoverSys.py --command=\"RECOVER DATA USING FILE ('PREFIX') CLEAR LOG\"".into(),
+                    Some(d) => format!("Recover SYSTEMDB first. Stop the tenant. In SYSTEMDB: RECOVER DATA FOR {d} USING FILE ('PREFIX') CLEAR LOG"),
+                });
+                v.push("CLEAR LOG gives up changes made after the data backup. To recover them from log backups, use SAP HANA cockpit.".into());
+                v.push("(Not yet tested with a real HANA. Follow SAP's guide for your version if it differs.)".into());
+                v
+            }
+            Kind::Command => vec![format!("\"{file}\" holds what this command printed; load it with the matching tool:"),
+                                  self.command.clone().unwrap_or_default()],
+        };
+        lines
+    }
 }
 
 /// Back up one database. `store` gets the snapshot path and content of each file and
