@@ -7,7 +7,7 @@
 
 use crate::crypto::Keys;
 use crate::model::{Node, NodeKind, Snapshot, SnapshotStats, Tree};
-use crate::repo::{hostname, ChunkerParams, Repo};
+use crate::repo::{hostname, ChunkerParams, LockGuard, Repo};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use futures::stream::FuturesUnordered;
@@ -15,6 +15,7 @@ use futures::StreamExt;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
@@ -29,6 +30,17 @@ pub struct BackupOptions {
     pub exclude: Vec<String>,
     pub tags: Vec<String>,
     pub one_file_system: bool,
+    /// Updated while the backup runs, for live display.
+    pub progress: Option<Arc<Progress>>,
+}
+
+/// Live counters of a running backup.
+#[derive(Debug, Default)]
+pub struct Progress {
+    pub files: AtomicU64,
+    /// Logical size of the files handled so far.
+    pub bytes: AtomicU64,
+    pub uploaded_bytes: AtomicU64,
 }
 
 enum Msg {
@@ -88,14 +100,14 @@ fn mtime_of(md: &std::fs::Metadata) -> (i64, u32) {
 /// Run a backup and store a new snapshot.
 pub async fn backup(repo: &Repo, opts: &BackupOptions) -> Result<Snapshot> {
     let lock = repo.lock(false, "backup").await?;
-    let result = backup_inner(repo, opts).await;
-    if let Err(e) = repo.unlock(&lock).await {
+    let result = backup_inner(repo, opts, &lock).await;
+    if let Err(e) = repo.unlock(lock).await {
         warn!("could not remove lock: {e:#}");
     }
     result
 }
 
-async fn backup_inner(repo: &Repo, opts: &BackupOptions) -> Result<Snapshot> {
+async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Result<Snapshot> {
     let started = Instant::now();
     let mut sources = Vec::new();
     for s in &opts.sources {
@@ -156,6 +168,7 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions) -> Result<Snapshot> {
         scan(scan_sources, excludes, one_fs, parent_files, shared, workers)
     });
 
+    let progress = opts.progress.clone().unwrap_or_default();
     let mut stats = SnapshotStats::default();
     let mut nodes = Vec::new();
     let mut uploads = FuturesUnordered::new();
@@ -168,6 +181,7 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions) -> Result<Snapshot> {
                     stats.new_chunks += 1;
                     stats.new_bytes += raw_len;
                     stats.stored_bytes += sealed.len() as u64;
+                    progress.uploaded_bytes.store(stats.stored_bytes, Ordering::Relaxed);
                     uploads.push(async move { repo.put_chunk(&id, sealed).await });
                 }
                 Some(Msg::Node { node, unchanged }) => {
@@ -176,6 +190,8 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions) -> Result<Snapshot> {
                             stats.files += 1;
                             stats.total_bytes += node.size;
                             if unchanged { stats.unchanged_files += 1; }
+                            progress.files.store(stats.files, Ordering::Relaxed);
+                            progress.bytes.store(stats.total_bytes, Ordering::Relaxed);
                         }
                         NodeKind::Dir => stats.dirs += 1,
                         NodeKind::Symlink => stats.symlinks += 1,
@@ -206,6 +222,7 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions) -> Result<Snapshot> {
         parent: parent.map(|p| p.id),
         stats,
     };
+    repo.ensure_locked(lock).await?;
     repo.save_snapshot(&snapshot, &Tree { nodes }).await?;
     Ok(snapshot)
 }
@@ -269,8 +286,10 @@ fn chunk_worker(queue: WorkQueue, shared: Arc<Shared>) -> Result<()> {
         let next = queue.lock().unwrap().recv();
         let Ok((path, mut node)) = next else { return Ok(()) };
         match chunk_file(&path, &shared) {
-            Ok(chunks) => {
+            Ok((chunks, size)) => {
                 node.chunks = chunks;
+                // The file may have grown or shrunk since it was scanned.
+                node.size = size;
                 shared.send(Msg::Node { node, unchanged: false })?;
             }
             Err(err) => shared.send(Msg::Error(format!("{}: {err:#}", path.display())))?,
@@ -282,6 +301,17 @@ fn chunk_worker(queue: WorkQueue, shared: Arc<Shared>) -> Result<()> {
 fn owner_of(md: &std::fs::Metadata) -> (Option<u32>, Option<u32>) {
     use std::os::unix::fs::MetadataExt;
     (Some(md.uid()), Some(md.gid()))
+}
+
+#[cfg(unix)]
+fn ctime_of(md: &std::fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    md.ctime().checked_mul(1_000_000_000)?.checked_add(md.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn ctime_of(_md: &std::fs::Metadata) -> Option<i64> {
+    None
 }
 
 #[cfg(not(unix))]
@@ -335,6 +365,7 @@ fn walk(
                 mtime_nsec,
                 uid,
                 gid,
+                ctime_ns: None,
                 chunks: Vec::new(),
                 link_target: None,
             };
@@ -350,6 +381,7 @@ fn walk(
                 shared.send(Msg::Node { node, unchanged: false })?;
             } else if ft.is_file() {
                 node.size = md.len();
+                node.ctime_ns = ctime_of(&md);
                 if let Some(prev) = parent.get(&node.path) {
                     if prev.same_metadata(&node) && prev.chunks.iter().all(|c| shared.have_chunk(c)) {
                         node.chunks = prev.chunks.clone();
@@ -366,13 +398,16 @@ fn walk(
     Ok(())
 }
 
-fn chunk_file(path: &Path, shared: &Shared) -> Result<Vec<String>> {
+/// Store a file's chunks; returns their ids and the number of bytes read.
+fn chunk_file(path: &Path, shared: &Shared) -> Result<(Vec<String>, u64)> {
     let params = &shared.chunker;
     let file = std::fs::File::open(path)?;
     let cdc = fastcdc::v2020::StreamCDC::new(file, params.min, params.avg, params.max);
     let mut ids = Vec::new();
+    let mut size = 0;
     for chunk in cdc {
         let chunk = chunk.map_err(|e| anyhow!("read error: {e}"))?;
+        size += chunk.length as u64;
         let id = shared.keys.chunk_id(&chunk.data);
         let is_new =
             !shared.known.contains(&id) && shared.uploaded.lock().unwrap().insert(id.clone());
@@ -386,5 +421,5 @@ fn chunk_file(path: &Path, shared: &Shared) -> Result<Vec<String>> {
         }
         ids.push(id);
     }
-    Ok(ids)
+    Ok((ids, size))
 }

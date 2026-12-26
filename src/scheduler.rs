@@ -1,17 +1,19 @@
 //! Job runner and cron scheduler daemon.
 
-use crate::backup::{backup, BackupOptions};
-use crate::config::{Config, JobConfig};
-use crate::model::SnapshotStats;
+use crate::backup::{backup, BackupOptions, Progress};
+use crate::config::{Config, JobConfig, WebhookOn};
+use crate::model::{Snapshot, SnapshotStats};
 use crate::{copy, maintenance, open_repo};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Local, Utc};
 use cron::Schedule;
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncBufReadExt;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
@@ -46,41 +48,58 @@ pub fn parse_schedule(expr: &str) -> Result<Schedule> {
 /// 1-7 (1 = Sunday) numbering of the `cron` crate. Names pass through unchanged.
 fn convert_dow(field: &str) -> Result<String> {
     let num = |s: &str| -> Result<Option<u32>> {
-        if s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty() {
-            let n: u32 = s.parse()?;
-            if n > 7 {
-                bail!("day of week {n} is out of range 0-7");
-            }
-            Ok(Some(n))
-        } else {
-            Ok(None)
+        if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(None);
+        }
+        match s.parse() {
+            Ok(n) if n <= 7 => Ok(Some(n)),
+            _ => bail!("day of week {s} is out of range 0-7"),
         }
     };
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     for item in field.split(',') {
         let (range, step) = match item.split_once('/') {
             Some((r, s)) => (r, Some(s)),
             None => (item, None),
         };
-        let step_suffix = step.map(|s| format!("/{s}")).unwrap_or_default();
-        if let Some((a, b)) = range.split_once('-') {
-            match (num(a)?, num(b)?) {
-                (Some(a), Some(7)) if a > 0 => {
-                    // e.g. 1-7 (Mon..Sun): Mon..Sat plus Sunday
-                    parts.push(format!("{}-7{step_suffix}", a + 1));
-                    parts.push("1".into());
-                }
-                (Some(a), Some(b)) => parts.push(format!("{}-{}{step_suffix}", a % 7 + 1, b % 7 + 1)),
-                _ => parts.push(item.to_string()),
-            }
-        } else {
-            match num(range)? {
-                Some(n) => parts.push(format!("{}{step_suffix}", n % 7 + 1)),
-                None => parts.push(item.to_string()),
+        let bounds = match range.split_once('-') {
+            Some((a, b)) => num(a)?.zip(num(b)?),
+            None => num(range)?.map(|n| (n, if step.is_some() { 6.max(n) } else { n })),
+        };
+        let Some((from, to)) = bounds else {
+            parts.push(item.to_string()); // names and `*`
+            continue;
+        };
+        let step: usize = match step {
+            Some(s) => s.parse().ok().filter(|n| *n > 0).with_context(|| format!("invalid step '{s}'"))?,
+            None => 1,
+        };
+        if from > to {
+            bail!("day of week range {range} runs backwards");
+        }
+        // List the days one by one, as a range may wrap around Sunday.
+        for day in (from..=to).step_by(step) {
+            let day = (day % 7 + 1).to_string();
+            if !parts.contains(&day) {
+                parts.push(day);
             }
         }
     }
     Ok(parts.join(","))
+}
+
+/// Whether a 5-field expression limits both the day of month and the weekday.
+pub(crate) fn restricts_both_days(expr: &str) -> bool {
+    let f: Vec<&str> = expr.split_whitespace().collect();
+    f.len() == 5 && !f[2].starts_with(['*', '?']) && !f[4].starts_with(['*', '?'])
+}
+
+/// Whether a run was due between `last_started` and `now`.
+pub(crate) fn missed_run(schedule: &Schedule, last_started: DateTime<Utc>, now: DateTime<Local>) -> bool {
+    schedule
+        .after(&last_started.with_timezone(&Local))
+        .next()
+        .is_some_and(|due| due < now)
 }
 
 pub fn next_run(expr: &str) -> Result<Option<DateTime<Local>>> {
@@ -132,11 +151,14 @@ impl JobRun {
     }
 }
 
-async fn run_hook(cmd: &str, envs: &[(&str, String)]) -> Result<()> {
+async fn run_hook(cmd: &str, envs: &[(&str, String)], timeout: Option<Duration>) -> Result<()> {
     #[cfg(unix)]
     let mut command = {
         let mut c = tokio::process::Command::new("sh");
         c.arg("-c").arg(cmd);
+        if timeout.is_some() {
+            c.process_group(0); // so that everything the command started can be stopped
+        }
         c
     };
     #[cfg(not(unix))]
@@ -145,80 +167,215 @@ async fn run_hook(cmd: &str, envs: &[(&str, String)]) -> Result<()> {
         c.arg("/C").arg(cmd);
         c
     };
+    command.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     for (k, v) in envs {
         command.env(k, v);
     }
-    let status = command
-        .status()
-        .await
-        .with_context(|| format!("running '{cmd}'"))?;
+    let mut child = command.spawn().with_context(|| format!("running '{cmd}'"))?;
+    let tail = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    let reader = child.stderr.take().map(|err| tokio::spawn(forward_stderr(err, tail.clone())));
+    let status = match timeout {
+        None => child.wait().await?,
+        Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
+            Ok(status) => status?,
+            Err(_) => {
+                kill_group(&mut child).await;
+                bail!("'{cmd}' was stopped after {} seconds", limit.as_secs());
+            }
+        },
+    };
     if !status.success() {
-        bail!("'{cmd}' exited with {status}");
+        // Something started in the background may keep the pipe open: do not wait for it.
+        if let Some(r) = reader {
+            let _ = tokio::time::timeout(Duration::from_secs(1), r).await;
+        }
+        let lines: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+        let detail = if lines.is_empty() { String::new() } else { format!(":\n{}", lines.join("\n")) };
+        bail!("'{cmd}' exited with {status}{detail}");
     }
     Ok(())
 }
 
-/// Run a job end to end. Never returns an error: failures are part of the result.
-pub async fn run_job(config: &Config, name: &str) -> JobRun {
-    let mut run = JobRun {
-        job: name.into(),
-        hostname: crate::repo::hostname(),
-        status: Status::Success,
-        started: Utc::now(),
-        finished: Utc::now(),
-        repository: String::new(),
-        snapshot: None,
-        stats: None,
-        forgotten_snapshots: 0,
-        pruned_chunks: 0,
-        copied: Vec::new(),
-        messages: Vec::new(),
-    };
+/// Pass a command's error output on to our own, keeping the last lines for the job report.
+async fn forward_stderr(
+    err: tokio::process::ChildStderr,
+    tail: Arc<std::sync::Mutex<VecDeque<String>>>,
+) {
+    const KEEP_LINES: usize = 5;
+    const KEEP_CHARS: usize = 500;
+    let mut reader = tokio::io::BufReader::new(err);
+    let mut line = Vec::new();
+    while matches!(reader.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
+        let _ = std::io::stderr().write_all(&line);
+        let text = String::from_utf8_lossy(&line);
+        if !text.trim().is_empty() {
+            let mut tail = tail.lock().unwrap();
+            if tail.len() == KEEP_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(text.trim_end().chars().take(KEEP_CHARS).collect());
+        }
+        line.clear();
+    }
+}
+
+async fn kill_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().and_then(|p| i32::try_from(p).ok()) {
+        // SAFETY: the child leads its own process group and has not been reaped yet.
+        unsafe { libc::kill(-pid, libc::SIGTERM) };
+        if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_ok() {
+            return;
+        }
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill().await;
+}
+
+/// What a running job is doing right now.
+#[derive(Debug, Default)]
+pub struct JobProgress {
+    phase: std::sync::Mutex<&'static str>,
+    pub backup: Arc<Progress>,
+}
+
+impl JobProgress {
+    pub fn phase(&self) -> &'static str {
+        *self.phase.lock().unwrap()
+    }
+
+    fn enter(&self, phase: &'static str) {
+        *self.phase.lock().unwrap() = phase;
+    }
+}
+
+/// Marks a job as running for every cbr process that uses the same state directory.
+/// The operating system releases the lock when the process ends, even after a crash.
+struct JobLock {
+    _file: std::fs::File,
+}
+
+impl JobLock {
+    /// `Ok(None)` when another process is running the job.
+    fn acquire(config: &Config, name: &str) -> std::io::Result<Option<JobLock>> {
+        let dir = config.general.state_dir.join("running");
+        std::fs::create_dir_all(&dir)?;
+        let file_name: String = name
+            .bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => (b as char).to_string(),
+                _ => format!("%{b:02x}"),
+            })
+            .collect();
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(file_name))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(JobLock { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+impl JobRun {
+    fn new(config: &Config, name: &str) -> JobRun {
+        JobRun {
+            job: name.into(),
+            hostname: crate::repo::hostname(),
+            status: Status::Success,
+            started: Utc::now(),
+            finished: Utc::now(),
+            repository: config.jobs.get(name).map(|j| j.repository.clone()).unwrap_or_default(),
+            snapshot: None,
+            stats: None,
+            forgotten_snapshots: 0,
+            pruned_chunks: 0,
+            copied: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+}
+
+/// Run a job end to end. Failures are part of the result; `None` means that another
+/// process is already running this job.
+pub async fn run_job(config: &Config, name: &str, progress: &JobProgress) -> Option<JobRun> {
+    let mut run = JobRun::new(config, name);
     let job = match config.job(name) {
         Ok(j) => j.clone(),
         Err(e) => {
             run.status = Status::Failed;
             run.messages.push(format!("{e:#}"));
-            return run;
+            return Some(run);
         }
     };
-    run.repository = job.repository.clone();
+    let _lock = match JobLock::acquire(config, name) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => return None,
+        Err(e) => {
+            warn!("cannot guard job '{name}' against running twice: {e}");
+            None
+        }
+    };
+    let hook_timeout = job.hook_timeout_secs.map(Duration::from_secs);
 
-    if let Err(e) = run_steps(config, name, &job, &mut run).await {
+    if let Err(e) = run_steps(config, name, &job, &mut run, progress).await {
         error!("job '{name}' failed: {e:#}");
         run.status = Status::Failed;
         run.messages.push(format!("{e:#}"));
     }
 
     if let Some(cmd) = &job.post_command {
+        progress.enter("post-command");
         let envs = [
             ("CBR_JOB", name.to_string()),
             ("CBR_STATUS", run.status.to_string()),
             ("CBR_SNAPSHOT", run.snapshot.clone().unwrap_or_default()),
         ];
-        if let Err(e) = run_hook(cmd, &envs).await {
+        if let Err(e) = run_hook(cmd, &envs, hook_timeout).await {
             run.warn(format!("post_command failed: {e:#}"));
         }
     }
     run.finished = Utc::now();
+    finish_run(config, &run).await;
+    Some(run)
+}
 
-    if let Err(e) = record_history(config, &run) {
+/// Write a finished run to the history and notify the webhook.
+async fn finish_run(config: &Config, run: &JobRun) {
+    if let Err(e) = record_history(config, run) {
         warn!("could not write job history: {e:#}");
     }
-    if let Some(url) = job.webhook_url.as_ref().or(config.general.webhook_url.as_ref()) {
-        if let Err(e) = notify(url, &run).await {
+    let job = config.jobs.get(&run.job);
+    let when = job.and_then(|j| j.webhook_on).unwrap_or(config.general.webhook_on);
+    if when == WebhookOn::Problems && run.status == Status::Success {
+        return;
+    }
+    let url = job.and_then(|j| j.webhook_url.as_ref()).or(config.general.webhook_url.as_ref());
+    if let Some(url) = url {
+        if let Err(e) = notify(url, run).await {
             warn!("webhook notification failed: {e:#}");
         }
     }
-    run
 }
 
-async fn run_steps(config: &Config, name: &str, job: &JobConfig, run: &mut JobRun) -> Result<()> {
+async fn run_steps(
+    config: &Config,
+    name: &str,
+    job: &JobConfig,
+    run: &mut JobRun,
+    progress: &JobProgress,
+) -> Result<()> {
     if let Some(cmd) = &job.pre_command {
-        run_hook(cmd, &[("CBR_JOB", name.to_string())])
+        progress.enter("pre-command");
+        let timeout = job.hook_timeout_secs.map(Duration::from_secs);
+        run_hook(cmd, &[("CBR_JOB", name.to_string())], timeout)
             .await
             .context("pre_command failed")?;
     }
+    progress.enter("backup");
     let repo = open_repo(config, &job.repository, false).await?;
     info!("job '{name}': backing up to '{}'", job.repository);
     let snap = backup(
@@ -229,6 +386,7 @@ async fn run_steps(config: &Config, name: &str, job: &JobConfig, run: &mut JobRu
             exclude: job.exclude.clone(),
             tags: job.tags.clone(),
             one_file_system: job.one_file_system,
+            progress: Some(progress.backup.clone()),
         },
     )
     .await?;
@@ -244,18 +402,33 @@ async fn run_steps(config: &Config, name: &str, job: &JobConfig, run: &mut JobRu
         run.warn(format!("{} items could not be read", snap.stats.errors));
     }
 
-    if let Some(policy) = &job.retention {
+    // An unmounted disk looks like an empty folder. Do not let such snapshots push the
+    // good ones out of the retention window.
+    let retention = if snap.stats.files == 0 && had_files_before(&repo, &snap).await? {
+        run.warn(
+            "the snapshot contains no files although the previous one did; is the source \
+             mounted? Old snapshots were kept"
+                .into(),
+        );
+        None
+    } else {
+        job.retention.as_ref()
+    };
+
+    if let Some(policy) = retention {
+        progress.enter("retention");
         let (forgotten, pruned) = apply_retention(&repo, policy, name, job.prune, run).await;
         run.forgotten_snapshots += forgotten;
         run.pruned_chunks += pruned;
     }
 
     for target in &job.copy_to {
+        progress.enter("copy");
         let result: Result<()> = async {
             let dst = open_repo(config, target, false).await?;
             let copied = copy::copy(&repo, &dst, Some(name)).await?;
             run.copied.extend(copied.iter().map(|id| format!("{target}:{}", &id[..8])));
-            if let Some(policy) = &job.retention {
+            if let Some(policy) = retention {
                 let (forgotten, pruned) = apply_retention(&dst, policy, name, job.prune, run).await;
                 run.forgotten_snapshots += forgotten;
                 run.pruned_chunks += pruned;
@@ -268,6 +441,13 @@ async fn run_steps(config: &Config, name: &str, job: &JobConfig, run: &mut JobRu
         }
     }
     Ok(())
+}
+
+/// Whether any earlier snapshot in the same series contained files.
+async fn had_files_before(repo: &crate::repo::Repo, snap: &Snapshot) -> Result<bool> {
+    Ok(repo.list_snapshots().await?.iter().any(|s| {
+        s.id != snap.id && s.job == snap.job && s.hostname == snap.hostname && s.stats.files > 0
+    }))
 }
 
 async fn apply_retention(
@@ -295,48 +475,93 @@ async fn apply_retention(
 }
 
 async fn notify(url: &str, run: &JobRun) -> Result<()> {
+    let url = crate::config::expand_env(url)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()?;
-    client.post(url).json(run).send().await?.error_for_status()?;
-    Ok(())
+    let mut attempt = 1;
+    loop {
+        let res = client.post(&url).json(run).send().await.and_then(|r| r.error_for_status());
+        let err = match res {
+            Ok(_) => return Ok(()),
+            // Webhook URLs often contain a secret: keep them out of the log.
+            Err(e) => e.without_url(),
+        };
+        // A 4xx answer will not change by asking again.
+        if attempt == 3 || err.status().is_some_and(|s| s.is_client_error()) {
+            return Err(err.into());
+        }
+        tokio::time::sleep(Duration::from_secs(2 * attempt)).await;
+        attempt += 1;
+    }
 }
 
-fn history_path(config: &Config) -> std::path::PathBuf {
+/// The history file is trimmed to `HISTORY_KEEP` runs when it grows beyond this size.
+const HISTORY_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const HISTORY_KEEP: usize = 5000;
+
+pub(crate) fn history_path(config: &Config) -> std::path::PathBuf {
     config.general.state_dir.join("history.jsonl")
 }
 
 fn record_history(config: &Config, run: &JobRun) -> Result<()> {
-    std::fs::create_dir_all(&config.general.state_dir)?;
-    let mut f = std::fs::OpenOptions::new()
+    let dir = &config.general.state_dir;
+    std::fs::create_dir_all(dir)?;
+    // Held until the end: several jobs or processes may finish at the same time.
+    let guard = std::fs::File::create(dir.join("history.lock"))?;
+    guard.lock()?;
+    let path = history_path(config);
+    let mut line = serde_json::to_string(run)?;
+    line.push('\n');
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(history_path(config))?;
-    writeln!(f, "{}", serde_json::to_string(run)?)?;
+        .open(&path)?
+        .write_all(line.as_bytes())?;
+    if std::fs::metadata(&path)?.len() > HISTORY_MAX_BYTES {
+        trim_history(&path, HISTORY_KEEP)?;
+    }
     Ok(())
 }
 
-/// The last `limit` job runs, oldest first.
+fn trim_history(path: &std::path::Path, keep: usize) -> Result<()> {
+    let raw = std::fs::read(path)?;
+    let lines: Vec<&[u8]> = raw.split_inclusive(|b| *b == b'\n').collect();
+    // Also halve oversized files, or long messages could cause a rewrite after every run.
+    let skip = lines.len().saturating_sub(keep).max(lines.len() / 2);
+    let tmp = path.with_extension("jsonl.tmp");
+    std::fs::write(&tmp, lines[skip..].concat())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// The last `limit` job runs, oldest first. Damaged lines are ignored.
 pub fn read_history(config: &Config, limit: usize) -> Result<Vec<JobRun>> {
-    let path = history_path(config);
-    let file = match std::fs::File::open(&path) {
-        Ok(f) => f,
+    let raw = match std::fs::read(history_path(config)) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let mut runs: Vec<JobRun> = std::io::BufReader::new(file)
-        .lines()
-        .map_while(|l| l.ok())
-        .filter_map(|l| serde_json::from_str(&l).ok())
+    let mut runs: Vec<JobRun> = raw
+        .rsplit(|b| *b == b'\n')
+        .filter_map(|l| serde_json::from_slice(l).ok())
+        .take(limit)
         .collect();
-    let skip = runs.len().saturating_sub(limit);
-    Ok(runs.split_off(skip))
+    runs.reverse();
+    Ok(runs)
+}
+
+/// A job that is running in this process.
+#[derive(Clone)]
+pub struct RunningJob {
+    pub since: DateTime<Utc>,
+    pub progress: Arc<JobProgress>,
 }
 
 /// Runs jobs while making sure the same job never runs twice at the same time.
 pub struct JobRunner {
     pub config: Arc<Config>,
-    running: std::sync::Mutex<std::collections::HashMap<String, DateTime<Utc>>>,
+    running: std::sync::Mutex<HashMap<String, RunningJob>>,
 }
 
 struct RunningGuard<'a> {
@@ -359,25 +584,55 @@ impl JobRunner {
     }
 
     /// Jobs currently running, with their start time.
-    pub fn running(&self) -> std::collections::HashMap<String, DateTime<Utc>> {
+    pub fn running(&self) -> HashMap<String, RunningJob> {
         self.running.lock().unwrap().clone()
     }
 
     /// Run a job; returns `None` without doing anything if it is already running.
     pub async fn run(&self, name: &str) -> Option<JobRun> {
+        let progress = Arc::new(JobProgress::default());
         {
             let mut running = self.running.lock().unwrap();
             if running.contains_key(name) {
                 warn!("job '{name}' is already running; skipping");
                 return None;
             }
-            running.insert(name.to_string(), Utc::now());
+            running.insert(
+                name.to_string(),
+                RunningJob { since: Utc::now(), progress: progress.clone() },
+            );
         }
         let _guard = RunningGuard {
             runner: self,
             name: name.to_string(),
         };
-        Some(run_job(&self.config, name).await)
+        let started = Utc::now();
+        let (config, job) = (self.config.clone(), name.to_string());
+        // In its own task, so that a crash in one job does not end its schedule.
+        let result = tokio::spawn(async move { run_job(&config, &job, &progress).await }).await;
+        match result {
+            Ok(None) => {
+                warn!("job '{name}' is already running in another process; skipping");
+                None
+            }
+            Ok(run) => run,
+            Err(e) => {
+                error!("job '{name}' crashed: {e}");
+                let mut run = JobRun::new(&self.config, name);
+                run.started = started;
+                run.status = Status::Failed;
+                run.messages.push(format!("internal error: {e}"));
+                finish_run(&self.config, &run).await;
+                Some(run)
+            }
+        }
+    }
+
+    /// Wait until no job is running.
+    pub async fn wait_idle(&self) {
+        while !self.running.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 }
 
@@ -409,6 +664,9 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
     if scheduled.is_empty() && web.is_none() {
         bail!("no job has a `schedule` and the web dashboard is off; nothing to do");
     }
+    for w in config.warnings() {
+        warn!("{w}");
+    }
     info!("cbr daemon started with {} scheduled job(s)", scheduled.len());
 
     let runner = JobRunner::new(config.clone());
@@ -416,7 +674,15 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
     let mut handles = Vec::new();
     if let Some(addr) = web {
         let token = match &config.web.token {
-            Some(t) => Some(crate::config::expand_env(t)?),
+            Some(t) => match crate::config::expand_env(t)?.trim() {
+                "" => bail!("the [web] token is empty"),
+                t => {
+                    if t.len() < 16 {
+                        warn!("the [web] token is short; use e.g. `openssl rand -hex 32`");
+                    }
+                    Some(t.to_string())
+                }
+            },
             None => None,
         };
         let listener = crate::web::bind(&addr, token.is_some()).await?;
@@ -427,10 +693,24 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
             }
         }));
     }
+    let history = read_history(&config, usize::MAX).unwrap_or_default();
     for (name, schedule) in scheduled {
+        let overdue = config.job(&name)?.catch_up
+            && history
+                .iter()
+                .rev()
+                .find(|r| r.job == name)
+                .is_some_and(|r| missed_run(&schedule, r.started, Local::now()));
         let runner = runner.clone();
         let mut stop = stop_rx.clone();
         handles.push(tokio::spawn(async move {
+            if overdue {
+                info!("job '{name}': a scheduled run was missed; catching up");
+                runner.run(&name).await;
+                if *stop.borrow() {
+                    return;
+                }
+            }
             loop {
                 let Some(next) = schedule.upcoming(Local).next() else {
                     info!("job '{name}': schedule has no future runs");
@@ -473,7 +753,10 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
     shutdown_signal().await;
     info!("shutdown requested; waiting for running jobs to finish (Ctrl-C again to force)");
     let _ = stop_tx.send(true);
-    let wait_all = futures::future::join_all(handles);
+    let wait_all = async {
+        futures::future::join_all(handles).await;
+        runner.wait_idle().await; // jobs started from the dashboard
+    };
     tokio::select! {
         _ = wait_all => {}
         _ = shutdown_signal() => warn!("forced shutdown"),
@@ -521,5 +804,86 @@ mod tests {
         assert!(parse_schedule("@daily").is_ok());
         assert!(parse_schedule("0 0 */6 * * *").is_ok());
         assert!(parse_schedule("* * *").is_err());
+    }
+
+    #[test]
+    fn weekday_ranges_and_steps() {
+        for (field, want) in [
+            ("0-7", "1,2,3,4,5,6,7"),
+            ("0-6", "1,2,3,4,5,6,7"),
+            ("5-7", "6,7,1"),
+            ("2-7/2", "3,5,7"),
+            ("1/2", "2,4,6"),
+            ("0,7", "1"),
+            ("MON-FRI", "MON-FRI"),
+            ("*/2", "*/2"),
+        ] {
+            assert_eq!(convert_dow(field).unwrap(), want, "{field}");
+        }
+        for bad in ["8", "5-2", "1-5/0"] {
+            assert!(convert_dow(bad).is_err(), "{bad}");
+        }
+        assert!(restricts_both_days("0 2 1 * MON"));
+        assert!(!restricts_both_days("0 2 * * MON"));
+    }
+
+    #[test]
+    fn detects_missed_runs() {
+        let s = parse_schedule("0 2 * * *").unwrap();
+        let now = Local.with_ymd_and_hms(2026, 6, 10, 9, 0, 0).unwrap();
+        let at = |d, h| Local.with_ymd_and_hms(2026, 6, d, h, 0, 0).unwrap().with_timezone(&Utc);
+        assert!(missed_run(&s, at(9, 2), now));
+        assert!(!missed_run(&s, at(10, 3), now));
+    }
+
+    fn test_config(dir: &std::path::Path) -> Config {
+        let mut c = Config::default();
+        c.general.state_dir = dir.to_path_buf();
+        c
+    }
+
+    #[test]
+    fn history_survives_damage_and_is_trimmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = test_config(tmp.path());
+        for i in 0..10 {
+            record_history(&config, &JobRun::new(&config, &format!("j{i}"))).unwrap();
+        }
+        let path = history_path(&config);
+        let mut raw = std::fs::read(&path).unwrap();
+        raw.splice(0..0, *b"\xff\xfe broken\n");
+        std::fs::write(&path, raw).unwrap();
+        let runs = read_history(&config, 3).unwrap();
+        let names: Vec<_> = runs.iter().map(|r| r.job.as_str()).collect();
+        assert_eq!(names, ["j7", "j8", "j9"]);
+        assert_eq!(read_history(&config, 100).unwrap().len(), 10);
+        trim_history(&path, 4).unwrap();
+        assert_eq!(read_history(&config, 100).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn job_lock_excludes_other_holders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = test_config(tmp.path());
+        let held = JobLock::acquire(&config, "../odd name").unwrap().unwrap();
+        assert!(JobLock::acquire(&config, "../odd name").unwrap().is_none());
+        assert!(JobLock::acquire(&config, "other").unwrap().is_some());
+        drop(held);
+        assert!(JobLock::acquire(&config, "../odd name").unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_timeout_stops_the_command() {
+        let started = std::time::Instant::now();
+        let limit = Some(Duration::from_millis(200));
+        assert!(run_hook("sleep 30; true", &[], limit).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        run_hook("true", &[], limit).await.unwrap();
+        // The error text is reported, and a background process does not hold things up.
+        let started = std::time::Instant::now();
+        let err = run_hook("sleep 20 & echo refused >&2; exit 3", &[], None).await.unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

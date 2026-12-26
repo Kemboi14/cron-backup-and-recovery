@@ -11,30 +11,31 @@ use tracing::{info, warn};
 
 /// Copy snapshots missing from `dst`. Returns the ids of the copied snapshots.
 pub async fn copy(src: &Repo, dst: &Repo, job: Option<&str>) -> Result<Vec<String>> {
-    let existing: HashSet<String> = dst.snapshot_ids().await?.into_iter().collect();
-    let todo: Vec<_> = src
-        .list_snapshots()
-        .await?
-        .into_iter()
-        .filter(|s| job.is_none_or(|j| s.job == j))
-        .filter(|s| !existing.contains(&s.id))
-        .collect();
-    if todo.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let src_lock = src.lock(false, "copy (source)").await?;
     let dst_lock = match dst.lock(false, "copy").await {
         Ok(l) => l,
         Err(e) => {
-            let _ = src.unlock(&src_lock).await;
+            let _ = src.unlock(src_lock).await;
             return Err(e);
         }
     };
 
     let result: Result<Vec<String>> = async {
+        let existing: HashSet<String> = dst.snapshot_ids().await?.into_iter().collect();
+        let todo: Vec<_> = src
+            .list_snapshots()
+            .await?
+            .into_iter()
+            .filter(|s| job.is_none_or(|j| s.job == j))
+            .filter(|s| !existing.contains(&s.id))
+            .collect();
+        if todo.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut dst_known = dst.list_chunks().await?;
         let mut mapping = seed_mapping(src, dst, &existing, job).await;
+        // Never rely on a chunk the destination has lost; copy it again instead.
+        mapping.retain(|_, d| dst_known.contains(d));
         let mut copied = Vec::new();
         for snap in todo {
             let mut tree = src.load_tree(&snap.id).await?;
@@ -69,6 +70,7 @@ pub async fn copy(src: &Repo, dst: &Repo, job: Option<&str>) -> Result<Vec<Strin
                     *c = mapping[c.as_str()].clone();
                 }
             }
+            dst.ensure_locked(&dst_lock).await?;
             dst.save_snapshot(&snap, &tree).await?;
             info!(
                 "copied snapshot {} to '{}' ({} new chunks uploaded)",
@@ -82,7 +84,7 @@ pub async fn copy(src: &Repo, dst: &Repo, job: Option<&str>) -> Result<Vec<Strin
     }
     .await;
 
-    for (repo, lock) in [(dst, &dst_lock), (src, &src_lock)] {
+    for (repo, lock) in [(dst, dst_lock), (src, src_lock)] {
         if let Err(e) = repo.unlock(lock).await {
             warn!("could not remove lock on '{}': {e:#}", repo.name);
         }

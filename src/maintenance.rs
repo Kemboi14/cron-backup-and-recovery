@@ -1,7 +1,7 @@
 //! Repository maintenance: forget (retention), prune (garbage collection), check (verify).
 
 use crate::config::Retention;
-use crate::repo::Repo;
+use crate::repo::{ChunkError, Repo};
 use crate::retention::{self, Decision};
 use anyhow::Result;
 use futures::{StreamExt, TryStreamExt};
@@ -23,22 +23,31 @@ pub async fn forget(
         .collect();
     let decisions = retention::apply(&snaps, policy);
     if !dry_run {
-        let doomed: Vec<_> = decisions.iter().filter(|d| !d.keep).collect();
-        if !doomed.is_empty() {
-            let lock = repo.lock(false, "forget").await?;
-            let res: Result<()> = async {
-                for d in doomed {
-                    info!("forgetting snapshot {} ({})", d.snapshot.short_id(), d.snapshot.time);
-                    repo.delete_snapshot(&d.snapshot.id).await?;
-                }
-                Ok(())
-            }
-            .await;
-            repo.unlock(&lock).await?;
-            res?;
-        }
+        let doomed: Vec<String> =
+            decisions.iter().filter(|d| !d.keep).map(|d| d.snapshot.id.clone()).collect();
+        forget_ids(repo, &doomed).await?;
     }
     Ok(decisions)
+}
+
+/// Delete specific snapshots, given by their full ids.
+pub async fn forget_ids(repo: &Repo, ids: &[String]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let lock = repo.lock(false, "forget").await?;
+    let res: Result<()> = async {
+        for id in ids {
+            info!("forgetting snapshot {id}");
+            repo.delete_snapshot(id).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = repo.unlock(lock).await {
+        warn!("could not remove lock: {e:#}");
+    }
+    res
 }
 
 /// Chunk ids referenced by every snapshot.
@@ -60,19 +69,24 @@ pub struct PruneReport {
     pub total_chunks: usize,
     pub referenced_chunks: usize,
     pub removed_chunks: usize,
+    /// File listings left behind by interrupted operations.
+    pub removed_trees: usize,
 }
 
 /// Delete data no snapshot refers to. Takes an exclusive lock.
 pub async fn prune(repo: &Repo, dry_run: bool) -> Result<PruneReport> {
     let lock = repo.lock(true, "prune").await?;
     let res = prune_inner(repo, dry_run).await;
-    if let Err(e) = repo.unlock(&lock).await {
+    if let Err(e) = repo.unlock(lock).await {
         warn!("could not remove lock: {e:#}");
     }
     res
 }
 
 async fn prune_inner(repo: &Repo, dry_run: bool) -> Result<PruneReport> {
+    let live: HashSet<String> = repo.snapshot_ids().await?.into_iter().collect();
+    let orphans: Vec<String> =
+        repo.tree_ids().await?.into_iter().filter(|t| !live.contains(t)).collect();
     let referenced = referenced_chunks(repo).await?;
     let all = repo.list_chunks().await?;
     let unused: Vec<String> = all.difference(&referenced).cloned().collect();
@@ -80,9 +94,14 @@ async fn prune_inner(repo: &Repo, dry_run: bool) -> Result<PruneReport> {
         total_chunks: all.len(),
         referenced_chunks: referenced.len(),
         removed_chunks: unused.len(),
+        removed_trees: orphans.len(),
     };
-    if !dry_run && !unused.is_empty() {
+    if !dry_run {
         repo.delete_chunks(unused).await?;
+        for id in &orphans {
+            repo.delete_tree(id).await?;
+        }
+        repo.clean_temporary_files().await;
     }
     Ok(report)
 }
@@ -94,56 +113,103 @@ pub struct CheckReport {
     pub stored_chunks: usize,
     /// (snapshot short id, chunk id)
     pub missing: Vec<(String, String)>,
-    /// Chunks that failed to download, decrypt or verify.
+    /// Chunks whose content is wrong.
     pub damaged: Vec<String>,
+    /// Chunks that could not be downloaded; they may be fine.
+    pub unreadable: Vec<String>,
+    /// Snapshots whose header or file listing cannot be read.
+    pub broken_snapshots: Vec<String>,
     pub chunks_read: usize,
+    /// Damaged chunks deleted so that the next backup uploads them again.
+    pub removed_chunks: usize,
 }
 
 impl CheckReport {
     pub fn ok(&self) -> bool {
-        self.missing.is_empty() && self.damaged.is_empty()
+        self.missing.is_empty()
+            && self.damaged.is_empty()
+            && self.unreadable.is_empty()
+            && self.broken_snapshots.is_empty()
     }
 }
 
 /// Verify repository integrity. With `read_data` every referenced chunk is downloaded
 /// and its hash verified (a full "SureBackup"-style verification).
 pub async fn check(repo: &Repo, read_data: bool) -> Result<CheckReport> {
-    let mut report = CheckReport::default();
+    check_with(repo, read_data, false).await
+}
+
+/// Like [`check`]. `repair` also deletes damaged chunks: as long as a damaged chunk is
+/// stored, new backups count on it. Once it is gone, the next backup of a file that still
+/// has this content uploads it again, which also heals older snapshots.
+pub async fn check_with(repo: &Repo, read_data: bool, repair: bool) -> Result<CheckReport> {
+    if !repair {
+        return check_inner(repo, read_data).await;
+    }
+    let lock = repo.lock(true, "repair").await?;
+    let res = async {
+        let mut report = check_inner(repo, true).await?;
+        repo.ensure_locked(&lock).await?;
+        repo.delete_chunks(report.damaged.clone()).await?;
+        report.removed_chunks = report.damaged.len();
+        Ok(report)
+    }
+    .await;
+    if let Err(e) = repo.unlock(lock).await {
+        warn!("could not remove lock: {e:#}");
+    }
+    res
+}
+
+async fn check_inner(repo: &Repo, read_data: bool) -> Result<CheckReport> {
+    // Snapshots first: chunks of a backup finishing meanwhile must not look missing.
+    let (snaps, damaged_headers) = repo.load_snapshots().await?;
+    let mut trees = Vec::new();
+    let mut report = CheckReport {
+        snapshots: snaps.len() + damaged_headers.len(),
+        broken_snapshots: damaged_headers,
+        ..Default::default()
+    };
+    for s in &snaps {
+        match repo.load_tree(&s.id).await {
+            Ok(tree) => trees.push((s.short_id(), tree)),
+            Err(e) => {
+                warn!("{e:#}");
+                report.broken_snapshots.push(s.id.clone());
+            }
+        }
+    }
     let stored = repo.list_chunks().await?;
     report.stored_chunks = stored.len();
-    let snaps = repo.list_snapshots().await?;
-    report.snapshots = snaps.len();
     let mut referenced = HashSet::new();
-    for s in &snaps {
-        let tree = repo.load_tree(&s.id).await?;
-        for n in tree.nodes {
-            for c in n.chunks {
-                if !stored.contains(&c) {
-                    report.missing.push((s.short_id().to_string(), c.clone()));
-                }
-                referenced.insert(c);
+    for (snap, tree) in trees {
+        for c in tree.nodes.into_iter().flat_map(|n| n.chunks) {
+            if !stored.contains(&c) {
+                report.missing.push((snap.to_string(), c.clone()));
             }
+            referenced.insert(c);
         }
     }
     report.referenced_chunks = referenced.len();
     if read_data {
         let to_read: Vec<String> = referenced.into_iter().filter(|c| stored.contains(c)).collect();
         report.chunks_read = to_read.len();
-        let damaged: Vec<String> = futures::stream::iter(to_read)
-            .map(|id| async move {
-                match repo.get_chunk(&id).await {
-                    Ok(_) => None,
-                    Err(e) => {
-                        warn!("{e:#}");
-                        Some(id)
-                    }
+        let mut results = futures::stream::iter(to_read)
+            .map(|id| async move { (repo.verify_chunk(&id).await.map(|_| ()), id) })
+            .buffer_unordered(repo.concurrency);
+        while let Some((res, id)) = results.next().await {
+            match res {
+                Ok(()) => {}
+                Err(ChunkError::Corrupted(e)) => {
+                    warn!("{e:#}");
+                    report.damaged.push(id);
                 }
-            })
-            .buffer_unordered(repo.concurrency)
-            .filter_map(|x| async move { x })
-            .collect()
-            .await;
-        report.damaged = damaged;
+                Err(ChunkError::Unavailable(e)) => {
+                    warn!("{e:#}");
+                    report.unreadable.push(id);
+                }
+            }
+        }
     }
     Ok(report)
 }

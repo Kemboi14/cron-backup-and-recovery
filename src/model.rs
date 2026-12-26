@@ -74,6 +74,9 @@ pub struct Node {
     pub uid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gid: Option<u32>,
+    /// Inode change time in nanoseconds. Catches edits that keep size and mtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctime_ns: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,5 +90,10 @@ impl Node {
             && self.size == other.size
             && self.mtime == other.mtime
             && self.mtime_nsec == other.mtime_nsec
+            // Snapshots from older versions have no ctime.
+            && match (self.ctime_ns, other.ctime_ns) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
     }
 }

@@ -5,6 +5,8 @@
 [general]
 state_dir = "/var/lib/cbr"          # job history lives here
 concurrency = 8                     # parallel uploads/downloads
+# lock_wait_secs = 600              # wait this long for another operation on a repository
+# webhook_on = "problems"           # only report warnings and failures
 # webhook_url = "https://hooks.example.com/cbr"   # JSON POST after each job
 
 # Web dashboard, served by `cbr daemon` (job status, history, snapshots, run now).
@@ -104,6 +106,7 @@ exclude = ["*.tmp", "**/.cache", "**/node_modules", "**/target"]
 tags = ["daily"]
 copy_to = ["s3"]                    # 3-2-1: replicate to offsite storage
 prune = true                        # reclaim space after retention
+catch_up = true                     # run at startup if the last run was missed
 [jobs.home.retention]
 keep_last = 3
 keep_daily = 7
@@ -125,6 +128,7 @@ repository = "minio"
 sources = ["/var/backups/postgres"]
 schedule = "30 1 * * MON-FRI"       # weekdays at 01:30
 pre_command = "pg_dumpall -U postgres > /var/backups/postgres/all.sql"
+hook_timeout_secs = 3600            # give up if a command hangs
 post_command = "echo \"job $CBR_JOB finished: $CBR_STATUS ($CBR_SNAPSHOT)\" | logger -t cbr"
 [jobs.database.retention]
 keep_daily = 14

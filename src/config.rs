@@ -41,6 +41,22 @@ pub struct General {
     /// Number of parallel uploads / downloads.
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
+    /// How long an operation waits for another one to release a repository.
+    #[serde(default = "default_lock_wait")]
+    pub lock_wait_secs: u64,
+    /// When to call webhooks (overridable per job).
+    #[serde(default)]
+    pub webhook_on: WebhookOn,
+}
+
+/// Which job results are sent to the webhook.
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookOn {
+    #[default]
+    Always,
+    /// Only runs that end with a warning or fail.
+    Problems,
 }
 
 impl Default for General {
@@ -49,12 +65,18 @@ impl Default for General {
             state_dir: default_state_dir(),
             webhook_url: None,
             concurrency: default_concurrency(),
+            lock_wait_secs: default_lock_wait(),
+            webhook_on: WebhookOn::default(),
         }
     }
 }
 
 fn default_concurrency() -> usize {
     8
+}
+
+fn default_lock_wait() -> u64 {
+    600
 }
 
 fn default_state_dir() -> PathBuf {
@@ -115,7 +137,13 @@ pub struct JobConfig {
     pub pre_command: Option<String>,
     /// Shell command run after the job (gets CBR_JOB, CBR_STATUS, CBR_SNAPSHOT).
     pub post_command: Option<String>,
+    /// Stop a pre/post command that runs longer than this. Unset = no limit.
+    pub hook_timeout_secs: Option<u64>,
+    /// When the daemon starts, run the job right away if a scheduled run was missed.
+    #[serde(default)]
+    pub catch_up: bool,
     pub webhook_url: Option<String>,
+    pub webhook_on: Option<WebhookOn>,
 }
 
 /// Grandfather-father-son retention policy.
@@ -168,6 +196,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.general.concurrency == 0 {
+            bail!("[general] concurrency must be at least 1");
+        }
         for (name, job) in &self.jobs {
             if !self.repositories.contains_key(&job.repository) {
                 bail!("job '{name}' references unknown repository '{}'", job.repository);
@@ -187,8 +218,37 @@ impl Config {
                 crate::scheduler::parse_schedule(expr)
                     .with_context(|| format!("job '{name}' has an invalid schedule"))?;
             }
+            crate::backup::build_globset(&job.exclude)
+                .with_context(|| format!("job '{name}' has an invalid exclude"))?;
         }
         Ok(())
+    }
+
+    /// Problems that do not stop cbr from working but are probably mistakes.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, job) in &self.jobs {
+            for src in &job.sources {
+                if src.is_relative() {
+                    out.push(format!(
+                        "job '{name}': source '{}' is relative and depends on the working directory",
+                        src.display()
+                    ));
+                } else if !src.exists() {
+                    out.push(format!("job '{name}': source '{}' does not exist", src.display()));
+                }
+            }
+            if job.prune && job.retention.as_ref().is_none_or(Retention::is_empty) {
+                out.push(format!("job '{name}': `prune` has no effect without a retention policy"));
+            }
+            if job.schedule.as_deref().is_some_and(crate::scheduler::restricts_both_days) {
+                out.push(format!(
+                    "job '{name}': the schedule sets both a day of month and a weekday; cbr runs \
+                     only when both match, unlike classic cron, which runs when either does"
+                ));
+            }
+        }
+        out
     }
 
     /// Look up a repository by name. A name that is not configured but looks like

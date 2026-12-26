@@ -114,8 +114,27 @@ enum FileOutcome {
     Skipped,
 }
 
+/// Create a temporary file only the current user can read. An existing file (or a symlink
+/// planted by someone else) is removed, never written through.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)
+}
+
 async fn restore_file(repo: &Repo, node: &Node, dest: PathBuf, overwrite: bool) -> Result<FileOutcome> {
     if is_unchanged(&dest, node) {
+        if overwrite {
+            // The content is right, but permissions may have changed since the backup.
+            set_owner(&dest, node);
+            set_mode(&dest, node.mode);
+        }
         return Ok(FileOutcome::Skipped);
     }
     if !overwrite && std::fs::symlink_metadata(&dest).is_ok() {
@@ -129,22 +148,22 @@ async fn restore_file(repo: &Repo, node: &Node, dest: PathBuf, overwrite: bool) 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dest.with_file_name(format!(".{name}.cbr-partial"));
-    let mut file = tokio::fs::File::create(&tmp)
-        .await
-        .with_context(|| format!("creating {}", tmp.display()))?;
+    let res = write_file(repo, node, &tmp, &dest).await;
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    res.map(FileOutcome::Restored)
+}
+
+async fn write_file(repo: &Repo, node: &Node, tmp: &Path, dest: &Path) -> Result<u64> {
+    let file = create_private(tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    let mut file = tokio::fs::File::from_std(file);
     let mut written = 0u64;
     let mut chunks = futures::stream::iter(node.chunks.iter())
         .map(|id| repo.get_chunk(id))
         .buffered(4);
     while let Some(data) = chunks.next().await {
-        let data = match data {
-            Ok(d) => d,
-            Err(e) => {
-                drop(file);
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(e);
-            }
-        };
+        let data = data?;
         file.write_all(&data).await?;
         written += data.len() as u64;
     }
@@ -153,12 +172,12 @@ async fn restore_file(repo: &Repo, node: &Node, dest: PathBuf, overwrite: bool) 
     std_file.sync_all()?;
     let _ = std_file.set_modified(system_time(node));
     drop(std_file);
-    set_owner(&tmp, node);
-    set_mode(&tmp, node.mode);
-    tokio::fs::rename(&tmp, &dest)
+    set_owner(tmp, node);
+    set_mode(tmp, node.mode);
+    tokio::fs::rename(tmp, dest)
         .await
         .with_context(|| format!("moving into place {}", dest.display()))?;
-    Ok(FileOutcome::Restored(written))
+    Ok(written)
 }
 
 pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> Result<RestoreStats> {

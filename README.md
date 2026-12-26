@@ -9,8 +9,8 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 
 | Feature | Description |
 |---|---|
-| **Web dashboard** | `cbr daemon` serves a browser console: job status, next runs, history, restore points and a "Run now" button. |
-| **Forever-incremental** | After the first full backup, only changed data is read and uploaded. Files with an unchanged size and mtime are not even re-read. |
+| **Web dashboard** | `cbr daemon` serves a browser console: overall health, live progress, run history, a file browser for every snapshot and a "Run now" button. Light and dark, desktop and phone. |
+| **Forever-incremental** | After the first full backup, only changed data is read and uploaded. Files with an unchanged size, mtime and ctime are not even re-read. |
 | **Global deduplication** | Content-defined chunking (FastCDC, ~1 MiB chunks) dedups across files, snapshots, jobs and machines that share a repository. Chunking, hashing and encryption run on all CPU cores (up to 8). |
 | **Compression** | LZ4, used only when it actually shrinks a chunk. |
 | **Encryption** | XChaCha20-Poly1305 authenticated encryption. Keys are sealed with an Argon2id password hash. Chunk ids are keyed BLAKE3 hashes, so they reveal nothing about content. |
@@ -19,8 +19,8 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 | **Retention (GFS)** | keep-last / hourly / daily / weekly / monthly / yearly per job, with optional automatic prune. |
 | **Backup copy (3-2-1)** | Replicate a job's snapshots to an offsite repository. The copy can use a different backend and password, and only missing data is sent. |
 | **Restore** | Restore a whole snapshot, or matching paths only, to the original location or anywhere else. Restores are atomic per file, keep permissions, ownership (when run as root), mtimes and symlinks, and skip files that are already up to date. |
-| **Verification** | `cbr check` finds missing data. `--read-data` downloads and verifies every chunk, so corruption or tampering is reported. |
-| **Job pipeline** | Pre/post hooks (e.g. database dumps), job history, JSON webhook notifications, exit codes for monitoring. |
+| **Verification** | `cbr check` finds missing data. `--read-data` downloads and verifies every chunk, so corruption or tampering is reported. `--repair` lets the next backup replace damaged chunks. |
+| **Job pipeline** | Pre/post hooks (e.g. database dumps), job history, JSON webhook notifications, Prometheus metrics, exit codes for monitoring. |
 
 ## Install
 
@@ -69,6 +69,7 @@ keep_monthly = 12
 ```
 
 ```sh
+cbr validate              # check the config, variables and sources
 cbr init -r offsite
 cbr jobs                  # jobs and their next run
 cbr run home              # run a job now (exit code 0 ok, 3 warning, 1 failed)
@@ -96,6 +97,26 @@ restored.** Use `cbr init --no-encryption` for an unencrypted repository.
 * 6 or 7 fields with seconds: `sec min hour day month weekday [year]`
   (in this form `1` is Sunday, so prefer weekday names)
 * `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`
+* If both a day of month and a weekday are set, both must match. (Classic cron runs
+  when either matches.)
+
+A run that was due while the daemon was off is skipped, and the dashboard says so. Set
+`catch_up = true` on a job to run it as soon as the daemon starts instead.
+
+### Job options
+
+| Option | |
+|---|---|
+| `pre_command`, `post_command` | Shell commands around the job. A failing `pre_command` aborts it. |
+| `hook_timeout_secs` | Stop a command that runs longer than this (default: no limit) |
+| `catch_up` | Make up for a missed run when the daemon starts |
+| `webhook_url`, `webhook_on` | Where to report results, and when: `"always"` (default) or `"problems"`. Also in `[general]`. |
+
+In `[general]`, `lock_wait_secs` (default 600) is how long an operation waits for another
+one, such as a prune, to release the repository.
+
+If a snapshot has no files although earlier ones did, the source is probably not mounted.
+The job then ends with a warning and removes no old snapshots.
 
 ### Running as a service
 
@@ -104,6 +125,9 @@ sudo install -m 644 deploy/cbr.service /etc/systemd/system/
 sudo systemctl enable --now cbr
 journalctl -u cbr -f
 ```
+
+The unit limits what the daemon can change in the system, but not which files it can read,
+and it leaves `sudo` in hooks working.
 
 Put passwords and credentials in `/etc/cbr/cbr.env` (mode 600), for example
 `CBR_OFFSITE_PASSWORD=...`.
@@ -119,19 +143,25 @@ listen = "127.0.0.1:8484"
 ```
 
 Start `cbr daemon` (or `cbr daemon --web 127.0.0.1:8484` without the config section)
-and open http://127.0.0.1:8484. The dashboard shows every job's last result, next run,
-recent history and each repository's restore points. "Run now" starts a job straight
-away; a job never runs twice at the same time.
+and open http://127.0.0.1:8484.
+
+* **Jobs**: overall health, each job's recent runs, next run and live progress. "Run now"
+  starts a job straight away; a job never runs twice at the same time.
+* **Activity**: every run with its result, sizes and messages, filtered by job or result.
+* **Restore**: browse or search the files of any snapshot and select what you need. The
+  page builds the matching `cbr restore` command to run on the server.
 
 Security defaults:
 * It listens on localhost only, unless a `token` is set. Clients then send
   `Authorization: Bearer <token>`, and the page asks for the token once.
 * Without a token, requests must carry a local `Host` header, which blocks DNS rebinding.
 * Starting a job needs an `X-CBR` header, so other websites cannot trigger jobs.
-* Restores stay on the command line.
+* Restores stay on the command line. The dashboard shows file names, never file contents.
+* The page loads nothing from other servers, and a strict content security policy applies.
 
 For remote access, put it behind a TLS reverse proxy or an SSH tunnel
-(`ssh -L 8484:127.0.0.1:8484 server`).
+(`ssh -L 8484:127.0.0.1:8484 server`). A reverse proxy needs a `token`, because the
+`Host` header is then no longer local.
 
 | API | |
 |---|---|
@@ -139,6 +169,14 @@ For remote access, put it behind a TLS reverse proxy or an SSH tunnel
 | `GET /api/history?limit=N` | Recent job runs, newest first |
 | `POST /api/jobs/{name}/run` | Start a job (needs `X-CBR: 1`) |
 | `GET /api/repositories/{name}/snapshots` | Snapshots of a configured repository |
+| `GET /api/repositories/{name}/snapshots/{id}/files?path=DIR` | One folder of a snapshot; `?q=TEXT` searches instead |
+| `GET /metrics` | Prometheus metrics (uses the token, if set) |
+| `GET /healthz` | Answers `200` while the daemon runs; needs no token |
+
+`/api/history` also accepts `job` and `status` (`success`, `warning`, `failed`).
+
+A useful alert is a job without a recent backup, whatever the reason:
+`time() - cbr_job_last_backup_timestamp_seconds > 2 * 86400`.
 
 ## Commands
 
@@ -153,10 +191,11 @@ For remote access, put it behind a TLS reverse proxy or an SSH tunnel
 | `diff -r REPO SNAP1 SNAP2` | Changes between snapshots |
 | `forget -r REPO --keep-daily 7 ... [--job N] [--prune] [--dry-run]` | Apply retention |
 | `prune -r REPO [--dry-run]` | Delete unreferenced data |
-| `check -r REPO [--read-data]` | Verify integrity |
+| `check -r REPO [--read-data] [--repair]` | Verify integrity; `--repair` deletes damaged chunks so they are uploaded again |
 | `copy --from REPO --to REPO [--job N]` | Replicate snapshots |
 | `stats -r REPO` | Size, dedup ratio |
-| `jobs`, `daemon [--web ADDR]`, `history` | Scheduling and dashboard |
+| `validate` | Check the config file |
+| `jobs`, `daemon [--web ADDR]`, `history [--job N] [--json]` | Scheduling and dashboard |
 | `change-password -r REPO`, `unlock -r REPO [--all]` | Housekeeping |
 | `backends` | Supported storage backends |
 
@@ -174,7 +213,22 @@ locks/<lock-id>            backup/copy take shared locks, prune takes an exclusi
 ```
 
 Backups only ever add objects. A snapshot's tree is written before its header, so an
-interrupted backup leaves at most some unreferenced chunks, which `prune` removes.
+interrupted backup leaves at most some unreferenced chunks, which `prune` removes. Local
+repositories write each file under `.tmp/` first and then rename it into place.
+
+Locks are renewed while an operation runs. A lock counts as stale once its process is gone
+(on the same machine) or after 24 hours without renewal.
+
+### When something is damaged
+
+1. `cbr check -r REPO --read-data` shows what is wrong.
+2. `cbr check -r REPO --repair` deletes damaged chunks. Then run the jobs again: data that
+   still exists at the source is uploaded again, which also heals older snapshots.
+3. `BROKEN` snapshots cannot be read any more. Remove them with
+   `cbr forget -r REPO --snapshot ID`. `prune` refuses to work until then, as it cannot
+   tell which data they need.
+4. If chunks are still `MISSING`, copy the snapshots back from a second repository, if you
+   have one.
 
 ## Limitations
 
@@ -183,15 +237,26 @@ interrupted backup leaves at most some unreferenced chunks, which `prune` remove
 * ACLs and extended attributes are not stored. Permissions, ownership, mtimes and
   symlinks are; restoring ownership to other users needs root. Non-UTF-8 file names
   are stored lossily.
-* The job guard works within one process. A `cbr run` from the shell is not stopped
-  while the daemon runs the same job, which is harmless but wastes work.
+* A job never runs twice at the same time on one machine, as long as the daemon and
+  `cbr run` use the same `state_dir`.
 * The `sftp` backend runs the system `ssh` client and works on Unix only. Build with
   `--no-default-features` to leave it out.
-* Locks are advisory files: do not run `prune` while another machine is backing up to
-  the same repository. cbr refuses to while a live lock exists.
+* Backends without atomic uploads (SFTP, FTP, WebDAV) can keep a truncated chunk if the
+  connection breaks at the wrong moment. Run `cbr check --read-data` on them regularly.
+* Locks are advisory files, and need a backend that lists new files immediately. Do not
+  let versions before 0.2 prune a repository that other machines use: they do not renew
+  their locks.
 
 ## Development
 
 ```sh
-cargo test     # unit tests + an end-to-end backup/restore/prune/copy test
+cargo test                    # unit, end-to-end, damage/recovery and web API tests
+cargo clippy --all-targets
 ```
+
+The dashboard is plain HTML, CSS and JavaScript in [`src/web/`](src/web/), compiled into
+the binary. There is no build step.
+
+## License
+
+[Apache-2.0](LICENSE)

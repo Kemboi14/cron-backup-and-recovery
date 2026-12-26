@@ -16,9 +16,16 @@ use futures::{StreamExt, TryStreamExt};
 use opendal::{ErrorKind, Operator};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+use tracing::{info, warn};
 
 const REPO_VERSION: u32 = 1;
 const CONFIG_PATH: &str = "config";
+/// A lock that has not been refreshed for this long belongs to a dead process.
+const LOCK_EXPIRY_HOURS: i64 = 24;
+const LOCK_REFRESH: StdDuration = StdDuration::from_secs(10 * 60);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ChunkerParams {
@@ -55,14 +62,88 @@ pub struct Lock {
     pub exclusive: bool,
     pub hostname: String,
     pub pid: u32,
+    /// Last refresh; long operations renew it so their lock does not expire.
     pub time: DateTime<Utc>,
     pub operation: String,
+    /// Identifies the running system (and container) in which `pid` is meaningful.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_scope: Option<String>,
 }
 
 impl Lock {
-    pub fn is_stale(&self) -> bool {
-        Utc::now() - self.time > Duration::hours(24)
+    fn new(exclusive: bool, operation: &str) -> Lock {
+        Lock {
+            id: new_id(),
+            exclusive,
+            hostname: hostname(),
+            pid: std::process::id(),
+            time: Utc::now(),
+            operation: operation.into(),
+            pid_scope: pid_scope(),
+        }
     }
+
+    pub fn is_stale(&self) -> bool {
+        Utc::now() - self.time > Duration::hours(LOCK_EXPIRY_HOURS) || self.owner_is_dead()
+    }
+
+    /// True only when the owner ran on this very system and is certainly gone.
+    fn owner_is_dead(&self) -> bool {
+        self.pid_scope.is_some() && self.pid_scope == pid_scope() && !process_exists(self.pid)
+    }
+
+    fn conflicts_with(&self, exclusive: bool) -> bool {
+        (exclusive || self.exclusive) && !self.is_stale()
+    }
+}
+
+/// Boot id plus PID namespace: a process id can only be checked within the same scope.
+#[cfg(target_os = "linux")]
+fn pid_scope() -> Option<String> {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let ns = std::fs::read_link("/proc/self/ns/pid").ok()?;
+    Some(format!("{}/{}", boot.trim(), ns.display()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_scope() -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return true };
+    // SAFETY: signal 0 only checks for existence; nothing is delivered.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn process_exists(_pid: u32) -> bool {
+    true
+}
+
+/// A held repository lock, renewed in the background until released.
+/// Release it with [`Repo::unlock`].
+pub struct LockGuard {
+    pub lock: Lock,
+    lost: Arc<AtomicBool>,
+    refresher: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        self.refresher.abort();
+    }
+}
+
+/// Why a chunk could not be used.
+#[derive(Debug)]
+pub enum ChunkError {
+    /// The object could not be downloaded; it may be fine.
+    Unavailable(anyhow::Error),
+    /// The object was downloaded and its content is wrong.
+    Corrupted(anyhow::Error),
 }
 
 pub struct Repo {
@@ -71,6 +152,8 @@ pub struct Repo {
     pub keys: Keys,
     pub meta: RepoMeta,
     pub concurrency: usize,
+    /// How long to wait for a conflicting lock before giving up.
+    pub lock_wait: StdDuration,
 }
 
 pub fn hostname() -> String {
@@ -93,6 +176,9 @@ impl Repo {
         password: Option<&str>,
         concurrency: usize,
     ) -> Result<Repo> {
+        if password.is_some_and(str::is_empty) {
+            bail!("the repository password is empty; use --no-encryption for an unencrypted repository");
+        }
         if op.exists(CONFIG_PATH).await? {
             bail!("repository '{name}' is already initialized");
         }
@@ -120,6 +206,7 @@ impl Repo {
             keys,
             meta,
             concurrency: concurrency.max(1),
+            lock_wait: StdDuration::ZERO,
         })
     }
 
@@ -160,12 +247,16 @@ impl Repo {
             keys,
             meta,
             concurrency: concurrency.max(1),
+            lock_wait: StdDuration::ZERO,
         })
     }
 
     pub async fn change_password(&mut self, new_password: &str) -> Result<()> {
         if !self.keys.is_encrypted() {
             bail!("repository is not encrypted");
+        }
+        if new_password.is_empty() {
+            bail!("the new password is empty");
         }
         self.meta.encryption = Some(self.keys.seal_with_password(new_password)?);
         self.op
@@ -240,18 +331,27 @@ impl Repo {
 
     /// Download, decrypt and verify a chunk.
     pub async fn get_chunk(&self, id: &str) -> Result<Vec<u8>> {
+        self.verify_chunk(id).await.map_err(|e| match e {
+            ChunkError::Unavailable(e) | ChunkError::Corrupted(e) => e,
+        })
+    }
+
+    /// Like [`Repo::get_chunk`], but tells corruption apart from a failed download.
+    pub async fn verify_chunk(&self, id: &str) -> std::result::Result<Vec<u8>, ChunkError> {
         let blob = self
             .op
             .read(&Self::chunk_path(id))
             .await
-            .with_context(|| format!("downloading chunk {id}"))?
+            .with_context(|| format!("downloading chunk {id}"))
+            .map_err(ChunkError::Unavailable)?
             .to_vec();
         let data = self
             .keys
             .open(&blob)
-            .with_context(|| format!("chunk {id}"))?;
+            .with_context(|| format!("chunk {id}"))
+            .map_err(ChunkError::Corrupted)?;
         if self.keys.chunk_id(&data) != id {
-            bail!("chunk {id} is corrupted (hash mismatch)");
+            return Err(ChunkError::Corrupted(anyhow!("chunk {id} is corrupted (hash mismatch)")));
         }
         Ok(data)
     }
@@ -268,6 +368,17 @@ impl Repo {
             .buffer_unordered(self.concurrency)
             .try_collect::<()>()
             .await
+    }
+
+    /// Remove half-written files of crashed processes (local repositories only).
+    /// Only call this while holding an exclusive lock.
+    pub async fn clean_temporary_files(&self) {
+        let dir = format!("{}/", crate::storage::TMP_DIR);
+        for path in self.list_files(&dir).await.unwrap_or_default() {
+            if let Err(e) = self.op.delete(&path).await {
+                warn!("could not remove {path}: {e}");
+            }
+        }
     }
 
     // ---- snapshots -------------------------------------------------------
@@ -289,7 +400,11 @@ impl Repo {
             .await
             .with_context(|| format!("reading {path}"))?
             .to_vec();
-        let plain = self.keys.open(&blob).with_context(|| path.to_string())?;
+        self.decode_object(path, &blob)
+    }
+
+    fn decode_object<T: for<'de> Deserialize<'de>>(&self, path: &str, blob: &[u8]) -> Result<T> {
+        let plain = self.keys.open(blob).with_context(|| path.to_string())?;
         serde_json::from_slice(&plain).with_context(|| format!("parsing {path}"))
     }
 
@@ -314,16 +429,74 @@ impl Repo {
             .collect())
     }
 
-    /// All snapshots, oldest first.
+    /// All readable snapshots, oldest first. Damaged headers are skipped with a warning,
+    /// so one bad object does not stop new backups or restores of other snapshots.
     pub async fn list_snapshots(&self) -> Result<Vec<Snapshot>> {
+        let (snaps, damaged) = self.load_snapshots().await?;
+        for id in damaged {
+            warn!("skipping damaged snapshot {id} in '{}' (see `cbr check`)", self.name);
+        }
+        Ok(snaps)
+    }
+
+    /// Readable snapshots (oldest first) and the ids of those with a damaged header.
+    pub async fn load_snapshots(&self) -> Result<(Vec<Snapshot>, Vec<String>)> {
         let ids = self.snapshot_ids().await?;
-        let mut snaps: Vec<Snapshot> = futures::stream::iter(ids)
-            .map(|id| async move { self.get_object::<Snapshot>(&format!("snapshots/{id}")).await })
+        let results: Vec<(String, Option<Result<Snapshot>>)> = futures::stream::iter(ids)
+            .map(|id| async move {
+                let path = format!("snapshots/{id}");
+                match self.op.read(&path).await {
+                    Ok(b) => {
+                        let parsed = self.decode_object::<Snapshot>(&path, &b.to_vec());
+                        Ok((id, Some(parsed)))
+                    }
+                    // Deleted by someone else since it was listed.
+                    Err(e) if e.kind() == ErrorKind::NotFound => Ok((id, None)),
+                    Err(e) => Err(anyhow::Error::from(e).context(format!("reading {path}"))),
+                }
+            })
             .buffer_unordered(self.concurrency)
             .try_collect()
             .await?;
+        let mut snaps = Vec::new();
+        let mut damaged = Vec::new();
+        for (id, r) in results {
+            match r {
+                Some(Ok(s)) => snaps.push(s),
+                Some(Err(_)) => damaged.push(id),
+                None => {}
+            }
+        }
         snaps.sort_by_key(|s| s.time);
-        Ok(snaps)
+        damaged.sort();
+        Ok((snaps, damaged))
+    }
+
+    /// Full id of the one snapshot starting with `prefix`, readable or not.
+    pub async fn resolve_snapshot_id(&self, prefix: &str) -> Result<String> {
+        let mut ids = self.snapshot_ids().await?;
+        ids.retain(|id| id.starts_with(prefix));
+        match ids.as_slice() {
+            _ if prefix.is_empty() => bail!("empty snapshot id"),
+            [one] => Ok(one.clone()),
+            [] => bail!("no snapshot matches '{prefix}'"),
+            _ => bail!("'{prefix}' is ambiguous; use more characters"),
+        }
+    }
+
+    /// Ids of stored trees, including ones left behind without a snapshot.
+    pub async fn tree_ids(&self) -> Result<Vec<String>> {
+        Ok(self
+            .list_files("trees/")
+            .await?
+            .iter()
+            .map(|p| file_name(p).to_string())
+            .collect())
+    }
+
+    pub async fn delete_tree(&self, id: &str) -> Result<()> {
+        self.op.delete(&format!("trees/{id}")).await?;
+        Ok(())
     }
 
     /// Find a snapshot by id prefix, or `latest` (optionally restricted to a job).
@@ -373,40 +546,98 @@ impl Repo {
     }
 
     /// Take a lock. Shared locks (backup, copy) conflict with exclusive ones (prune).
-    pub async fn lock(&self, exclusive: bool, operation: &str) -> Result<Lock> {
-        for other in self.list_locks().await? {
-            if other.is_stale() {
-                continue;
-            }
-            if exclusive || other.exclusive {
+    /// Waits up to `lock_wait` for conflicting operations to finish.
+    pub async fn lock(&self, exclusive: bool, operation: &str) -> Result<LockGuard> {
+        let deadline = tokio::time::Instant::now() + self.lock_wait;
+        let mut announced = false;
+        loop {
+            let holder = match self.try_lock(exclusive, operation).await? {
+                Ok(guard) => return Ok(guard),
+                Err(holder) => holder,
+            };
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 bail!(
                     "repository '{}' is locked by '{}' on {} (pid {}) since {}; \
-                     if that process is gone run `cbr unlock --repo {}`",
+                     if that process is gone run `cbr unlock --all --repo {}`",
                     self.name,
-                    other.operation,
-                    other.hostname,
-                    other.pid,
-                    other.time,
+                    holder.operation,
+                    holder.hostname,
+                    holder.pid,
+                    holder.time,
                     self.name
                 );
             }
+            if !announced {
+                announced = true;
+                info!(
+                    "waiting for '{}' on {} to release repository '{}'",
+                    holder.operation, holder.hostname, self.name
+                );
+            }
+            // Random delay, so that two waiting processes do not keep colliding.
+            let pause = StdDuration::from_millis(1000 + u64::from(random_bytes::<1>()[0]) * 8);
+            tokio::time::sleep(pause.min(deadline - now)).await;
         }
-        let lock = Lock {
-            id: new_id(),
-            exclusive,
-            hostname: hostname(),
-            pid: std::process::id(),
-            time: Utc::now(),
-            operation: operation.into(),
-        };
-        self.op
-            .write(&format!("locks/{}", lock.id), serde_json::to_vec(&lock)?)
-            .await?;
-        Ok(lock)
     }
 
-    pub async fn unlock(&self, lock: &Lock) -> Result<()> {
-        self.op.delete(&format!("locks/{}", lock.id)).await?;
+    /// One attempt: announce the lock first, then look for conflicts. Checking before
+    /// writing would let two processes both see an unlocked repository.
+    async fn try_lock(
+        &self,
+        exclusive: bool,
+        operation: &str,
+    ) -> Result<std::result::Result<LockGuard, Lock>> {
+        let find_conflict = |locks: Vec<Lock>, own: &str| {
+            locks.into_iter().find(|l| l.id != own && l.conflicts_with(exclusive))
+        };
+        if let Some(holder) = find_conflict(self.list_locks().await?, "") {
+            return Ok(Err(holder));
+        }
+        let lock = Lock::new(exclusive, operation);
+        let path = format!("locks/{}", lock.id);
+        self.op.write(&path, serde_json::to_vec(&lock)?).await?;
+        let locks = match self.list_locks().await {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = self.op.delete(&path).await;
+                return Err(e);
+            }
+        };
+        if exclusive {
+            // Remove expired locks we are about to ignore. If such an owner is alive after
+            // all (e.g. a laptop waking up), it notices and does not save its snapshot.
+            for l in locks.iter().filter(|l| l.id != lock.id && l.is_stale()) {
+                warn!("removing stale lock of '{}' on {} (pid {})", l.operation, l.hostname, l.pid);
+                self.op.delete(&format!("locks/{}", l.id)).await?;
+            }
+        }
+        if let Some(holder) = find_conflict(locks, &lock.id) {
+            self.op.delete(&path).await?;
+            return Ok(Err(holder));
+        }
+
+        let lost = Arc::new(AtomicBool::new(false));
+        let refresher = tokio::spawn(refresh_lock(self.op.clone(), lock.clone(), lost.clone()));
+        Ok(Ok(LockGuard { lock, lost, refresher }))
+    }
+
+    /// Fail if the lock was removed while we worked: a prune may have deleted data.
+    pub async fn ensure_locked(&self, guard: &LockGuard) -> Result<()> {
+        let path = format!("locks/{}", guard.lock.id);
+        if guard.lost.load(Ordering::SeqCst) || !self.op.exists(&path).await? {
+            bail!("the lock on repository '{}' was lost while working; please run again", self.name);
+        }
+        Ok(())
+    }
+
+    pub async fn unlock(&self, guard: LockGuard) -> Result<()> {
+        // Stop the refresher completely first, or it could write the lock back.
+        guard.refresher.abort();
+        while !guard.refresher.is_finished() {
+            tokio::time::sleep(StdDuration::from_millis(1)).await;
+        }
+        self.op.delete(&format!("locks/{}", guard.lock.id)).await?;
         Ok(())
     }
 
@@ -415,10 +646,123 @@ impl Repo {
         let mut n = 0;
         for lock in self.list_locks().await? {
             if all || lock.is_stale() {
-                self.unlock(&lock).await?;
+                self.op.delete(&format!("locks/{}", lock.id)).await?;
                 n += 1;
             }
         }
         Ok(n)
+    }
+}
+
+async fn refresh_lock(op: Operator, mut lock: Lock, lost: Arc<AtomicBool>) {
+    let path = format!("locks/{}", lock.id);
+    loop {
+        tokio::time::sleep(LOCK_REFRESH).await;
+        match op.exists(&path).await {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!("the lock for '{}' was removed by another process", lock.operation);
+                lost.store(true, Ordering::SeqCst);
+                return;
+            }
+            Err(e) => {
+                warn!("could not check the repository lock: {e}");
+                continue;
+            }
+        }
+        lock.time = Utc::now();
+        let Ok(body) = serde_json::to_vec(&lock) else { return };
+        if let Err(e) = op.write(&path, body).await {
+            warn!("could not refresh the repository lock: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn memory_repo() -> Repo {
+        let op = Operator::new(opendal::services::Memory::default()).unwrap().finish();
+        Repo::init("mem", op, None, 2).await.unwrap()
+    }
+
+    async fn plant(repo: &Repo, lock: &Lock) {
+        let body = serde_json::to_vec(lock).unwrap();
+        repo.op.write(&format!("locks/{}", lock.id), body).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_and_exclusive_locks() {
+        let repo = memory_repo().await;
+        let a = repo.lock(false, "backup").await.unwrap();
+        let b = repo.lock(false, "copy").await.unwrap();
+        assert!(repo.lock(true, "prune").await.is_err());
+        // a failed attempt leaves nothing behind
+        assert_eq!(repo.list_locks().await.unwrap().len(), 2);
+        repo.unlock(a).await.unwrap();
+        repo.unlock(b).await.unwrap();
+        let x = repo.lock(true, "prune").await.unwrap();
+        assert!(repo.lock(false, "backup").await.is_err());
+        repo.unlock(x).await.unwrap();
+        assert!(repo.list_locks().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn waits_for_a_conflicting_lock() {
+        let mut repo = memory_repo().await;
+        repo.lock_wait = StdDuration::from_secs(20);
+        let held = repo.lock(true, "prune").await.unwrap();
+        let (got, _) = tokio::join!(repo.lock(false, "backup"), async {
+            tokio::time::sleep(StdDuration::from_millis(200)).await;
+            repo.unlock(held).await.unwrap();
+        });
+        repo.unlock(got.unwrap()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_lock_is_taken_over_and_its_owner_notices() {
+        let repo = memory_repo().await;
+        let slow = repo.lock(false, "backup").await.unwrap();
+        repo.ensure_locked(&slow).await.unwrap();
+        let mut expired = slow.lock.clone();
+        expired.time = Utc::now() - Duration::hours(LOCK_EXPIRY_HOURS + 1);
+        plant(&repo, &expired).await;
+        let prune = repo.lock(true, "prune").await.unwrap();
+        assert!(repo.ensure_locked(&slow).await.is_err());
+        repo.unlock(prune).await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lock_of_a_dead_process_is_ignored() {
+        let repo = memory_repo().await;
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let mut lock = Lock::new(true, "prune");
+        lock.pid = child.id();
+        plant(&repo, &lock).await;
+        let l = repo.lock(false, "backup").await.unwrap();
+        repo.unlock(l).await.unwrap();
+        // the same pid on another system says nothing
+        lock.pid_scope = Some("other".into());
+        plant(&repo, &lock).await;
+        assert!(repo.lock(false, "backup").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn damaged_header_does_not_hide_other_snapshots() {
+        let repo = memory_repo().await;
+        repo.op.write("snapshots/bad", "garbage").await.unwrap();
+        let (good, damaged) = repo.load_snapshots().await.unwrap();
+        assert!(good.is_empty());
+        assert_eq!(damaged, ["bad"]);
+        assert_eq!(repo.resolve_snapshot_id("ba").await.unwrap(), "bad");
+    }
+
+    #[tokio::test]
+    async fn empty_password_is_refused() {
+        let op = Operator::new(opendal::services::Memory::default()).unwrap().finish();
+        assert!(Repo::init("mem", op, Some(""), 2).await.is_err());
     }
 }

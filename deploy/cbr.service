@@ -17,5 +17,20 @@ KillSignal=SIGTERM
 Nice=10
 IOSchedulingClass=idle
 
+# History and other state are private to root.
+StateDirectory=cbr
+StateDirectoryMode=0700
+Environment=CBR_STATE_DIR=/var/lib/cbr
+UMask=0077
+
+# Backups must read everything and hooks may do anything, so file access stays open.
+# (NoNewPrivileges is left out on purpose: it would break sudo in hooks.)
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+
 [Install]
 WantedBy=multi-user.target

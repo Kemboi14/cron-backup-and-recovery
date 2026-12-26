@@ -162,6 +162,10 @@ enum Command {
         /// Download and verify every chunk (slow, complete)
         #[arg(long)]
         read_data: bool,
+        /// Verify every chunk and delete damaged ones, so the next backup uploads them
+        /// again. Blocks other operations on the repository meanwhile
+        #[arg(long)]
+        repair: bool,
     },
     /// Copy snapshots to another repository (backup copy / offsite replication)
     Copy {
@@ -177,6 +181,8 @@ enum Command {
         #[command(flatten)]
         repo: RepoArg,
     },
+    /// Check the config file: syntax, schedules, variables, passwords and sources
+    Validate,
     /// List configured jobs and their next run
     Jobs,
     /// Run the scheduler: execute jobs on their cron schedules
@@ -190,6 +196,12 @@ enum Command {
     History {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
+        /// Only runs of this job
+        #[arg(long)]
+        job: Option<String>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Change a repository's password
     ChangePassword {
@@ -244,6 +256,45 @@ fn ask_new_password(name: &str) -> Result<String> {
     Ok(a)
 }
 
+/// Let `cbr ls ... | head` end quietly instead of with a "broken pipe" panic.
+fn quiet_broken_pipe() {
+    #[cfg(unix)]
+    // SAFETY: restores the default signal action; no handler is installed.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+/// Check everything that can be checked without contacting a backend.
+fn validate_config(config: &Config) -> i32 {
+    let mut errors = 0;
+    let mut check = |what: String, res: Result<()>| match res {
+        Ok(()) => println!("ok       {what}"),
+        Err(e) => {
+            errors += 1;
+            println!("ERROR    {what}: {e:#}");
+        }
+    };
+    for (name, rc) in &config.repositories {
+        check(format!("repository '{name}' ({})", rc.backend), {
+            storage::check_config(rc).and_then(|()| rc.resolve_password().map(|_| ()))
+        });
+    }
+    if let Some(token) = &config.web.token {
+        check("web token".into(), cron_backup_recovery::config::expand_env(token).map(|_| ()));
+    }
+    for (name, job) in &config.jobs {
+        // Sources, schedules and patterns were checked while loading.
+        let url = job.webhook_url.as_ref().or(config.general.webhook_url.as_ref());
+        let res = url.map(|u| cron_backup_recovery::config::expand_env(u).map(|_| ()));
+        check(format!("job '{name}'"), res.unwrap_or(Ok(())));
+    }
+    for w in config.warnings() {
+        println!("warning  {w}");
+    }
+    i32::from(errors > 0)
+}
+
 fn print_check(report: &maintenance::CheckReport) {
     println!(
         "{} snapshots, {} referenced chunks, {} stored chunks",
@@ -257,6 +308,12 @@ fn print_check(report: &maintenance::CheckReport) {
     }
     for chunk in report.damaged.iter().take(20) {
         println!("DAMAGED chunk {chunk}");
+    }
+    for chunk in report.unreadable.iter().take(20) {
+        println!("UNREADABLE chunk {chunk} (download failed)");
+    }
+    for snap in &report.broken_snapshots {
+        println!("BROKEN snapshot {snap} (remove it with `cbr forget --snapshot`)");
     }
 }
 
@@ -325,7 +382,12 @@ async fn real_main(cli: Cli) -> Result<i32> {
             let mut worst = Status::Success;
             for name in names {
                 config.job(&name)?;
-                let run = scheduler::run_job(&config, &name).await;
+                let progress = scheduler::JobProgress::default();
+                let Some(run) = scheduler::run_job(&config, &name, &progress).await else {
+                    println!("job '{name}': already running in another process");
+                    worst = Status::Failed;
+                    continue;
+                };
                 println!(
                     "job '{}': {}{}",
                     name,
@@ -363,7 +425,7 @@ async fn real_main(cli: Cli) -> Result<i32> {
             let r = open_repo(&config, &repo.repo, true).await?;
             let snap = backup(
                 &r,
-                &BackupOptions { job, sources: paths, exclude, tags: tag, one_file_system },
+                &BackupOptions { job, sources: paths, exclude, tags: tag, one_file_system, progress: None },
             )
             .await?;
             let st = &snap.stats;
@@ -396,6 +458,7 @@ async fn real_main(cli: Cli) -> Result<i32> {
                 .into_iter()
                 .filter(|s| job.as_ref().is_none_or(|j| &s.job == j))
                 .collect();
+            quiet_broken_pipe();
             if json {
                 println!("{}", serde_json::to_string_pretty(&snaps)?);
                 return Ok(0);
@@ -424,6 +487,7 @@ async fn real_main(cli: Cli) -> Result<i32> {
             let r = open_repo(&config, &repo.repo, true).await?;
             let snap = r.find_snapshot(&snapshot, None).await?;
             let tree = r.load_tree(&snap.id).await?;
+            quiet_broken_pipe();
             let prefix = prefix.map(|p| p.trim_start_matches('/').to_string());
             for n in tree.nodes {
                 if let Some(p) = &prefix {
@@ -502,6 +566,7 @@ async fn real_main(cli: Cli) -> Result<i32> {
                 }
             }
             lines.sort_by(|x, y| x[2..].cmp(&y[2..]));
+            quiet_broken_pipe();
             for l in &lines {
                 println!("{l}");
             }
@@ -523,14 +588,19 @@ async fn real_main(cli: Cli) -> Result<i32> {
         } => {
             let r = open_repo(&config, &repo.repo, true).await?;
             if !snapshots.is_empty() {
+                let mut ids = Vec::new();
                 for spec in &snapshots {
-                    let s = r.find_snapshot(spec, None).await?;
-                    if dry_run {
-                        println!("would remove {}", s.short_id());
-                    } else {
-                        r.delete_snapshot(&s.id).await?;
-                        println!("removed {}", s.short_id());
-                    }
+                    ids.push(match spec.as_str() {
+                        "latest" => r.find_snapshot(spec, job.as_deref()).await?.id,
+                        // By id only, so that damaged snapshots can be removed too.
+                        _ => r.resolve_snapshot_id(spec).await?,
+                    });
+                }
+                if !dry_run {
+                    maintenance::forget_ids(&r, &ids).await?;
+                }
+                for id in &ids {
+                    println!("{} {}", if dry_run { "would remove" } else { "removed" }, &id[..8.min(id.len())]);
                 }
             } else {
                 let policy = Retention {
@@ -586,18 +656,28 @@ async fn real_main(cli: Cli) -> Result<i32> {
             );
         }
 
-        Command::Check { repo, read_data } => {
+        Command::Check { repo, read_data, repair } => {
             let r = open_repo(&config, &repo.repo, true).await?;
-            let rep = maintenance::check(&r, read_data).await?;
+            let rep = maintenance::check_with(&r, read_data, repair).await?;
             print_check(&rep);
             if rep.ok() {
                 println!("no errors found");
             } else {
                 println!(
-                    "repository has errors: {} missing, {} damaged chunks",
+                    "repository has errors: {} missing, {} damaged, {} unreadable chunks, {} broken snapshots",
                     rep.missing.len(),
-                    rep.damaged.len()
+                    rep.damaged.len(),
+                    rep.unreadable.len(),
+                    rep.broken_snapshots.len()
                 );
+                if rep.removed_chunks > 0 {
+                    println!(
+                        "removed {} damaged chunks; run your backup jobs now to upload them again",
+                        rep.removed_chunks
+                    );
+                } else if !rep.damaged.is_empty() {
+                    println!("`cbr check --repair` lets the next backup replace damaged chunks");
+                }
                 return Ok(1);
             }
         }
@@ -624,6 +704,15 @@ async fn real_main(cli: Cli) -> Result<i32> {
             if stored > 0 {
                 println!("space saving    {:.1}x (dedup + compression)", logical as f64 / stored as f64);
             }
+        }
+
+        Command::Validate => {
+            let path = cli.config.clone().unwrap_or_else(Config::default_path);
+            if !path.exists() {
+                bail!("no config file at {}", path.display());
+            }
+            println!("config file {}", path.display());
+            return Ok(validate_config(&config));
         }
 
         Command::Jobs => {
@@ -654,8 +743,15 @@ async fn real_main(cli: Cli) -> Result<i32> {
             scheduler::daemon(Arc::new(config), web).await?;
         }
 
-        Command::History { limit } => {
-            let runs = scheduler::read_history(&config, limit)?;
+        Command::History { limit, job, json } => {
+            let mut runs = scheduler::read_history(&config, usize::MAX)?;
+            runs.retain(|r| job.as_ref().is_none_or(|j| r.job == *j));
+            let runs = runs.split_off(runs.len().saturating_sub(limit));
+            quiet_broken_pipe();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&runs)?);
+                return Ok(0);
+            }
             println!("{:<20} {:<16} {:<8} {:>8} {:<10} {:>10}  messages", "STARTED", "JOB", "STATUS", "SECONDS", "SNAPSHOT", "UPLOADED");
             for run in runs {
                 println!(
@@ -688,6 +784,7 @@ async fn real_main(cli: Cli) -> Result<i32> {
                 keys: cron_backup_recovery::crypto::Keys::generate(false),
                 meta: Repo::read_meta(&storage::build_operator(&rc)?).await?,
                 concurrency: 1,
+                lock_wait: std::time::Duration::ZERO,
             };
             let n = r.remove_locks(all).await?;
             println!("removed {n} lock(s)");

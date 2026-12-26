@@ -2,6 +2,7 @@
 //! backups to S3 and many other storage backends.
 
 pub mod backup;
+pub mod browse;
 pub mod config;
 pub mod copy;
 pub mod crypto;
@@ -38,5 +39,7 @@ pub async fn open_repo(config: &Config, name: &str, interactive: bool) -> Result
     } else {
         None
     };
-    Repo::open(name, op, password.as_deref(), config.general.concurrency).await
+    let mut repo = Repo::open(name, op, password.as_deref(), config.general.concurrency).await?;
+    repo.lock_wait = std::time::Duration::from_secs(config.general.lock_wait_secs);
+    Ok(repo)
 }

@@ -4,8 +4,12 @@ use crate::config::RepoConfig;
 use anyhow::{Context, Result};
 use opendal::layers::{RetryLayer, TimeoutLayer};
 use opendal::{Operator, Scheme};
+use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
+
+/// Directory inside local repositories that holds files while they are being written.
+pub const TMP_DIR: &str = ".tmp";
 
 /// Backends compiled into this binary: (name, description).
 pub const BACKENDS: &[(&str, &str)] = &[
@@ -46,6 +50,26 @@ fn canonical_scheme(name: &str) -> &str {
     }
 }
 
+/// Check a repository's backend name and options without touching the backend.
+pub fn check_config(cfg: &RepoConfig) -> Result<()> {
+    let lower = cfg.backend.to_lowercase();
+    let name = canonical_scheme(&lower);
+    let scheme =
+        Scheme::from_str(name).with_context(|| format!("unknown backend '{}'", cfg.backend))?;
+    let options = cfg.expanded_options()?;
+    if name == "fs" {
+        // Building this operator would create the directory.
+        options.get("root").context("the fs backend needs a 'root' option")?;
+        return Ok(());
+    }
+    if name == "s3" && !options.contains_key("region") {
+        return Operator::via_iter(scheme, options.into_iter().chain([("region".into(), "us-east-1".into())]))
+            .map(|_| ())
+            .context("invalid backend options");
+    }
+    Operator::via_iter(scheme, options).map(|_| ()).context("invalid backend options")
+}
+
 /// Build a storage operator from a repository configuration.
 pub fn build_operator(cfg: &RepoConfig) -> Result<Operator> {
     let lower = cfg.backend.to_lowercase();
@@ -58,6 +82,13 @@ pub fn build_operator(cfg: &RepoConfig) -> Result<Operator> {
             .get("root")
             .context("the fs backend needs a 'root' option")?;
         std::fs::create_dir_all(root).with_context(|| format!("creating {root}"))?;
+        // Write to a temporary file and rename it into place. Otherwise a crash could
+        // leave a truncated chunk that later backups would treat as already stored.
+        // A read-only repository (e.g. mounted read-only for a restore) has no use for it.
+        let tmp = Path::new(root).join(TMP_DIR);
+        if !options.contains_key("atomic_write_dir") && std::fs::create_dir_all(&tmp).is_ok() {
+            options.insert("atomic_write_dir".into(), tmp.display().to_string());
+        }
     }
     if name == "s3" && !options.contains_key("region") {
         // Most S3-compatible services ignore the region; AWS needs one.
