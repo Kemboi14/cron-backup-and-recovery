@@ -359,3 +359,22 @@ dialog label { display: grid; gap: 6px; font-weight: 550; }
 @media (forced-colors: active) {
   .strip i { border: 1px solid CanvasText; }
 }
+
+/* machines in a backup */
+.machines-in { display: grid; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+.machines-in[hidden] { display: none; }
+.machine { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.machine > div:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; overflow-wrap: anywhere; }
+dialog.wide { width: min(760px, calc(100vw - 24px)); }
+.dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+.machine-files { max-height: 60vh; overflow-y: auto; margin-top: 10px; }
+.machine-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 84px 104px; align-items: center; gap: 4px 14px; min-height: 44px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.machine-row > .link { text-align: left; }
+.machine-row > :nth-child(3) { text-align: right; }
+.machine .row { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 640px) {
+  .machine-row { grid-template-columns: minmax(0, 1fr) auto; padding: 8px 0; }
+  .machine-row > :nth-child(2) { grid-area: 2 / 1; }
+  .machine-row > :nth-child(3) { grid-area: 1 / 2; }
+  .machine-row > :nth-child(4) { grid-area: 2 / 2; justify-self: end; }
+}

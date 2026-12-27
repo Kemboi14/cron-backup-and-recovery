@@ -80,6 +80,9 @@ pub struct Node {
     pub ctime_ns: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunks: Vec<String>,
+    /// Length of each chunk, for disk images: lets them be read at any place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_sizes: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_target: Option<String>,
     /// Exact bytes of `path` in hex, if they are not valid UTF-8.

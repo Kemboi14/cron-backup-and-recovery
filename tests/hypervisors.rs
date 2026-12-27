@@ -277,6 +277,44 @@ async fn vsphere_machines_survive_a_round_trip() {
         assert!(s.uploaded == s.disks["vm-2"], "{} bytes arrived", s.uploaded.len());
     }
 
+    // The same from the dashboard.
+    server.lock().unwrap().uploaded.clear();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let listener = cron_backup_recovery::web::bind("127.0.0.1:0", true).await.unwrap();
+    let base = format!("http://{}/api", listener.local_addr().unwrap());
+    let text = std::fs::read_to_string(dir.join("cbr.toml")).unwrap() + "[web]\ntoken = 'secret'\nmanage = true\n";
+    std::fs::write(dir.join("web.toml"), text).unwrap();
+    let runner = cron_backup_recovery::scheduler::JobRunner::new(Arc::new(cron_backup_recovery::config::Config::load(&dir.join("web.toml")).unwrap()));
+    tokio::spawn(cron_backup_recovery::web::serve(listener, runner, Some("secret".into()), stopped));
+    let http = reqwest::Client::new();
+    let get = async |path: String| -> serde_json::Value {
+        let r = http.get(format!("{base}/{path}")).bearer_auth("secret").header("X-CBR", "1").send().await.unwrap();
+        r.json().await.unwrap()
+    };
+    let id = get("repositories/r/snapshots".into()).await[0]["id"].as_str().unwrap().to_string();
+    let at = format!("repositories/r/snapshots/{id}/machines");
+    let list = get(at.clone()).await;
+    assert!(list[0]["name"] == "db" && list[0]["restorable"] == true, "{list}");
+    let machine = list[0]["path"].as_str().unwrap().to_string();
+    let places = get(format!("{at}/places?machine={machine}")).await;
+    assert!(places["pools"][0] == "cluster" && places["networks"][0] == "LAN", "{places}");
+    let form = |name: &str| serde_json::json!({ "repository": "r", "snapshot": id, "machine": machine, "name": name, "pool": "cluster" });
+    let post = |f| http.post(format!("{base}/restore-machine")).bearer_auth("secret").header("X-CBR", "1").json(&f).send();
+    assert_eq!(post(form(" ")).await.unwrap().status(), 422);
+    assert_eq!(post(form("web-made")).await.unwrap().status(), 202);
+    for _ in 0..100 {
+        let o = get("overview".into()).await;
+        if o["restores"][0]["last"]["status"].is_string() {
+            assert_eq!(o["restores"][0]["last"]["status"], "success", "{o}");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    {
+        let s = server.lock().unwrap();
+        assert!(s.uploaded == s.disks["vm-2"], "{} bytes arrived", s.uploaded.len());
+    }
+
     // One machine fails and one is not quiet: the rest is saved, and the good backup stays.
     {
         let mut s = server.lock().unwrap();

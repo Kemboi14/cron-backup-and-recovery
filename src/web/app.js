@@ -733,8 +733,10 @@ function openSnap(s, quiet = false) {
           clearTimeout(timer);
           timer = setTimeout(() => { restore.query = e.target.value.trim(); loadFiles(); }, 250);
         } })),
+    h("div", { className: "machines-in", id: "machines", hidden: true }),
     h("div", { className: "files", id: "files" }),
     h("div", { className: "command", id: "command" }));
+  if (overview.manage) loadMachines(s);
   // Start in the folder that was backed up instead of at the root of the disk.
   const source = s.paths.length === 1 ? s.paths[0].replaceAll("\\", "/").replace(/^\/+/, "") : "";
   // Going through older versions of the same job: stay in the folder.

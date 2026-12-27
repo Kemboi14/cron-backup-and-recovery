@@ -411,6 +411,13 @@ fn guide_job(t: &mut String, cbr: &str, name: &str, job: &JobConfig, seen: &BTre
         writeln!(t, "      {cbr} cat -r {r} latest {}/NAME/vzdump-qemu-ID.vma --job {j} | qmrestore - NEW_ID --unique", v.repo_path())?;
         writeln!(t, "      {cbr} cat -r {r} latest {}/NAME/vzdump-lxc-ID.tar --job {j} | pct restore NEW_ID - --unique", v.repo_path())?;
     }
+    if !(job.vsphere.is_empty() && job.hyperv.is_empty() && job.machines.is_empty() && job.disks.is_empty()) {
+        writeln!(t, "\n  Only some files of a machine or disk image, or no hypervisor left? Without restoring it:\n")?;
+        writeln!(t, "      {cbr} vm-files -r {r} latest --job {j}")?;
+        writeln!(t, "      {cbr} vm-files -r {r} latest NAME VOLUME/PATH --target {folder} --job {j}")?;
+        writeln!(t, "      {cbr} start-vm -r {r} latest NAME --job {j}")?;
+        writeln!(t, "\n  start-vm runs the machine from the backup with QEMU. What it writes is lost when it stops.")?;
+    }
     if let Some(cmd) = &job.pre_command {
         writeln!(t, "\n  Before each backup this command ran, which may explain what is in it:\n\n      {cmd}")?;
     }

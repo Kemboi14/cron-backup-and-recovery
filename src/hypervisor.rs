@@ -8,7 +8,6 @@ use crate::vsphere::{Client, Login};
 use anyhow::{anyhow, bail, Context, Result};
 use globset::GlobBuilder;
 use serde::Deserialize;
-use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -319,7 +318,7 @@ impl HypervConfig {
                 continue;
             }
             let path = entry.path().strip_prefix(&root)?.to_str().context("unusable file name")?.replace('\\', "/");
-            disks += usize::from(path.to_lowercase().ends_with("vhdx") || path.to_lowercase().ends_with("vhd"));
+            disks += usize::from(crate::guest::is_image(&path) || path.to_lowercase().ends_with(".vhd"));
             store(&format!("{dir}/{path}"), &mut std::fs::File::open(entry.path())?)?;
         }
         if disks == 0 {
@@ -446,24 +445,6 @@ impl ProxmoxConfig {
         })
         .context("backing up Proxmox")
     }
-}
-
-/// Machines in the files of a snapshot: the folder of each, and whether it is complete.
-pub fn saved_machines<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<(String, bool)> {
-    let (mut found, mut broken) = (Vec::new(), HashSet::new());
-    for p in paths {
-        let parts: Vec<&str> = p.split('/').collect();
-        if parts.len() >= 4 && parts[0] == "vsphere" {
-            let dir = parts[..3].join("/");
-            if parts[3] == "INCOMPLETE.txt" {
-                broken.insert(dir.clone());
-            }
-            if found.last() != Some(&dir) && !found.contains(&dir) {
-                found.push(dir);
-            }
-        }
-    }
-    found.into_iter().map(|d| { let ok = !broken.contains(&d); (d, ok) }).collect()
 }
 
 #[cfg(test)]

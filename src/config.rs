@@ -449,6 +449,11 @@ impl Config {
         bail!("unknown repository '{name}' (not in config and not a path)")
     }
 
+    /// The settings for the vCenter or ESXi host that a saved machine came from.
+    pub fn vsphere_of(&self, saved: &crate::guest::Saved) -> Option<&VsphereConfig> {
+        self.jobs.values().flat_map(|j| &j.vsphere).find(|v| saved.path.starts_with(&format!("{}/", v.repo_path())))
+    }
+
     pub fn job(&self, name: &str) -> Result<&JobConfig> {
         self.jobs
             .get(name)

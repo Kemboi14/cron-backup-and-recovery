@@ -549,18 +549,118 @@ async function restoreHere(button) {
   button.disabled = false;
 }
 
+const downloadFile = (entry, button) => saveFile(`repositories/${part(restore.repo)}/snapshots/${restore.snap.id}/download?path=${part(entry.path)}`, entry.name.split("/").at(-1), button);
+
 /** The token goes in a header, so a plain link would not work. */
-async function downloadFile(entry, button) {
+async function saveFile(url, name, button) {
   button.disabled = true;
   try {
-    const res = await fetch(`api/repositories/${part(restore.repo)}/snapshots/${restore.snap.id}/download?path=${part(entry.path)}`,
-      { headers: { "X-CBR": "1", Authorization: "Bearer " + localStorage.getItem(TOKEN) } });
+    const res = await fetch("api/" + url, { headers: { "X-CBR": "1", Authorization: "Bearer " + localStorage.getItem(TOKEN) } });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `the server answered ${res.status}`);
-    const link = h("a", { href: URL.createObjectURL(await res.blob()), download: entry.name.split("/").at(-1) });
+    const link = h("a", { href: URL.createObjectURL(await res.blob()), download: name });
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 60000);
   } catch (e) {
-    toast(`Could not download ${entry.name}: ${e.message}`);
+    toast(`Could not download ${name}: ${e.message}`);
   }
   button.disabled = false;
+}
+
+// ---- machines in a backup ------------------------------------------------
+
+const machineUrl = (snap, what, params) => `repositories/${part(restore.repo)}/snapshots/${snap.id}/machines${what}?${new URLSearchParams(params)}`;
+const KINDS = { vsphere: "VMware", hyperv: "Hyper-V", proxmox: "Proxmox", machines: "KVM", disks: "Disk image" };
+
+async function loadMachines(snap) {
+  const list = await api(machineUrl(snap, "", {})).catch(() => []);
+  const box = $("machines");
+  if (!box || restore.snap !== snap || !list.length) return;
+  box.hidden = false;
+  box.replaceChildren(h("h3", {}, list.every((m) => m.kind === "disks") ? "Disk images in this backup" : "Machines in this backup"), ...list.map((m) => h("div", { className: "machine" },
+    h("div", {}, h("b", {}, m.name), h("span", { className: "help" }, m.complete ? KINDS[m.kind] : `${KINDS[m.kind]}, not complete: use an older backup`)),
+    m.complete && h("div", { className: "row" },
+      m.readable && h("button", { type: "button", "aria-label": `Open the files of ${m.name}`, onclick: () => openMachine(snap, m) }, "Open files"),
+      m.restorable && h("button", { type: "button", "aria-label": `Restore the machine ${m.name}`, onclick: () => restoreMachine(snap, m) }, "Restore machine")))));
+}
+
+function dialog(title, ...content) {
+  const el = h("dialog", { className: "wide", "aria-label": title }, h("div", { className: "dialog-head" }, h("h2", {}, title), h("button", { type: "button", onclick: () => el.close() }, "Close")), ...content);
+  el.addEventListener("close", () => el.remove());
+  document.body.append(el);
+  el.showModal();
+  return el;
+}
+
+/** Files inside the disks of a machine. */
+function openMachine(snap, m) {
+  const crumbs = h("div", { className: "crumbs" });
+  const box = h("div", { className: "machine-files" });
+  dialog(`Files of ${m.name}`, crumbs, box);
+  let wanted;
+  const show = async (path) => {
+    wanted = path;
+    const parts = path.split("/").filter(Boolean);
+    crumbs.replaceChildren(h("button", { type: "button", className: "link", onclick: () => show("") }, "Volumes"),
+      ...parts.flatMap((p, i) => [h("span", {}, "/"), i === parts.length - 1 ? h("span", { "aria-current": "location" }, p)
+        : h("button", { type: "button", className: "link", onclick: () => show(parts.slice(0, i + 1).join("/")) }, p)]));
+    const wait = setTimeout(() => box.replaceChildren(h("p", { className: "help" }, "Reading the backup…")), 200);
+    let rows;
+    try {
+      const r = await api(machineUrl(snap, "/files", { machine: m.path, path }));
+      if (r.volumes) {
+        rows = r.volumes.length ? r.volumes.map((v) => row(v.readable && h("button", { type: "button", className: "link", onclick: () => show(v.name) }, v.name), v.name, v.about, bytes(v.size)))
+          : [h("p", { className: "help" }, "There is no file system on its disks that cbr knows. Restore the machine instead.")];
+      } else {
+        rows = r.entries.map((e) => {
+          const at = `${path}/${e.name}`;
+          return row(e.kind === "dir" && h("button", { type: "button", className: "link", onclick: () => show(at) }, e.name + "/"), e.name,
+            e.mtime ? new Date(e.mtime * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "", e.kind === "file" ? bytes(e.size) : e.kind === "symlink" ? "Link" : "",
+            e.kind === "file" && h("button", { type: "button", "aria-label": `Download ${e.name}`, onclick: (ev) => saveFile(machineUrl(snap, "/download", { machine: m.path, path: at }), e.name, ev.currentTarget) }, "Download"));
+        });
+        if (!rows.length) rows = [h("p", { className: "help" }, "This folder is empty.")];
+        if (r.total > r.entries.length) rows.push(h("p", { className: "help" }, `The first ${r.entries.length} of ${r.total}. Use cbr vm-files for the rest.`));
+      }
+    } catch (e) {
+      rows = [h("p", { className: "error", role: "alert" }, e.message)];
+    }
+    clearTimeout(wait);
+    if (wanted === path) box.replaceChildren(...rows);
+  };
+  const row = (link, name, about, size, action) => h("div", { className: "machine-row" }, link || h("span", {}, name), h("span", { className: "help" }, about), h("span", { className: "help" }, size), action || h("span", {}));
+  show("");
+}
+
+/** Create a VMware machine from the backup. */
+async function restoreMachine(snap, m) {
+  const name = text(`${m.name}-restored`);
+  const status = h("p", { className: "help" }, "Asking the server where it can go…");
+  const el = dialog(`Restore ${m.name}`, h("p", {}, `This makes a new machine from the backup of ${new Date(snap.time).toLocaleString()}. It stays switched off, and no existing machine is changed.`), status);
+  let p;
+  try {
+    p = await api(machineUrl(snap, "/places", { machine: m.path }));
+  } catch (e) {
+    status.className = "error";
+    status.textContent = e.message;
+    return;
+  }
+  const choice = (list) => select(list.map((x) => [x, x]), list[0]);
+  const f = { datacenter: choice(p.datacenters), pool: choice(p.pools), datastore: choice(p.datastores), network: select([["", "The same as before"], ...p.networks.map((n) => [n, n])], "") };
+  const problem = h("p", { className: "error", role: "alert" });
+  const go = h("button", { type: "submit", className: "primary" }, "Restore machine");
+  status.replaceWith(h("form", { className: "stack", onsubmit: async (e) => {
+    e.preventDefault();
+    go.disabled = true;
+    problem.textContent = "";
+    try {
+      await api("restore-machine", { method: "POST", body: JSON.stringify({ repository: restore.repo, snapshot: snap.id, machine: m.path, name: name.value.trim(),
+        datacenter: f.datacenter.value, pool: f.pool.value, datastore: f.datastore.value, network: f.network.value || null }) });
+      el.close();
+      toast("Restore started. Follow it under Activity.");
+      refresh();
+    } catch (err) {
+      problem.textContent = err.message;
+      go.disabled = false;
+    }
+  } }, field("Name of the new machine", name), p.datacenters.length > 1 && field("Datacenter", f.datacenter), field("Cluster or host", f.pool), field("Datastore", f.datastore),
+    field("Network, if the old one is missing there", f.network), problem, h("div", { className: "row" }, go)));
 }

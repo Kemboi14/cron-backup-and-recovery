@@ -8,6 +8,7 @@ use crate::config::expand_env;
 use crate::database::Store;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use roxmltree::{Document, Node};
 use serde::Deserialize;
 use std::io::Read;
@@ -40,6 +41,9 @@ pub struct Login {
     #[serde(skip)]
     pub literal: bool,
 }
+
+/// Objects with their names.
+type Named = Vec<(String, Object)>;
 
 /// A managed object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,9 +528,28 @@ impl Client {
         pick(found, name)
     }
 
+    async fn names(&self, kind: &str) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for o in self.objects(kind).await? {
+            out.push(self.name_of(&o).await?);
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     /// A resource pool. The main pool of each cluster or single host goes by the name of that;
     /// others are "CLUSTER/POOL".
     async fn pool(&self, name: Option<&str>) -> Result<Object> {
+        let (mut main, all) = self.pools().await?;
+        if name.is_none() && main.len() == 1 {
+            return Ok(main.remove(0).1);
+        }
+        pick(all, name)
+    }
+
+    /// The main pools, and all pools.
+    async fn pools(&self) -> Result<(Named, Named)> {
         let (mut main, mut all) = (Vec::new(), Vec::new());
         for o in self.objects("ResourcePool").await? {
             let answer = self.get(&o, &["owner", "parent"]).await?;
@@ -545,10 +568,7 @@ impl Client {
                 all.push((format!("{owner_name}/{}", self.name_of(&o).await?), o));
             }
         }
-        if name.is_none() && main.len() == 1 {
-            return Ok(main.remove(0).1);
-        }
-        pick(all, name)
+        Ok((main, all))
     }
 
     /// Which network each one in the OVF description becomes: the one with the same name, or `other`.
@@ -632,7 +652,8 @@ impl Client {
 }
 
 /// Where a restored machine goes. Unset is fine where there is only one choice.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Place {
     pub datacenter: Option<String>,
     pub datastore: Option<String>,
@@ -655,7 +676,7 @@ impl Drop for KeepAlive {
     }
 }
 
-fn pick(mut found: Vec<(String, Object)>, name: Option<&str>) -> Result<Object> {
+fn pick(mut found: Named, name: Option<&str>) -> Result<Object> {
     let names = found.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
     match name {
         Some(name) => match found.iter().filter(|(n, _)| n == name).collect::<Vec<_>>().as_slice() {
@@ -701,6 +722,69 @@ impl Read for Reader {
         self.at += n;
         Ok(n)
     }
+}
+
+/// Create a machine again from its backup, under a new name.
+pub async fn restore(repo: &Arc<crate::repo::Repo>, tree: &crate::model::Tree, saved: &crate::guest::Saved, login: &Login, name: &str, place: &Place) -> Result<()> {
+    if !saved.complete {
+        bail!("the backup of {} is not complete; use an older one", saved.name);
+    }
+    if !saved.restorable {
+        bail!("this backup has no machine.ovf. Restore the .vmdk files and create the machine by hand");
+    }
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        bail!("the name of the new machine must have 1 to 80 characters");
+    }
+    let mut ovf = Vec::new();
+    let mut disks = Vec::new();
+    for n in tree.nodes.iter().filter(|n| n.kind == crate::model::NodeKind::File) {
+        let Some(file) = n.path.strip_prefix(&format!("{}/", saved.path)) else { continue };
+        if file == "machine.ovf" {
+            for id in &n.chunks {
+                ovf.extend(repo.get_chunk(id).await?);
+            }
+        } else {
+            let repo = repo.clone();
+            let chunks = futures::stream::iter(n.chunks.clone()).map(move |id| {
+                let repo = repo.clone();
+                async move { repo.get_chunk(&id).await.map_err(|e| std::io::Error::other(format!("{e:#}"))) }
+            });
+            disks.push(Upload { name: file.into(), size: n.size, body: reqwest::Body::wrap_stream(chunks.buffered(4)) });
+        }
+    }
+    let client = Arc::new(Client::login(login).await?);
+    let result = client.deploy(&String::from_utf8(ovf)?, name, place, disks).await;
+    client.logout().await;
+    result
+}
+
+/// Names to choose from when a machine is restored.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Places {
+    pub datacenters: Vec<String>,
+    pub datastores: Vec<String>,
+    pub pools: Vec<String>,
+    pub networks: Vec<String>,
+}
+
+pub async fn places(login: &Login) -> Result<Places> {
+    let work = async {
+        let c = Client::login(login).await?;
+        let all = async {
+            let (_, pools) = c.pools().await?;
+            Ok(Places {
+                datacenters: c.names("Datacenter").await?,
+                datastores: c.names("Datastore").await?,
+                pools: pools.into_iter().map(|(n, _)| n).collect(),
+                networks: c.names("Network").await?,
+            })
+        };
+        let all: Result<Places> = all.await;
+        c.logout().await;
+        all
+    };
+    tokio::time::timeout(Duration::from_secs(60), work).await.map_err(|_| anyhow!("no answer within 60 seconds"))?
 }
 
 /// For the dashboard: what is there to choose from.

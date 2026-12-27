@@ -117,6 +117,7 @@ mod tests {
             gid: None,
             ctime_ns: None,
             chunks: vec![],
+            chunk_sizes: vec![],
             link_target: None,
             raw_path: None,
             raw_link: None,

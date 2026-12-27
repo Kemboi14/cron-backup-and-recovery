@@ -9,9 +9,10 @@ use cron_backup_recovery::repo::Repo;
 use cron_backup_recovery::restore::{restore, RestoreOptions};
 use cron_backup_recovery::scheduler::{self, Status};
 use cron_backup_recovery::drill::{self, DrillOptions};
-use cron_backup_recovery::hypervisor;
+use cron_backup_recovery::boot::{self, BootOptions};
+use cron_backup_recovery::guest;
 use cron_backup_recovery::readiness::{self, Level};
-use cron_backup_recovery::vsphere::{Client, Login, Place, Upload};
+use cron_backup_recovery::vsphere::{Login, Place};
 use cron_backup_recovery::{copy, kit, maintenance, open_repo, storage};
 use futures::StreamExt;
 use humansize::{format_size, BINARY};
@@ -44,6 +45,20 @@ struct RepoArg {
     /// Repository name from the config, or a local directory path
     #[arg(short, long)]
     repo: String,
+}
+
+#[derive(Args)]
+struct SnapshotArgs {
+    #[command(flatten)]
+    repo: RepoArg,
+    /// Snapshot id (prefix) or `latest`
+    snapshot: String,
+    /// With `latest`: pick the latest snapshot of this job
+    #[arg(long)]
+    job: Option<String>,
+    /// With `latest`: only backups of this computer, if several share the repository
+    #[arg(long)]
+    host: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -185,6 +200,60 @@ enum Command {
         /// Network for adapters whose own network does not exist there
         #[arg(long)]
         network: Option<String>,
+    },
+    /// Files inside the machines and disk images of a backup: list them, or copy them out with
+    /// --target. Nothing is restored for that
+    VmFiles {
+        #[command(flatten)]
+        from: SnapshotArgs,
+        /// Name of the machine or disk image. Leave it out to list them
+        machine: Option<String>,
+        /// Volume and path, e.g. disk0-part2/etc/hosts. Leave it out to list the volumes
+        path: Option<String>,
+        /// Copy the file or folder into this folder
+        #[arg(short, long)]
+        target: Option<PathBuf>,
+    },
+    /// Instant recovery: start a machine straight from its backup, with QEMU on this computer.
+    /// The backup stays as it is; what the machine writes is lost when it stops
+    StartVm {
+        #[command(flatten)]
+        from: SnapshotArgs,
+        /// Name of the machine or disk image
+        machine: String,
+        /// Memory in MiB
+        #[arg(long, default_value_t = 2048, value_parser = clap::value_parser!(u32).range(16..))]
+        memory: u32,
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..))]
+        cpus: u32,
+        /// How the disks are connected: sata, virtio, scsi or ide
+        #[arg(long, default_value = "sata")]
+        bus: String,
+        /// UEFI firmware file, if it is not found by itself
+        #[arg(long)]
+        uefi: Option<PathBuf>,
+        /// Give it a network. Not while the real machine runs: there would be two of it
+        #[arg(long)]
+        network: bool,
+        /// Port for a VNC viewer on this computer
+        #[arg(long, default_value_t = 5930)]
+        vnc_port: u16,
+        /// Only test it: save a picture of its screen to this PNG file, then stop
+        #[arg(long)]
+        screenshot: Option<PathBuf>,
+        /// Seconds until the picture is taken
+        #[arg(long, default_value_t = 60)]
+        after: u64,
+    },
+    /// Offer the disks of a machine in a backup to other programs, read-only, over NBD
+    ServeDisk {
+        #[command(flatten)]
+        from: SnapshotArgs,
+        /// Name of the machine or disk image
+        machine: String,
+        /// Whoever can reach this address can read the disks
+        #[arg(long, default_value = "127.0.0.1:10809")]
+        listen: std::net::SocketAddr,
     },
     /// Show what changed between two snapshots
     Diff {
@@ -351,6 +420,21 @@ enum Command {
     Backends,
     /// Print a shell completion script, e.g. `cbr completions bash`
     Completions { shell: clap_complete::Shell },
+}
+
+fn print_saved(saved: &[guest::Saved]) {
+    for s in saved {
+        println!("  {}{}", s.name, if s.complete { "" } else { "  (INCOMPLETE: use an older snapshot)" });
+    }
+}
+
+type Opened = (cron_backup_recovery::model::Snapshot, Vec<guest::Saved>, Tree, Arc<Repo>);
+
+async fn open_snapshot(config: &Config, a: &SnapshotArgs) -> Result<Opened> {
+    let r = Arc::new(open_repo(config, &a.repo.repo, true).await?);
+    let snap = r.find_snapshot_of(&a.snapshot, a.job.as_deref(), a.host.as_deref()).await?;
+    let tree = r.load_tree(&snap.id).await?;
+    Ok((snap, guest::saved(&tree), tree, r))
 }
 
 fn load_config(path: Option<&PathBuf>) -> Result<Config> {
@@ -844,28 +928,17 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             let r = Arc::new(open_repo(&config, &repo.repo, true).await?);
             let snap = r.find_snapshot_of(&snapshot, job.as_deref(), host.as_deref()).await?;
             let tree = r.load_tree(&snap.id).await?;
-            let saved = hypervisor::saved_machines(tree.nodes.iter().map(|n| n.path.as_str()));
-            let title = |dir: &str| dir.splitn(3, '/').nth(2).unwrap_or(dir).to_string();
+            let saved: Vec<_> = guest::saved(&tree).into_iter().filter(|s| s.kind == "vsphere").collect();
             let Some(machine) = machine else {
                 println!("VMware machines in snapshot {} of {}:", snap.short_id(), local(snap.time));
-                for (dir, complete) in &saved {
-                    println!("  {}{}", title(dir), if *complete { "" } else { "  (INCOMPLETE: use an older snapshot)" });
-                }
+                print_saved(&saved);
                 return Ok(0);
             };
-            let found: Vec<_> = saved.iter().filter(|(dir, _)| *dir == machine || title(dir) == machine).collect();
-            let (dir, complete) = match found.as_slice() {
-                [one] => *one,
-                [] => bail!("snapshot {} has no VMware machine '{machine}'; leave the name out to list them", snap.short_id()),
-                many => bail!("several servers have it. Name one: {}", many.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join(", ")),
+            let saved = guest::find(&saved, &machine)?;
+            let known = match &server {
+                Some(s) => config.jobs.values().flat_map(|j| &j.vsphere).find(|v| v.server == *s),
+                None => config.vsphere_of(saved),
             };
-            if !complete {
-                bail!("the backup of {machine} in snapshot {} is not complete; use an older one", snap.short_id());
-            }
-            let known = config.jobs.values().flat_map(|j| &j.vsphere).find(|v| match &server {
-                Some(s) => v.server == *s,
-                None => dir.starts_with(&format!("{}/", v.repo_path())),
-            });
             let mut login = match (known, &server) {
                 (Some(v), _) => v.login(),
                 (None, Some(s)) => Login { server: s.clone(), ..Default::default() },
@@ -887,34 +960,87 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             login.ca_file = ca_file.or(login.ca_file);
             login.insecure |= insecure;
 
-            let mut ovf = None;
-            let mut disks = Vec::new();
-            for n in tree.nodes.iter().filter(|n| n.kind == NodeKind::File) {
-                let Some(file) = n.path.strip_prefix(&format!("{dir}/")) else { continue };
-                if file == "machine.ovf" {
-                    let mut text = Vec::new();
-                    for id in &n.chunks {
-                        text.extend(r.get_chunk(id).await?);
-                    }
-                    ovf = Some(String::from_utf8(text)?);
-                } else {
-                    let repo = r.clone();
-                    let chunks = futures::stream::iter(n.chunks.clone()).map(move |id| {
-                        let repo = repo.clone();
-                        async move { repo.get_chunk(&id).await.map_err(|e| std::io::Error::other(format!("{e:#}"))) }
-                    });
-                    disks.push(Upload { name: file.into(), size: n.size, body: reqwest::Body::wrap_stream(chunks.buffered(4)) });
-                }
-            }
-            let ovf = ovf.context("this backup has no machine.ovf. Restore the .vmdk files and create the machine by hand")?;
-            let name = name.unwrap_or_else(|| title(dir));
-            let client = Arc::new(Client::login(&login).await?);
+            let name = name.unwrap_or_else(|| saved.name.clone());
             let place = Place { datacenter, datastore, pool, network };
-            let result = client.deploy(&ovf, &name, &place, disks).await;
-            client.logout().await;
-            result?;
+            cron_backup_recovery::vsphere::restore(&r, &tree, saved, &login, &name, &place).await?;
             println!("created virtual machine '{name}' on {}. It is switched off.", login.server);
             println!("If the old machine still runs, do not start this one in the same network: both have the same address.");
+        }
+
+        Command::VmFiles { from, machine, path, target } => {
+            let (snap, saved, tree, r) = open_snapshot(&config, &from).await?;
+            let Some(machine) = machine else {
+                println!("machines and disk images in snapshot {} of {}:", snap.short_id(), local(snap.time));
+                print_saved(&saved);
+                return Ok(0);
+            };
+            let disks = guest::open_disks(&r, &tree, guest::find(&saved, &machine)?).await?;
+            let skipped = tokio::task::spawn_blocking(move || -> Result<usize> {
+                let volumes = guest::volumes(&disks)?;
+                quiet_broken_pipe();
+                match (path, target) {
+                    (None, None) => {
+                        for v in &volumes {
+                            println!("{:<24} {:>10}  {}", v.name, bytes(v.size), v.about);
+                        }
+                        if volumes.is_empty() {
+                            bail!("there is no file system on its disks that cbr knows");
+                        }
+                        Ok(0)
+                    }
+                    (Some(p), None) => {
+                        for e in guest::list(&volumes, &p)? {
+                            let (size, end) = match e.kind {
+                                NodeKind::Dir => (String::new(), "/"),
+                                NodeKind::Symlink => ("link".into(), ""),
+                                NodeKind::File => (bytes(e.size), ""),
+                            };
+                            let time = e.mtime.and_then(|t| Local.timestamp_opt(t, 0).single()).map(|t| t.format("%Y-%m-%d %H:%M").to_string());
+                            println!("{size:>10} {:16} {}{end}", time.unwrap_or_default(), e.name);
+                        }
+                        Ok(0)
+                    }
+                    (None, Some(_)) => bail!("name what to copy, e.g. disk0-part2/etc"),
+                    (Some(p), Some(t)) => {
+                        let done = guest::extract(&volumes, &p, &t)?;
+                        println!("{} files ({}) copied to {}", done.files, bytes(done.bytes), t.display());
+                        for s in done.skipped.iter().take(20) {
+                            println!("  left out: {s}");
+                        }
+                        if done.skipped.len() > 20 {
+                            println!("  and {} more", done.skipped.len() - 20);
+                        }
+                        Ok(done.skipped.len())
+                    }
+                }
+            })
+            .await??;
+            return Ok(if skipped > 0 { 3 } else { 0 });
+        }
+
+        Command::StartVm { from, machine, memory, cpus, bus, uefi, network, vnc_port, screenshot, after } => {
+            let (_, saved, tree, r) = open_snapshot(&config, &from).await?;
+            let found = guest::find(&saved, &machine)?;
+            let disks = guest::open_disks(&r, &tree, found).await?;
+            let picture = screenshot.clone();
+            let options = BootOptions { memory_mb: memory, cpus, bus, uefi, network, vnc_port, screenshot: screenshot.map(|f| (f, std::time::Duration::from_secs(after))) };
+            let name = found.name.clone();
+            tokio::task::spawn_blocking(move || boot::start(&name, disks, &options)).await??;
+            if let Some(p) = picture {
+                println!("look at {} to see whether it started", p.display());
+            }
+        }
+
+        Command::ServeDisk { from, machine, listen } => {
+            let (_, saved, tree, r) = open_snapshot(&config, &from).await?;
+            let disks = guest::open_disks(&r, &tree, guest::find(&saved, &machine)?).await?;
+            let names: Vec<String> = disks.iter().map(|(n, _)| n.clone()).collect();
+            let address = boot::serve_tcp(disks, listen)?;
+            for n in names {
+                println!("nbd://{address}/{n}");
+            }
+            println!("press Ctrl-C to stop");
+            tokio::signal::ctrl_c().await?;
         }
 
         Command::Diff { repo, from, to } => {

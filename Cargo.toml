@@ -1,6 +1,6 @@
 [package]
 name = "cron-backup-recovery"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 description = "Cron Backup and Recovery (cbr): scheduled, deduplicated, encrypted backups to S3 and many other storage backends"
 license = "Apache-2.0"
@@ -70,6 +70,11 @@ rpassword = "7"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
 # SFTP protocol; the connection itself is made by the system `ssh` program.
 openssh-sftp-client = "0.15"
+# File systems inside backed-up disks.
+ntfs = "0.4"
+ext4-view = { version = "1", features = ["std"] }
+fatfs = "0.3"
+miniz_oxide = "0.9.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -108,3 +113,4 @@ chacha20poly1305.opt-level = 3
 poly1305.opt-level = 3
 fastcdc.opt-level = 3
 lz4_flex.opt-level = 3
+miniz_oxide.opt-level = 3

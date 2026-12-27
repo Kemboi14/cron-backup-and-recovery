@@ -26,7 +26,7 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 | **Emergencies** | Scheduled restore drills that really restore and check the newest backup, a recovery kit for a new computer, and `cbr ready`, which says what is still missing. See the [emergency plan](docs/EMERGENCY.md). |
 | **Verification** | `cbr check` finds missing data. `--read-data` downloads and verifies every chunk, so corruption or tampering is reported. `--repair` lets the next backup replace damaged chunks. The daemon can do this on a schedule and show the result in the dashboard. |
 | **Databases and disks** | SAP HANA, PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Redis, SQLite, and whole disks. |
-| **Virtual machines** | All or some machines of VMware vSphere/ESXi, Hyper-V, Proxmox VE and KVM, while they run and with nothing installed in them. `cbr restore-vm` creates a VMware machine again. |
+| **Virtual machines** | All or some machines of VMware vSphere/ESXi, Hyper-V, Proxmox VE and KVM, while they run and with nothing installed in them. A VMware machine is created again from the dashboard or with `cbr restore-vm`. Open a machine's backup and take out single files, or start it straight from the backup. |
 | **Job pipeline** | Pre/post hooks, job history, e-mail reports, alerts to Slack, Teams, Discord, Google Chat or any webhook, Prometheus metrics, exit codes for monitoring. |
 
 ## Install
@@ -384,6 +384,7 @@ machines = ["*"]                        # its machines and containers
 * **Restore to VMware:** this makes a new machine that is switched off, and changes no other:
 
   ```sh
+  # or in the dashboard: Restore, choose a backup, Restore machine
   cbr restore-vm -r nas latest --job vms                              # list
   cbr restore-vm -r nas latest web01 --job vms --name web01-restored  # create
   ```
@@ -398,6 +399,45 @@ machines = ["*"]                        # its machines and containers
 * **How far this is tested:** VMware with VMware's own API simulator and a stand-in server,
   Hyper-V and Proxmox only with stand-in programs. None of them has run against a real system
   yet. Restore one machine as a test before you depend on it.
+
+### Files from a machine, and instant recovery
+
+Both work on the backup itself, so a large machine does not have to be restored first.
+
+**Single files.** In the dashboard: *Restore*, choose a backup, *Open files*. Or:
+
+```sh
+cbr vm-files -r nas latest --job vms                                # machines and disk images
+cbr vm-files -r nas latest web01 --job vms                          # its volumes
+cbr vm-files -r nas latest web01 disk0-part2/etc --job vms          # a folder
+cbr vm-files -r nas latest web01 disk0-part2/etc --target out --job vms   # copy it out
+```
+
+* Reads VMware (VMDK), Hyper-V (VHDX) and raw disks with MBR or GPT partitions and LVM, also over
+  several disks. File systems: ext2/3/4, NTFS and FAT. It needs no root rights.
+* Not possible yet: XFS, Btrfs, BitLocker, LUKS, thin or striped LVM volumes, Windows dynamic
+  disks, Hyper-V machines with checkpoints, and Proxmox backups. Restore the machine for those.
+* Links, and files that Windows has compressed, encrypted or moved, are left out and named. Owners
+  and permissions are not kept.
+
+**Instant recovery** starts a machine from its backup with QEMU on the computer where `cbr` runs:
+
+```sh
+cbr start-vm -r nas latest web01 --job vms --memory 4096            # screen: VNC on port 5930
+cbr start-vm -r nas latest web01 --job vms --screenshot boot.png    # does it start? then stop
+```
+
+* The backup is never changed. **What the machine writes is lost when it stops**, so this is for
+  looking, testing and bridging a short time, not a place to work for days.
+* It has no network unless you add `--network`. The VNC screen has no password, but only this
+  computer can reach it. UEFI machines need the package `ovmf`.
+* It is fast with KVM on Linux and slow without. Try `--bus scsi` or `virtio` if it finds no disk.
+* `cbr serve-disk` offers the disks to other programs over NBD, for example
+  `qemu-img convert -O qcow2 nbd://127.0.0.1:10809/disk-0.vmdk web01.qcow2`.
+* Tested with Linux disks made by a real kernel, NTFS, and by starting a small Linux. Starting a
+  Windows machine has not been tried.
+
+Backups made before 0.10 can be opened too, but each disk is then read once in full first.
 
 ### Disks and KVM machines
 

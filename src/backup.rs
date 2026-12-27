@@ -426,7 +426,7 @@ fn dump_extras(extras: &[Extra], shared: &Shared) -> Result<HashSet<String>> {
     let mut paths = HashSet::new();
     for extra in extras {
         extra.dump(&mut |path, reader| {
-            let (chunks, size) = chunk_reader(reader, shared)?;
+            let Chunks { ids: chunks, sizes: chunk_sizes, size } = chunk_reader(reader, shared)?;
             let now = Utc::now();
             paths.insert(path.to_string());
             shared.send(Msg::Node {
@@ -441,6 +441,7 @@ fn dump_extras(extras: &[Extra], shared: &Shared) -> Result<HashSet<String>> {
                     gid: None,
                     ctime_ns: None,
                     chunks,
+                    chunk_sizes,
                     link_target: None,
                     raw_path: None,
                     raw_link: None,
@@ -493,8 +494,8 @@ fn chunk_worker(queue: WorkQueue, shared: Arc<Shared>) -> Result<()> {
         let next = queue.lock().unwrap().recv();
         let Ok((path, mut node)) = next else { return Ok(()) };
         match chunk_file(&path, &shared) {
-            Ok((chunks, size)) => {
-                node.chunks = chunks;
+            Ok(Chunks { ids, size, .. }) => {
+                node.chunks = ids;
                 // The file may have grown or shrunk since it was scanned.
                 node.size = size;
                 shared.send(Msg::Node { node, unchanged: false })?;
@@ -579,6 +580,7 @@ fn walk(
                 gid,
                 ctime_ns: None,
                 chunks: Vec::new(),
+                chunk_sizes: Vec::new(),
                 link_target: None,
                 raw_path,
                 raw_link: None,
@@ -622,18 +624,25 @@ fn walk(
 }
 
 /// Store a file's chunks; returns their ids and the number of bytes read.
-fn chunk_file(path: &Path, shared: &Shared) -> Result<(Vec<String>, u64)> {
+fn chunk_file(path: &Path, shared: &Shared) -> Result<Chunks> {
     chunk_reader(std::fs::File::open(path)?, shared)
 }
 
-fn chunk_reader(input: impl std::io::Read, shared: &Shared) -> Result<(Vec<String>, u64)> {
+#[derive(Default)]
+struct Chunks {
+    ids: Vec<String>,
+    sizes: Vec<u32>,
+    size: u64,
+}
+
+fn chunk_reader(input: impl std::io::Read, shared: &Shared) -> Result<Chunks> {
     let params = &shared.chunker;
     let cdc = fastcdc::v2020::StreamCDC::new(input, params.min, params.avg, params.max);
-    let mut ids = Vec::new();
-    let mut size = 0;
+    let mut out = Chunks::default();
     for chunk in cdc {
         let chunk = chunk.map_err(|e| anyhow!("read error: {e}"))?;
-        size += chunk.length as u64;
+        out.size += chunk.length as u64;
+        out.sizes.push(chunk.length as u32);
         let id = shared.keys.chunk_id(&chunk.data);
         let is_new =
             !shared.known.contains(&id) && shared.uploaded.lock().unwrap().insert(id.clone());
@@ -645,9 +654,9 @@ fn chunk_reader(input: impl std::io::Read, shared: &Shared) -> Result<(Vec<Strin
                 sealed,
             })?;
         }
-        ids.push(id);
+        out.ids.push(id);
     }
-    Ok((ids, size))
+    Ok(out)
 }
 
 #[cfg(test)]

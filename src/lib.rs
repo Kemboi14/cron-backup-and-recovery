@@ -3,12 +3,15 @@
 
 pub mod backint;
 pub mod backup;
+pub mod boot;
 pub mod browse;
 pub mod config;
 pub mod copy;
 pub mod crypto;
 pub mod database;
+pub mod disk;
 pub mod drill;
+pub mod guest;
 pub mod hypervisor;
 pub mod image;
 pub mod kit;

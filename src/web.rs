@@ -7,6 +7,7 @@ use crate::drill::DRILL_PREFIX;
 use crate::model::{NodeKind, Tree};
 use crate::readiness;
 use crate::restore::{self, RestoreOptions};
+use crate::guest::{self, Saved, Volume};
 use crate::setup::{self, AlertForm, GuestForm, JobForm, StorageForm};
 use crate::{notify, providers};
 use crate::repo::Repo;
@@ -56,10 +57,13 @@ struct AppState {
     repos: Arc<tokio::sync::Mutex<HashMap<String, Arc<Repo>>>>,
     /// The file listing being browsed, by (repository, snapshot id).
     tree: Arc<tokio::sync::Mutex<Option<OpenTree>>>,
+    /// The volumes of the machine being browsed, by (repository, snapshot id, machine).
+    machine: Arc<tokio::sync::Mutex<Option<OpenMachine>>>,
     history: Arc<Mutex<Option<CachedHistory>>>,
     stopping: watch::Receiver<bool>,
 }
 
+type OpenMachine = ((String, String, String), Arc<Vec<Volume>>);
 type OpenTree = ((String, String), Arc<Tree>);
 
 struct CachedHistory {
@@ -103,12 +107,18 @@ pub async fn serve(
         allowed_hosts: Arc::new(allowed_hosts),
         repos: Default::default(),
         tree: Default::default(),
+        machine: Default::default(),
         history: Default::default(),
         stopping: stop.clone(),
     };
     let manage = Router::new()
         .route("/api/repositories/{name}/snapshots/{id}/download", get(download))
+        .route("/api/repositories/{name}/snapshots/{id}/machines", get(machines))
+        .route("/api/repositories/{name}/snapshots/{id}/machines/files", get(machine_files))
+        .route("/api/repositories/{name}/snapshots/{id}/machines/download", get(machine_download))
+        .route("/api/repositories/{name}/snapshots/{id}/machines/places", get(machine_places))
         .route("/api/restore", post(restore_now))
+        .route("/api/restore-machine", post(restore_machine))
         .route("/api/setup/providers", get(|| async { Json(providers::all()) }))
         .route("/api/setup/folders", get(folders))
         .route("/api/setup/storage", post(add_storage))
@@ -773,6 +783,193 @@ async fn download(State(st): State<AppState>, Path((name, id)): Path<(String, St
         (header::CONTENT_DISPOSITION, "attachment".to_string()),
     ];
     (headers, body).into_response()
+}
+
+// ---- machines in a backup ------------------------------------------------
+
+#[derive(Deserialize)]
+struct MachineQuery {
+    #[serde(default)]
+    machine: String,
+    #[serde(default)]
+    path: String,
+}
+
+impl AppState {
+    async fn saved(&self, name: &str, id: &str, machine: &str) -> Result<(Arc<Tree>, Saved)> {
+        let tree = self.tree(name, id).await?;
+        let saved = guest::saved(&tree).into_iter().find(|s| s.path == machine).context("this backup has no such machine")?;
+        Ok((tree, saved))
+    }
+
+    async fn volumes(&self, name: &str, id: &str, machine: &str) -> Result<Arc<Vec<Volume>>> {
+        let key = (name.to_string(), id.to_string(), machine.to_string());
+        let mut open = self.machine.lock().await;
+        if let Some((_, v)) = open.as_ref().filter(|(k, _)| *k == key) {
+            return Ok(v.clone());
+        }
+        let (tree, saved) = self.saved(name, id, machine).await?;
+        let disks = guest::open_disks(&self.repo(name).await?, &tree, &saved).await?;
+        let volumes = Arc::new(tokio::task::spawn_blocking(move || guest::volumes(&disks)).await??);
+        *open = Some((key, volumes.clone()));
+        Ok(volumes)
+    }
+
+    fn check_snapshot(&self, name: &str, id: &str) -> std::result::Result<(), Response> {
+        self.check_repo(name)?;
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(error(StatusCode::BAD_REQUEST, "invalid snapshot id"));
+        }
+        Ok(())
+    }
+}
+
+async fn machines(State(st): State<AppState>, Path((name, id)): Path<(String, String)>) -> Response {
+    if let Err(res) = st.check_snapshot(&name, &id) {
+        return res;
+    }
+    let config = st.runner.config();
+    answer(st.tree(&name, &id).await.map(|t| {
+        let all = guest::saved(&t).into_iter().map(|mut s| {
+            // Without the settings of the server there is no password for it.
+            s.restorable &= config.vsphere_of(&s).is_some();
+            s
+        });
+        all.collect::<Vec<_>>()
+    }))
+}
+
+/// The volumes of a machine, or a folder in one of them.
+async fn machine_files(State(st): State<AppState>, Path((name, id)): Path<(String, String)>, Query(q): Query<MachineQuery>) -> Response {
+    if let Err(res) = st.check_snapshot(&name, &id) {
+        return res;
+    }
+    let work = async {
+        let volumes = st.volumes(&name, &id, &q.machine).await?;
+        if q.path.is_empty() {
+            let list = volumes.iter().map(|v| json!({ "name": v.name, "size": v.size, "about": v.about, "readable": v.readable() }));
+            return Ok(json!({ "volumes": list.collect::<Vec<_>>() }));
+        }
+        let mut entries = tokio::task::spawn_blocking(move || guest::list(&volumes, &q.path)).await??;
+        let total = entries.len();
+        entries.truncate(5000);
+        Ok(json!({ "entries": entries, "total": total }))
+    };
+    answer(work.await)
+}
+
+/// Passes what is written on to a response.
+struct ToBody(tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>);
+
+impl std::io::Write for ToBody {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.blocking_send(Ok(data.to_vec().into())).map_err(|_| std::io::Error::other("the browser left"))?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn machine_download(State(st): State<AppState>, Path((name, id)): Path<(String, String)>, Query(q): Query<MachineQuery>) -> Response {
+    if let Err(res) = st.check_snapshot(&name, &id) {
+        return res;
+    }
+    let volumes = match st.volumes(&name, &id, &q.machine).await {
+        Ok(v) => v,
+        Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = guest::read(&volumes, &q.path, &mut ToBody(tx.clone())) {
+            let _ = tx.blocking_send(Err(std::io::Error::other(format!("{e:#}"))));
+        }
+    });
+    // Wait for the first piece, so that a file that cannot be read gets a proper answer.
+    let first = match rx.recv().await {
+        Some(Err(e)) => return error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        first => first,
+    };
+    let rest = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (x, rx)) });
+    let body = axum::body::Body::from_stream(futures::stream::iter(first).chain(rest));
+    let headers = [(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_DISPOSITION, "attachment")];
+    (headers, body).into_response()
+}
+
+/// Where a machine can be restored to.
+async fn machine_places(State(st): State<AppState>, Path((name, id)): Path<(String, String)>, Query(q): Query<MachineQuery>) -> Response {
+    if let Err(res) = st.check_snapshot(&name, &id) {
+        return res;
+    }
+    let work = async {
+        let (_, saved) = st.saved(&name, &id, &q.machine).await?;
+        let login = st.runner.config().vsphere_of(&saved).context("the server of this machine is not in the settings any more")?.login();
+        crate::vsphere::places(&login).await
+    };
+    answer(work.await)
+}
+
+#[derive(Deserialize)]
+struct RestoreMachineForm {
+    repository: String,
+    snapshot: String,
+    machine: String,
+    name: String,
+    #[serde(flatten)]
+    place: crate::vsphere::Place,
+}
+
+/// Create a VMware machine from its backup. It is a new one; no existing machine is changed.
+async fn restore_machine(State(st): State<AppState>, Json(form): Json<RestoreMachineForm>) -> Response {
+    if let Err(res) = st.check_snapshot(&form.repository, &form.snapshot) {
+        return res;
+    }
+    if *st.stopping.borrow() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "cbr is shutting down");
+    }
+    let prepared = async {
+        let (tree, saved) = st.saved(&form.repository, &form.snapshot, &form.machine).await?;
+        if !saved.complete || !saved.restorable {
+            bail!("this backup of {} cannot be restored as a machine", saved.name);
+        }
+        if form.name.trim().is_empty() {
+            bail!("give the new machine a name");
+        }
+        let login = st.runner.config().vsphere_of(&saved).context("the server of this machine is not in the settings any more")?.login();
+        Ok((st.repo(&form.repository).await?, tree, saved, login))
+    };
+    let (repo, tree, saved, login) = match prepared.await {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    };
+    let job = format!("{RESTORE_PREFIX}{} as {}", saved.name, form.name.trim());
+    if st.runner.running().contains_key(&job) {
+        return error(StatusCode::CONFLICT, "this machine is being restored already");
+    }
+    info!("'{job}': started from the web dashboard");
+    let (runner, config, title) = (st.runner.clone(), st.runner.config(), job.clone());
+    tokio::spawn(async move {
+        let name = title.clone();
+        runner
+            .run_with(&title, |progress| async move {
+                progress.enter("restore");
+                let mut run = JobRun::new(&config, &name);
+                run.repository = form.repository;
+                match crate::vsphere::restore(&repo, &tree, &saved, &login, &form.name, &form.place).await {
+                    Ok(()) => run.messages.push(format!("created on {}, switched off. Do not start it in the network of the old machine while that runs", login.server)),
+                    Err(e) => {
+                        run.status = Status::Failed;
+                        run.messages.push(format!("{e:#}"));
+                    }
+                }
+                run.finished = Utc::now();
+                scheduler::finish_run(&config, &run).await;
+                Some(run)
+            })
+            .await;
+    });
+    (StatusCode::ACCEPTED, Json(json!({ "started": job }))).into_response()
 }
 
 /// Prometheus text format.
