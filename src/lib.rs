@@ -14,6 +14,7 @@ pub mod database;
 pub mod disk;
 pub mod drill;
 pub mod guest;
+pub mod https;
 pub mod hypervisor;
 pub mod image;
 pub mod kit;

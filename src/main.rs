@@ -441,6 +441,15 @@ enum Command {
         #[arg(long)]
         admin: Option<String>,
     },
+    /// The dashboard for other computers, encrypted: switch it on or off, and show the fingerprint
+    /// that the desktop app asks to compare
+    Https {
+        /// Switch it on, on this address and port
+        #[arg(long, num_args = 0..=1, default_missing_value = cron_backup_recovery::https::USUAL, value_name = "ADDRESS", conflicts_with = "off")]
+        on: Option<String>,
+        #[arg(long)]
+        off: bool,
+    },
     /// The address that opens the dashboard signed in, for the desktop app of the same user
     #[command(hide = true)]
     AppLink,
@@ -708,6 +717,12 @@ fn start(cli: Cli) -> Result<i32> {
     let config = if matches!(cli.command, Command::Setup { .. }) { Config::default() } else { load_config(cli.config.as_ref())? };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(real_main(cli, config))
+}
+
+/// For the audit log.
+fn whoami() -> String {
+    let named = ["SUDO_USER", "USER", "USERNAME"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()));
+    named.unwrap_or_else(|| "unknown".into())
 }
 
 async fn real_main(cli: Cli, config: Config) -> Result<i32> {
@@ -1259,8 +1274,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                     ("delete a user", name)
                 }
             };
-            let who = ["SUDO_USER", "USER", "USERNAME"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()));
-            audit::note(&config, audit::Entry::new(&who.unwrap_or_else(|| "unknown".into()), "command line", action, &target, true));
+            audit::note(&config, audit::Entry::new(&whoami(), "command line", action, &target, true));
         }
 
         Command::Audit { number, verify, json } => {
@@ -1457,6 +1471,30 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                         .join(", ")
                 );
             }
+        }
+
+        Command::Https { on, off } => {
+            let config = if on.is_some() || off {
+                if on.is_some() && config.web.token.is_none() && users::load(&config)?.is_empty() {
+                    bail!("nobody can sign in yet. First: cbr user add NAME --role admin");
+                }
+                let file = config.file.clone().context("cbr runs without a config file; run `cbr setup` first")?;
+                let new = cron_backup_recovery::setup::set_https(&file, on.as_deref())?;
+                audit::note(&config, audit::Entry::new(&whoami(), "command line", if off { "switch HTTPS off" } else { "switch HTTPS on" }, on.as_deref().unwrap_or(""), true));
+                println!("Saved. Restart cbr to use it: `systemctl restart cbr`, or restart its task on Windows.\n");
+                new
+            } else {
+                config
+            };
+            let Some(listen) = &config.web.https_listen else {
+                println!("Other computers cannot open this dashboard. To allow it: cbr https --on");
+                return Ok(0);
+            };
+            let identity = cron_backup_recovery::https::identity(&config)?;
+            let port = listen.rsplit(':').next().unwrap_or_default();
+            println!("In the app on the other computer, open:  https://{}:{port}", cron_backup_recovery::repo::hostname());
+            println!("(or the IP address of this computer; its firewall must allow port {port})\n");
+            println!("It must show this fingerprint:\n\n  {}\n  {}", &identity.fingerprint[..39], &identity.fingerprint[40..]);
         }
 
         Command::AppLink => {

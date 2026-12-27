@@ -4,8 +4,9 @@
 
 mod computers;
 mod local;
+mod tunnel;
 
-use computers::Computers;
+use computers::{Computers, Opened};
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -27,7 +28,8 @@ enum Ask {
     Ready,
     /// Back to the start page. The only one that the dashboard may send.
     Choose,
-    Open { address: String },
+    /// With the fingerprint that the person has just compared, if any.
+    Open { address: String, approve: Option<String> },
     Remove { address: String },
     Local,
     Start,
@@ -39,6 +41,8 @@ enum Message {
     Go(String),
     /// Tell the start page something, as JSON.
     Show(serde_json::Value),
+    /// Let the person compare the fingerprint of a computer.
+    Compare(serde_json::Value),
     Downloaded(Option<std::path::PathBuf>),
 }
 
@@ -154,6 +158,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(Message::Show(state)) => {
                 let _ = webview.evaluate_script(&format!("show({state})"));
             }
+            Event::UserEvent(Message::Compare(what)) => {
+                let _ = webview.evaluate_script(&format!("compare({what})"));
+            }
             Event::UserEvent(Message::Downloaded(path)) => {
                 let text = path.map_or("The download failed".into(), |p| format!("Saved: {}", p.display()));
                 let _ = webview.evaluate_script(&format!("window.toast?.({})", serde_json::Value::from(text)));
@@ -174,13 +181,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         None => show(&Computers::load(), &state, None),
                     }
                 }),
-                Ask::Open { address } => work(&proxy, move || match computers::open(&address) {
-                    Ok(url) => Message::Go(url),
+                Ask::Open { address, approve } => work(&proxy, move || match computers::open(&address, approve) {
+                    Ok(Opened::Go(url)) => Message::Go(url),
+                    Ok(Opened::Compare(address, fingerprint)) => Message::Compare(serde_json::json!({ "address": address, "fingerprint": fingerprint })),
                     Err(e) => failed(e),
                 }),
                 Ask::Remove { address } => work(&proxy, move || {
                     let mut all = Computers::load();
                     all.list.retain(|a| *a != address);
+                    all.approved.remove(&address);
                     match all.save() {
                         Ok(()) => show(&all, &local::state(), None),
                         Err(e) => failed(e),

@@ -26,6 +26,7 @@ button:disabled { opacity: .55; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .row span { overflow-wrap: anywhere; min-width: 0; } .row div { display: flex; gap: 8px; flex: none; }
 #list:not(:empty) { display: grid; gap: 10px; }
+#fingerprint { font: 600 16px/1.7 ui-monospace, Consolas, "DejaVu Sans Mono", monospace; white-space: pre-line; }
 .bad { background: var(--bad-soft); color: var(--bad); border-radius: 8px; padding: 11px 14px; overflow-wrap: anywhere; }
 </style>
 </head>
@@ -36,6 +37,13 @@ button:disabled { opacity: .55; }
     <div><h1>Backup and Recovery</h1><p id="say" class="muted" role="status">Looking for cbr on this computer…</p></div>
   </header>
   <p id="problem" class="bad" role="alert" hidden></p>
+  <section id="compare" hidden aria-labelledby="compare-title">
+    <h2 id="compare-title" tabindex="-1">Is this the right computer?</h2>
+    <p>On <b id="compare-address"></b>, run <code>cbr https</code>. It must show the same fingerprint:</p>
+    <p id="fingerprint"></p>
+    <p class="muted">If it differs, someone may be in between. Then do not connect. This is asked only once.</p>
+    <div class="row"><div><button id="same" class="primary" type="button">It is the same: connect</button><button id="differs" type="button">Cancel</button></div></div>
+  </section>
   <section id="here" hidden>
     <h2>This computer</h2>
     <p id="about"></p>
@@ -51,7 +59,7 @@ button:disabled { opacity: .55; }
     <h2>Other computers</h2>
     <div id="list"></div>
     <form id="add">
-      <label>Address <input id="address" placeholder="https://server.example:8484" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+      <label>Address <input id="address" placeholder="https://server.example:8485" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
       <p id="plain" class="bad" hidden>Without https, others on the network can read your password and what you do.</p>
       <button id="connect">Connect</button>
     </form>
@@ -71,6 +79,7 @@ function show(s) {
   $("say").textContent = "Choose a computer";
   $("problem").textContent = s.problem || "";
   $("problem").hidden = !s.problem;
+  $("compare").hidden = true;
   $("here").hidden = $("others").hidden = false;
   $("about").textContent = {
     ready: "cbr is running here.",
@@ -97,6 +106,18 @@ function show(s) {
     row.append(name, buttons);
     return row;
   }));
+}
+// The other computer made its own certificate, and nobody has approved it here yet.
+function compare({ address, fingerprint }) {
+  for (const b of document.querySelectorAll("button")) b.disabled = false;
+  $("say").textContent = "Compare once";
+  $("here").hidden = $("others").hidden = true;
+  $("compare").hidden = false;
+  $("compare-address").textContent = address.replace(/^https:\/\//, "").replace(/:\d+$/, "");
+  $("fingerprint").textContent = fingerprint.slice(0, 39) + "\n" + fingerprint.slice(40);
+  $("same").onclick = () => ask({ do: "open", address, approve: fingerprint });
+  $("differs").onclick = () => { $("compare").hidden = true; $("here").hidden = $("others").hidden = false; $("say").textContent = "Choose a computer"; $("address").focus(); };
+  $("compare-title").focus();
 }
 $("address").oninput = () => { $("plain").hidden = !/^\s*http:\/\/(?!(localhost|127\.0\.0\.1|\[::1\])(:|\/|$))./i.test($("address").value); };
 $("add").onsubmit = (e) => { e.preventDefault(); if ($("address").value.trim()) ask({ do: "open", address: $("address").value }); };

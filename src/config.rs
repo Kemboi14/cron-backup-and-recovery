@@ -55,6 +55,12 @@ pub struct WebConfig {
     /// Address to listen on, e.g. "127.0.0.1:8484". Unset = dashboard off
     /// (unless `cbr daemon --web` is used).
     pub listen: Option<String>,
+    /// Also serve it encrypted on this address, for other computers, e.g. "0.0.0.0:8485".
+    /// Needs a token or people who can sign in. See `cbr https`.
+    pub https_listen: Option<String>,
+    /// Certificate chain and key (PEM) for it. Unset = cbr makes its own.
+    pub certificate: Option<PathBuf>,
+    pub certificate_key: Option<PathBuf>,
     /// Access token (may be `${ENV_VAR}`). Required when listening on a non-loopback address.
     pub token: Option<String>,
     /// Allow changing the settings and restoring files from the dashboard. Whoever has the

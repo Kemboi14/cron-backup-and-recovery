@@ -1,6 +1,8 @@
 //! Other computers that this app has opened.
 
+use crate::tunnel::{self, Found};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -17,6 +19,9 @@ pub fn folder() -> PathBuf {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Computers {
     pub list: Vec<String>,
+    /// The approved certificates of those that made their own.
+    #[serde(default)]
+    pub approved: BTreeMap<String, String>,
 }
 
 impl Computers {
@@ -49,18 +54,42 @@ fn connects(address: &str) -> bool {
     host.to_socket_addrs().is_ok_and(|mut all| all.any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(4)).is_ok()))
 }
 
-/// Check that something answers there and remember it.
-pub fn open(typed: &str) -> Result<String, String> {
-    let address = tidy(typed).ok_or("Enter an address such as https://server.example:8484")?;
-    if !connects(&address) {
-        return Err(format!("Nothing answers at {address}. Is that computer on, and does its dashboard listen on the network?"));
-    }
+pub enum Opened {
+    Go(String),
+    /// Compare this fingerprint of the address first.
+    Compare(String, String),
+}
+
+/// Check that something answers there and remember it. `approve` is a fingerprint that the person
+/// has just compared.
+pub fn open(typed: &str, approve: Option<String>) -> Result<Opened, String> {
+    let address = tidy(typed).ok_or("Enter an address such as https://server.example:8485")?;
     let mut all = Computers::load();
+    let mut url = format!("{address}/");
+    if address.starts_with("http://") {
+        if !connects(&address) {
+            return Err(format!("Nothing answers at {address}. Is that computer on, and does its dashboard listen on the network?"));
+        }
+    } else {
+        let known = approve.as_ref().or(all.approved.get(&address)).cloned();
+        match tunnel::find(&address, known.as_deref())? {
+            Found::Trusted => {}
+            Found::Door(door) => url = door,
+            Found::New(shown) => return Ok(Opened::Compare(address, shown)),
+            Found::Changed => {
+                return Err(format!("{address} shows another certificate than before. Someone may be in between, so nothing was sent. If cbr was installed again there, choose Remove and add it again."));
+            }
+        }
+        if let Some(f) = approve {
+            all.approved.insert(address.clone(), f);
+            all.save()?;
+        }
+    }
     if !all.list.contains(&address) {
         all.list.push(address.clone());
         all.save()?;
     }
-    Ok(format!("{address}/"))
+    Ok(Opened::Go(url))
 }
 
 #[cfg(test)]

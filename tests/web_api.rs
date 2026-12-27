@@ -278,3 +278,43 @@ async fn two_step_sign_in_can_be_required() {
     assert_eq!(ann.call("GET", "account", Value::Null).await.1["two_step"], false);
     assert_eq!(ann.call("GET", "metrics", Value::Null).await.0, StatusCode::NOT_FOUND);
 }
+
+/// The encrypted address: always with a sign-in, and shared with the other one.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_https() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.general.state_dir = tmp.path().join("state");
+    let identity = cron_backup_recovery::https::identity(&config).unwrap();
+    cron_backup_recovery::users::add(&config, "ann", cron_backup_recovery::users::Role::Admin, "correct horse").unwrap();
+    let certificate = std::fs::read(tmp.path().join("state/https/own.pem")).unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let dashboard = web::Dashboard::new(JobRunner::new(Arc::new(config)), None, stopped);
+    let (plain, secure) = (web::bind("127.0.0.1:0", true).await.unwrap(), web::bind("127.0.0.1:0", true).await.unwrap());
+    let (http_base, port) = (format!("http://{}", plain.local_addr().unwrap()), secure.local_addr().unwrap().port());
+    tokio::spawn(dashboard.clone().http(plain));
+    let serving = tokio::spawn(async move { dashboard.https(secure, &identity).await });
+
+    // Someone who connects and says nothing holds nobody up.
+    let _silent = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let base = format!("https://localhost:{port}");
+    assert!(reqwest::get(format!("{base}/healthz")).await.is_err(), "an unknown certificate");
+    let http = reqwest::Client::builder().add_root_certificate(reqwest::Certificate::from_pem(&certificate).unwrap()).build().unwrap();
+    assert_eq!(http.get(format!("{base}/healthz")).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(http.get(format!("{base}/api/overview")).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let form = json!({ "user": "ann", "password": "correct horse" });
+    let res = http.post(format!("{base}/api/login")).header("X-CBR", "1").json(&form).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let token = res.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    for base in [&base, &http_base] {
+        let res = http.get(format!("{base}/api/audit")).bearer_auth(&token).send().await.unwrap();
+        // Managing needs an access token in the settings; what counts here is that the sign-in works.
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(http.get(format!("{base}/api/overview")).bearer_auth(&token).send().await.unwrap().status(), StatusCode::OK);
+    }
+    let log = std::fs::read_to_string(tmp.path().join("state/audit.jsonl")).unwrap();
+    assert!(log.contains("\"from\":\"127.0.0.1\""), "{log}");
+    drop(http);
+    stop.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), serving).await.expect("stops").unwrap().unwrap();
+}

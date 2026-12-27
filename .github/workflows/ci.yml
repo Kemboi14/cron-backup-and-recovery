@@ -105,3 +105,16 @@ jobs:
           key: backends-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo build --locked --release
       - run: PATH="$PATH:/usr/sbin" scripts/test-machine.sh
+  # So that the result can be read with git alone.
+  report:
+    needs: [test, desktop, backends, databases, windows, machines]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+      - run: scripts/report-run.sh ci
+        env:
+          GH_TOKEN: ${{ github.token }}

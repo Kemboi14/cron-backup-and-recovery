@@ -187,6 +187,17 @@ pub fn prepare(file: &Path) -> Result<(String, String)> {
     Ok((config.web.listen.unwrap_or_default(), token))
 }
 
+/// Switch HTTPS for other computers on or off. The daemon uses it after a restart.
+pub fn set_https(file: &Path, listen: Option<&str>) -> Result<Config> {
+    if let Some(a) = listen {
+        a.parse::<std::net::SocketAddr>().with_context(|| format!("'{a}' is not an address such as {}", crate::https::USUAL))?;
+    }
+    edit(file, |doc| {
+        set(table(doc, &["web"])?, "https_listen", listen);
+        Ok(())
+    })
+}
+
 // ---- storage -------------------------------------------------------------
 
 #[derive(Deserialize)]

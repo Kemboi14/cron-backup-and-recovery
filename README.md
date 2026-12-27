@@ -45,7 +45,8 @@ run while it is closed.
 
 On Linux, open *Backup and Recovery* from the menu; the first time it asks for a name and password.
 A server without a screen needs only the `cbr` package: `sudo cbr user add NAME --role admin`.
-The app can also open other computers, under *Computers* at the top. For those use HTTPS.
+The app can also open other computers, under *Computers* at the top; see
+[Other computers](#other-computers).
 
 * The Windows program is not signed, so Windows may warn: *More info → Run anyway*. Compare
   `SHA256SUMS` first.
@@ -73,7 +74,7 @@ and when. It takes effect at once.
   them as `${file:PATH}`. Comments and options you added by hand are kept, and the version before
   the last change is in `cbr.toml.bak`.
 * **Whoever has the token can read and write files as the user that runs `cbr`.** To reach the
-  dashboard from another computer, use an SSH tunnel or an HTTPS proxy. `manage = false` in `[web]`
+  dashboard from another computer, use `cbr https --on`, an SSH tunnel or an HTTPS proxy. `manage = false` in `[web]`
   switches managing off again.
 * Commands around a job, disk images and KVM machines are only set in the config file.
 
@@ -621,9 +622,29 @@ Security defaults:
   Putting files back in their original place stays on the command line.
 * The page loads nothing from other servers, and a strict content security policy applies.
 
-For remote access, put it behind a TLS reverse proxy or an SSH tunnel
-(`ssh -L 8484:127.0.0.1:8484 server`). A reverse proxy needs a `token`, because the
-`Host` header is then no longer local.
+#### Other computers
+
+`cbr` can also serve the dashboard encrypted, for the app or a browser on another computer. On the
+computer with the backups:
+
+```sh
+cbr user add maria --role admin   # someone who can sign in, if there is nobody yet
+cbr https --on                    # port 8485; prints the address and a fingerprint
+```
+
+Restart `cbr`, and allow port 8485 in the firewall for the computers that need it. In the app on
+the other computer choose *Computers*, enter `https://NAME:8485` and compare the fingerprint. The app
+asks once; from then on it accepts only that certificate, and says so if another one is shown.
+`cbr https` shows the fingerprint again, `cbr https --off` ends it.
+
+* The packages for Linux use the settings in `/etc/cbr`: put `sudo` before the commands. On Windows
+  use `& 'C:\Program Files\cbr\cbr.exe' -c C:\ProgramData\cbr\cbr.toml` as administrator.
+* A browser warns about the certificate that `cbr` made. With one of your own it does not: set
+  `certificate` and `certificate_key` (PEM files) in `[web]`, and restart `cbr` when they are renewed.
+* The address for this computer stays as it is. Everyone from outside must sign in.
+* Do not open the port to the internet; use a VPN. Two-step sign-in is a good idea anyway.
+* A TLS reverse proxy or an SSH tunnel (`ssh -L 8484:127.0.0.1:8484 server`) also works. A proxy
+  needs a `token`, because the `Host` header is then no longer local.
 
 | API | |
 |---|---|
@@ -673,7 +694,7 @@ cbr audit                              # who did what; --verify looks for change
   downloaded or changed in the dashboard, and `cbr user` commands; not other commands. Each line has
   a checksum of the one before, so a changed line shows. Whoever can write the file could still make
   a new one or cut off its end: copy it, or the checksum that `--verify` prints, to another computer.
-* Passwords cross the network in plain text unless you use HTTPS or an SSH tunnel, as above.
+* Passwords cross the network in plain text unless you use `https_listen` or an SSH tunnel, as above.
 
 ## Commands
 
@@ -681,6 +702,7 @@ cbr audit                              # who did what; --verify looks for change
 |---|---|
 | `user add/list/role/password/reset-two-step/remove` | People who may use the dashboard, and their roles |
 | `audit` | Who signed in to the dashboard and what they changed |
+| `https [--on [ADDRESS] \| --off]` | The dashboard for other computers, encrypted, and its fingerprint |
 | `init -r REPO [--no-encryption]` | Create a repository |
 | `run JOB... \| --all` | Run jobs now (hooks, backup, retention, copy, notify) |
 | `backup -r REPO PATH... [--job N] [-e GLOB]` | Ad-hoc backup |

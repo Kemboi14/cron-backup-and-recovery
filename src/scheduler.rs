@@ -901,7 +901,7 @@ fn web_token(config: &Config) -> Result<Option<String>> {
 /// Run all scheduled jobs forever, optionally serving the web dashboard on `web`.
 /// On SIGINT/SIGTERM, running jobs are allowed to finish. SIGHUP reads the settings again.
 pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
-    if timetable(&config)?.is_empty() && web.is_none() {
+    if timetable(&config)?.is_empty() && web.is_none() && config.web.https_listen.is_none() {
         bail!("no job has a `schedule` and the web dashboard is off; nothing to do");
     }
     info!("cbr daemon started");
@@ -909,15 +909,31 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
     let mut changed = runner.config.subscribe();
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut handles = Vec::new();
-    if let Some(addr) = web {
+    let encrypted = config.web.https_listen.clone();
+    if web.is_some() || encrypted.is_some() {
         let token = web_token(&config)?;
-        let listener = crate::web::bind(&addr, token.is_some() || !crate::users::load(&config)?.is_empty()).await?;
-        let (runner, stop) = (runner.clone(), stop_rx.clone());
-        handles.push(tokio::spawn(async move {
-            if let Err(e) = crate::web::serve(listener, runner, token, stop).await {
-                error!("web dashboard stopped: {e:#}");
+        let closed = token.is_some() || !crate::users::load(&config)?.is_empty();
+        let dashboard = crate::web::Dashboard::new(runner.clone(), token, stop_rx.clone());
+        if let Some(addr) = web {
+            let (listener, dashboard) = (crate::web::bind(&addr, closed).await?, dashboard.clone());
+            handles.push(tokio::spawn(async move {
+                if let Err(e) = dashboard.http(listener).await {
+                    error!("web dashboard stopped: {e:#}");
+                }
+            }));
+        }
+        if let Some(addr) = encrypted {
+            if !closed {
+                bail!("HTTPS for the dashboard needs people who can sign in: cbr user add NAME --role admin");
             }
-        }));
+            let listener = crate::web::bind(&addr, closed).await?;
+            let identity = crate::https::identity(&config)?;
+            handles.push(tokio::spawn(async move {
+                if let Err(e) = dashboard.https(listener, &identity).await {
+                    error!("web dashboard over HTTPS stopped: {e:#}");
+                }
+            }));
+        }
     }
     drill::remove_leftovers(&config);
 

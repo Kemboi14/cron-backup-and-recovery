@@ -8,6 +8,7 @@ use crate::model::{NodeKind, Tree};
 use crate::readiness;
 use crate::restore::{self, RestoreOptions};
 use crate::guest::{self, Saved, Volume};
+use crate::https::{Encrypted, Identity, Peer};
 use crate::setup::{self, AlertForm, GuestForm, JobForm, StorageForm};
 use crate::users::{self, Answer, Brake, Role, Sessions};
 use crate::{audit, notify, providers};
@@ -97,33 +98,69 @@ pub async fn bind(addr: &str, has_token: bool) -> Result<TcpListener> {
         .with_context(|| format!("cannot listen on {sock}"))
 }
 
-pub async fn serve(
-    listener: TcpListener,
-    runner: Arc<JobRunner>,
-    token: Option<String>,
-    mut stop: watch::Receiver<bool>,
-) -> Result<()> {
-    let addr = listener.local_addr()?;
-    let allowed_hosts = vec![
-        addr.to_string(),
-        format!("localhost:{}", addr.port()),
-        format!("127.0.0.1:{}", addr.port()),
-        format!("[::1]:{}", addr.port()),
-    ];
-    let state = AppState {
-        runner,
-        token,
-        sessions: Default::default(),
-        guesses: Arc::new((Brake::new(5), Brake::new(30))),
-        checking: Arc::new(tokio::sync::Semaphore::new(2)),
-        local: addr.ip().is_loopback(),
-        allowed_hosts: Arc::new(allowed_hosts),
-        repos: Default::default(),
-        tree: Default::default(),
-        machine: Default::default(),
-        history: Default::default(),
-        stopping: stop.clone(),
-    };
+/// The dashboard. It can be served on several addresses, which then share the sign-ins.
+#[derive(Clone)]
+pub struct Dashboard(AppState);
+
+pub async fn serve(listener: TcpListener, runner: Arc<JobRunner>, token: Option<String>, stop: watch::Receiver<bool>) -> Result<()> {
+    Dashboard::new(runner, token, stop).http(listener).await
+}
+
+impl Dashboard {
+    pub fn new(runner: Arc<JobRunner>, token: Option<String>, stop: watch::Receiver<bool>) -> Dashboard {
+        Dashboard(AppState {
+            runner,
+            token,
+            sessions: Default::default(),
+            guesses: Arc::new((Brake::new(5), Brake::new(30))),
+            checking: Arc::new(tokio::sync::Semaphore::new(2)),
+            local: false,
+            allowed_hosts: Default::default(),
+            repos: Default::default(),
+            tree: Default::default(),
+            machine: Default::default(),
+            history: Default::default(),
+            stopping: stop,
+        })
+    }
+
+    pub async fn http(self, listener: TcpListener) -> Result<()> {
+        let addr = listener.local_addr()?;
+        let mut state = self.0;
+        state.local = addr.ip().is_loopback();
+        state.allowed_hosts = Arc::new(vec![
+            addr.to_string(),
+            format!("localhost:{}", addr.port()),
+            format!("127.0.0.1:{}", addr.port()),
+            format!("[::1]:{}", addr.port()),
+        ]);
+        let stop = stopped(state.stopping.clone());
+        info!("web dashboard listening on http://{addr}");
+        axum::serve(listener, pages(state).into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stop).await?;
+        Ok(())
+    }
+
+    /// Encrypted. Here nobody comes in without signing in, whatever the address is.
+    pub async fn https(self, listener: TcpListener, identity: &Identity) -> Result<()> {
+        let listener = Encrypted::new(listener, identity)?;
+        let stop = stopped(self.0.stopping.clone());
+        info!("web dashboard listening on https://{}, certificate {}", axum::serve::Listener::local_addr(&listener)?, identity.fingerprint);
+        let app = pages(self.0).layer(middleware::map_request(|mut req: Request| async move {
+            if let Some(ConnectInfo(Peer(from))) = req.extensions().get::<ConnectInfo<Peer>>().copied() {
+                req.extensions_mut().insert(ConnectInfo(from));
+            }
+            req
+        }));
+        axum::serve(listener, app.into_make_service_with_connect_info::<Peer>()).with_graceful_shutdown(stop).await?;
+        Ok(())
+    }
+}
+
+async fn stopped(mut stop: watch::Receiver<bool>) {
+    let _ = stop.changed().await;
+}
+
+fn pages(state: AppState) -> Router {
     let may = |role: Role| middleware::from_fn(move |req, next| at_least(role, req, next));
     let restoring = Router::new()
         .route("/api/repositories/{name}/snapshots/{id}/download", get(download))
@@ -172,7 +209,7 @@ pub async fn serve(
         .merge(operating)
         .merge(manage)
         .route_layer(middleware::from_fn_with_state(state.clone(), guard));
-    let app = Router::new()
+    Router::new()
         .route("/", get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
@@ -182,14 +219,7 @@ pub async fn serve(
         .route("/api/login", get(ways_in).post(sign_in))
         .merge(protected)
         .layer(middleware::map_response(security_headers))
-        .with_state(state);
-    info!("web dashboard listening on http://{addr}");
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async move {
-            let _ = stop.changed().await;
-        })
-        .await?;
-    Ok(())
+        .with_state(state)
 }
 
 fn asset(content_type: &'static str, body: &'static str) -> Response {

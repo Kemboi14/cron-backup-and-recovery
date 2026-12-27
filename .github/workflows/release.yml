@@ -108,6 +108,19 @@ jobs:
           ls ./*-setup.exe ./cbr_*.deb ./cbr-desktop_*.deb ./cbr-*.rpm ./cbr-*.pkg.tar.zst
         env:
           GH_TOKEN: ${{ github.token }}
+  # So that the result can be read with git alone.
+  report:
+    needs: [linux, windows, publish]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+      - run: scripts/report-run.sh release
+        env:
+          GH_TOKEN: ${{ github.token }}
   # An extra, added afterwards: the release does not wait for it.
   linux-arm64:
     needs: publish
