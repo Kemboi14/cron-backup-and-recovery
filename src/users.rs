@@ -297,6 +297,10 @@ fn spare_sum(code: &str) -> String {
 
 /// Switch two-step sign-in on once a code shows that the app works. Returns the spare codes.
 pub fn enable_two_step(config: &Config, name: &str, secret: &str, code: &str) -> Result<Vec<String>> {
+    enable_at(config, name, secret, code, now)
+}
+
+fn enable_at(config: &Config, name: &str, secret: &str, code: &str, now: fn() -> u64) -> Result<Vec<String>> {
     if from_base32(secret).is_none_or(|s| s.len() < 16) {
         bail!("that is not a secret made by cbr");
     }
@@ -334,6 +338,10 @@ pub enum Answer {
 
 /// Check a name, a password and, where it is switched on, a code. Slow on purpose.
 pub fn check(config: &Config, name: &str, password: &str, code: Option<&str>) -> Result<Answer> {
+    check_at(config, name, password, code, now)
+}
+
+fn check_at(config: &Config, name: &str, password: &str, code: Option<&str>, now: fn() -> u64) -> Result<Answer> {
     let users = load(config)?;
     let Some(user) = users.get(name) else {
         // Takes as long as for a real one, so that names cannot be guessed.
@@ -479,21 +487,23 @@ mod tests {
 
     #[test]
     fn signing_in() {
+        // A clock that stands still: on a slow computer the codes would change during the test.
+        let now = || 1_800_000_000;
         let tmp = tempfile::tempdir().unwrap();
         let c = config(tmp.path());
         assert!(add(&c, "ann", Role::Viewer, "short").is_err());
         assert!(add(&c, "an n", Role::Viewer, "long enough 1").is_err());
         add(&c, "ann", Role::Viewer, "long enough 1").unwrap();
         assert!(add(&c, "Ann", Role::Admin, "long enough 1").is_err());
-        let go = |pw: &str, code: Option<&str>| check(&c, "ann", pw, code).unwrap();
+        let go = |pw: &str, code: Option<&str>| check_at(&c, "ann", pw, code, now).unwrap();
         assert_eq!(go("long enough 1", None), Answer::Welcome);
         assert_eq!(go("long enough 2", None), Answer::Wrong);
         assert_eq!(check(&c, "bob", "long enough 1", None).unwrap(), Answer::Wrong);
 
         let secret = offer("ann").unwrap().secret;
         let key = from_base32(&secret).unwrap();
-        assert!(enable_two_step(&c, "ann", &secret, "12345").is_err());
-        let spare = enable_two_step(&c, "ann", &secret, &code_at(&key, now() / STEP)).unwrap();
+        assert!(enable_at(&c, "ann", &secret, "12345", now).is_err());
+        let spare = enable_at(&c, "ann", &secret, &code_at(&key, now() / STEP), now).unwrap();
         assert_eq!(go("long enough 1", None), Answer::NeedsCode);
         assert_eq!(go("long enough 1", Some(" ")), Answer::NeedsCode);
         assert_eq!(go("wrong password", Some(&spare[0])), Answer::Wrong);
