@@ -37,7 +37,7 @@ sudo deploy/install-linux.sh             # program, systemd service and a first 
 cbr completions bash | sudo tee /usr/share/bash-completion/completions/cbr >/dev/null   # optional
 ```
 
-For Windows see [below](#windows). Pushing a version tag such as `v0.7.2` to GitHub builds a release
+For Windows see [below](#windows). Pushing a version tag such as `v0.11.0` to GitHub builds a release
 with programs for Linux (x64, ARM) and Windows.
 
 ## Quick start in the browser
@@ -550,7 +550,7 @@ freeze = true                           # clean file systems; needs the QEMU gue
 
 ### Windows
 
-Build with `cargo build --release` or take `cbr.exe` from the CI run, then as administrator:
+Take `cbr.exe` from the release on GitHub or build it with `cargo build --release`, then as administrator:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File deploy\install-windows.ps1 -Cbr .\cbr.exe

@@ -7,12 +7,16 @@ permissions:
   contents: write
 jobs:
   build:
+    # The ARM program is an extra: not every account has these runners.
+    continue-on-error: ${{ matrix.extra || false }}
+    timeout-minutes: 90
     strategy:
+      fail-fast: false
       matrix:
         include:
           # The oldest available runners, so that the programs also run on older systems.
           - { os: ubuntu-22.04, name: linux-x64 }
-          - { os: ubuntu-22.04-arm, name: linux-arm64 }
+          - { os: ubuntu-22.04-arm, name: linux-arm64, extra: true }
           - { os: windows-latest, name: windows-x64 }
     runs-on: ${{ matrix.os }}
     defaults:
@@ -47,10 +51,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
       - run: sha256sum cbr-* > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" cbr-* SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "cbr $GITHUB_REF_NAME" --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" cbr-* SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "cbr $GITHUB_REF_NAME" --notes-file docs/RELEASE_NOTES.md
         env:
           GH_TOKEN: ${{ github.token }}
