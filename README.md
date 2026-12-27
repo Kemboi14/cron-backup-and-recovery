@@ -36,7 +36,7 @@ sudo deploy/install-linux.sh             # program, systemd service and a first 
 cbr completions bash | sudo tee /usr/share/bash-completion/completions/cbr >/dev/null   # optional
 ```
 
-For Windows see [below](#windows). Pushing a version tag such as `v0.7.1` to GitHub builds a release
+For Windows see [below](#windows). Pushing a version tag such as `v0.7.2` to GitHub builds a release
 with programs for Linux (x64, ARM) and Windows.
 
 ## Quick start (no config file)

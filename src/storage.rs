@@ -3,7 +3,7 @@
 use crate::config::RepoConfig;
 use anyhow::{Context, Result};
 use opendal::layers::{RetryLayer, TimeoutLayer};
-use opendal::{Operator, Scheme};
+use opendal::{ErrorKind, Operator, Scheme};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -76,6 +76,25 @@ pub fn check_config(cfg: &RepoConfig) -> Result<()> {
             .context("invalid backend options");
     }
     Operator::via_iter(scheme, options).map(|_| ()).context("invalid backend options")
+}
+
+/// Write one file.
+///
+/// On a Windows disk seen from WSL (`/mnt/c`), a finished write can report `NotFound`: the
+/// file is renamed into place, and then its size is asked for through the handle opened
+/// under the old name. So look at what is stored before calling it a failure.
+pub async fn put(op: &Operator, path: &str, data: Vec<u8>) -> opendal::Result<()> {
+    if op.info().scheme() != Scheme::Fs {
+        return op.write(path, data).await.map(|_| ());
+    }
+    let data = opendal::Buffer::from(data);
+    match op.write(path, data.clone()).await {
+        Err(e) if e.kind() == ErrorKind::NotFound => match op.read(path).await {
+            Ok(stored) if stored.to_bytes() == data.to_bytes() => Ok(()),
+            _ => Err(e),
+        },
+        other => other.map(|_| ()),
+    }
 }
 
 /// Build a storage operator from a repository configuration.

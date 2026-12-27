@@ -219,7 +219,7 @@ impl Repo {
         for dir in ["data/", "trees/", "snapshots/", "locks/"] {
             op.create_dir(dir).await?;
         }
-        op.write(CONFIG_PATH, serde_json::to_vec_pretty(&meta)?)
+        crate::storage::put(&op, CONFIG_PATH, serde_json::to_vec_pretty(&meta)?)
             .await
             .context("writing repository config")?;
         Ok(Repo {
@@ -329,7 +329,7 @@ impl Repo {
     /// part of a file when the connection breaks, so there we upload first, then rename.
     async fn write_object(&self, path: &str, data: Vec<u8>) -> opendal::Result<()> {
         if !matches!(self.op.info().scheme(), Scheme::Sftp | Scheme::Webdav) {
-            return self.op.write(path, data).await.map(|_| ());
+            return crate::storage::put(&self.op, path, data).await;
         }
         let tmp = format!("{}/{}", crate::storage::TMP_DIR, new_id());
         let res = async {
@@ -692,7 +692,7 @@ impl Repo {
         }
         let lock = Lock::new(exclusive, operation);
         let path = format!("locks/{}", lock.id);
-        self.op.write(&path, serde_json::to_vec(&lock)?).await?;
+        crate::storage::put(&self.op, &path, serde_json::to_vec(&lock)?).await?;
         let locks = match self.list_locks().await {
             Ok(l) => l,
             Err(e) => {
@@ -768,7 +768,7 @@ async fn refresh_lock(op: Operator, mut lock: Lock, lost: Arc<AtomicBool>) {
         }
         lock.time = Utc::now();
         let Ok(body) = serde_json::to_vec(&lock) else { return };
-        if let Err(e) = op.write(&path, body).await {
+        if let Err(e) = crate::storage::put(&op, &path, body).await {
             warn!("could not refresh the repository lock: {e}");
         }
     }

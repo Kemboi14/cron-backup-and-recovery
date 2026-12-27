@@ -85,18 +85,28 @@ enum Place {
 
 const NETWORK_FILE_SYSTEMS: [&str; 8] = ["nfs", "nfs4", "cifs", "smb3", "9p", "fuse.sshfs", "ceph", "glusterfs"];
 
-/// File system type of the mount that holds `path`, from the text of /proc/mounts.
-fn mount_type<'a>(mounts: &'a str, path: &Path) -> Option<&'a str> {
-    let mut best: Option<(usize, &str)> = None;
+/// Device and file system type of the mount that holds `path`, from the text of /proc/mounts.
+fn mount_of<'a>(mounts: &'a str, path: &Path) -> Option<(&'a str, &'a str)> {
+    let mut best: Option<(usize, (&str, &str))> = None;
     for line in mounts.lines() {
-        let mut fields = line.split(' ').skip(1);
-        let (Some(dir), Some(kind)) = (fields.next(), fields.next()) else { continue };
+        let mut fields = line.split(' ');
+        let (Some(source), Some(dir), Some(kind)) = (fields.next(), fields.next(), fields.next()) else { continue };
         let dir = dir.replace("\\040", " ");
         if path.starts_with(&dir) && best.is_none_or(|(len, _)| dir.len() >= len) {
-            best = Some((dir.len(), kind));
+            best = Some((dir.len(), (source, kind)));
         }
     }
-    best.map(|(_, kind)| kind)
+    best.map(|(_, mount)| mount)
+}
+
+/// Where a mount keeps its files, if its type tells.
+fn mount_place(source: &str, kind: &str) -> Option<Place> {
+    // WSL shows the disks of the same computer as "C:\", with a network file system type.
+    // The Linux system itself is normally a file on C:.
+    if let ("9p" | "drvfs" | "virtiofs", [letter, b':', ..]) = (kind, source.as_bytes()) {
+        return Some(if letter.eq_ignore_ascii_case(&b'c') { Place::SameDisk } else { Place::LocalDisk });
+    }
+    NETWORK_FILE_SYSTEMS.contains(&kind).then_some(Place::Remote)
 }
 
 #[cfg(unix)]
@@ -119,8 +129,12 @@ fn place(repo: &RepoConfig, job: &JobConfig) -> Place {
     };
     let root = Path::new(&root);
     let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-    if root.to_string_lossy().starts_with("\\\\") || mount_type(&mounts, root).is_some_and(|t| NETWORK_FILE_SYSTEMS.contains(&t)) {
+    if root.to_string_lossy().starts_with("\\\\") {
         return Place::Remote;
+    }
+    let mounted = mount_of(&mounts, root).and_then(|(source, kind)| mount_place(source, kind));
+    if let Some(place @ (Place::Remote | Place::SameDisk)) = mounted {
+        return place;
     }
     let disk = device(root);
     let system = if cfg!(windows) { None } else { device(Path::new("/")) };
@@ -306,7 +320,12 @@ mod tests {
     #[test]
     fn finds_the_mount_of_a_path() {
         let mounts = "/dev/sda1 / ext4 rw 0 0\nnas:/x /mnt/my\\040nas nfs4 rw 0 0\n/dev/sdb /mnt ext4 rw 0 0\n";
-        assert_eq!(mount_type(mounts, Path::new("/mnt/my nas/cbr")), Some("nfs4"));
-        assert_eq!(mount_type(mounts, Path::new("/mnt/usb")), Some("ext4"));
+        assert_eq!(mount_of(mounts, Path::new("/mnt/my nas/cbr")).unwrap().1, "nfs4");
+        assert_eq!(mount_of(mounts, Path::new("/mnt/usb")).unwrap().1, "ext4");
+        assert_eq!(mount_place("nas:/backup", "nfs4"), Some(Place::Remote));
+        assert_eq!(mount_place("/dev/sdb1", "ext4"), None);
+        assert_eq!(mount_place(r"C:\134", "9p"), Some(Place::SameDisk), "WSL: this computer");
+        assert_eq!(mount_place(r"D:\134", "9p"), Some(Place::LocalDisk));
+        assert_eq!(mount_place(r"\134\134nas\134share", "9p"), Some(Place::Remote));
     }
 }
