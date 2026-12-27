@@ -56,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
       - run: cargo build --locked --release
       - run: cargo test --locked --release && cargo build --locked --release
         working-directory: desktop

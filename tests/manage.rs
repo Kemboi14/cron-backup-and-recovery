@@ -155,13 +155,14 @@ async fn from_nothing_to_a_restored_file() {
     s.ok(Method::POST, "jobs/docs/run", None).await;
     s.until(|o| o["jobs"][0]["last"]["status"] == "success").await;
     let id = s.ok(Method::GET, "repositories/main/snapshots", None).await[0]["id"].as_str().unwrap().to_string();
-    let inside = cron_backup_recovery::backup::repo_path(&src).0;
+    // Backups hold the real path; the temporary folder may be given by another name (RUNNER~1, a symlink).
+    let inside = cron_backup_recovery::backup::repo_path(&std::fs::canonicalize(&src).unwrap()).0;
     let restore = |target: String| json!({ "repository": "main", "snapshot": id, "paths": [format!("{inside}/a [1]")], "target": target });
     assert!(s.refused(Method::POST, "restore", restore(s.dir("src"))).await.contains("not empty"));
     s.refused(Method::POST, "restore", restore("relative".into())).await;
     s.ok(Method::POST, "restore", Some(restore(s.dir("out")))).await;
     let o = s.until(|o| o["restores"][0]["last"]["status"].is_string()).await;
-    assert_eq!(o["restores"][0]["last"]["status"], "success", "{o}");
+    assert_eq!(o["restores"][0]["last"]["status"], "success", "{}", o["restores"]);
     let out = files_in(&s.tmp.path().join("out"));
     assert_eq!(out.len(), 1, "only what was chosen: {out:?}");
     assert_eq!(std::fs::read_to_string(&out[0]).unwrap(), "precious");

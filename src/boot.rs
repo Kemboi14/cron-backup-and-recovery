@@ -266,6 +266,7 @@ struct Private(PathBuf);
 impl Private {
     fn create() -> Result<Private> {
         let dir = std::env::temp_dir().join(format!("cbr-{}", &crate::repo::Repo::new_snapshot_id()[..12]));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
