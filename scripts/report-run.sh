@@ -15,7 +15,8 @@ api="repos/$GITHUB_REPOSITORY/actions"
   fi
   for id in $(gh api --paginate "$api/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.conclusion == "failure") | .id'); do
     echo "--- log of job $id"
-    gh api "$api/jobs/$id/logs" | tail -n 250 | cut -c1-600 || echo "no log"
+    # curl, because gh refuses to print logs with colours.
+    curl -sSfL -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/$api/jobs/$id/logs" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | tail -n 250 | cut -c1-600 || echo "no log"
   done
 } >status.txt 2>&1 || true
 cat status.txt
