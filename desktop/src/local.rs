@@ -35,7 +35,9 @@ fn program() -> Option<PathBuf> {
     let name = if cfg!(windows) { "cbr.exe" } else { "cbr" };
     let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join(name)));
     let path = std::env::var_os("PATH").unwrap_or_default();
-    beside.into_iter().chain(std::env::split_paths(&path).map(|d| d.join(name))).find(|p| p.is_file())
+    // Menus often start programs without the folder of the user's own programs in PATH.
+    let own = std::env::var_os("HOME").filter(|_| cfg!(not(windows))).map(|h| PathBuf::from(h).join(".local/bin"));
+    beside.into_iter().chain(std::env::split_paths(&path).chain(own).map(|d| d.join(name))).find(|p| p.is_file())
 }
 
 /// The link of a cbr whose settings this user can read, with its token.
