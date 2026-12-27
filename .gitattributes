@@ -1,1 +1,6 @@
+# The same line endings everywhere: with those of Windows, Bash cannot run the scripts.
+* text=auto eol=lf
 *.z binary
+*.rgba binary
+*.ico binary
+*.png binary

@@ -1,6 +1,6 @@
 [package]
 name = "cbr-desktop"
-version = "0.12.1"
+version = "0.12.2"
 edition = "2021"
 description = "Desktop app for Cron Backup and Recovery"
 license = "Apache-2.0"

@@ -12,7 +12,7 @@ Then open *Backup and Recovery* from the menu. On Linux it asks for a name and p
 time. `SHA256SUMS` has the checksums. The programs are not signed, so Windows may warn before it
 starts the setup: *More info → Run anyway*.
 
-## Fixed in 0.12.1
+## Fixed since 0.12.0
 
 * **Linux app:** started from the menu, it now finds a cbr installed only for your user
   (`~/.local/bin`) and signs in by itself.

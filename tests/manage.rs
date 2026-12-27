@@ -120,11 +120,11 @@ async fn from_nothing_to_a_restored_file() {
     assert!(!values.to_string().contains("secret"), "{values}");
     assert_eq!(values["databases"][0]["keep"], 0);
     // settings that the form does not know stay
-    std::fs::write(&s.file, s.config().replace("[jobs.docs]\n", "[jobs.docs]\npost_command = 'true' # mine\n")).unwrap();
+    std::fs::write(&s.file, s.config().replace("[jobs.docs]\n", "[jobs.docs]\npost_command = 'exit 0' # mine\n")).unwrap();
     let mut change = job("0 3 * * *");
     change["databases"] = json!([{ "keep": 0 }]);
     s.ok(Method::PUT, "setup/jobs/docs", Some(change.clone())).await;
-    assert!(s.config().contains("post_command = 'true' # mine") && s.config().contains("database = \"shop\""), "{}", s.config());
+    assert!(s.config().contains("post_command = 'exit 0' # mine") && s.config().contains("database = \"shop\""), "{}", s.config());
     change["databases"] = json!([]);
     s.ok(Method::PUT, "setup/jobs/docs", Some(change)).await;
     assert!(!s.config().contains("shop"));

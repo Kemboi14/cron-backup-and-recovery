@@ -1,7 +1,13 @@
 name: CI
 on:
+  # Not for tags and other branches: each run costs minutes of the account.
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 env:
@@ -10,9 +16,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -24,7 +30,7 @@ jobs:
   desktop:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
       - run: cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
@@ -32,9 +38,9 @@ jobs:
   backends:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: sudo apt-get update && sudo apt-get install -y rclone openssh-server
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -45,10 +51,10 @@ jobs:
   databases:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: sudo apt-get update && sudo apt-get install -y postgresql mariadb-server redis-server sqlite3
       - run: sudo systemctl stop postgresql mariadb redis-server || true
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -59,8 +65,8 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -80,7 +86,7 @@ jobs:
           $in = Invoke-RestMethod http://127.0.0.1:8484/api/login -Method Post -Headers @{ 'X-CBR' = '1' } -ContentType application/json -Body '{"user":"ci","password":"only for this test 1"}'
           Invoke-RestMethod http://127.0.0.1:8484/api/overview -Headers @{ Authorization = "Bearer $($in.token)" }
           .\deploy\install-windows.ps1 -Uninstall
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: cbr-windows-x64
           path: |
@@ -89,9 +95,9 @@ jobs:
   machines:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: sudo apt-get update && sudo apt-get install -y libvirt-daemon-system libvirt-clients qemu-system-x86 qemu-utils
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
