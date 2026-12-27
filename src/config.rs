@@ -2,6 +2,7 @@
 
 use crate::backup::Extra;
 use crate::database::DatabaseConfig;
+use crate::hypervisor::{HypervConfig, ProxmoxConfig, VsphereConfig};
 use crate::image::{DiskConfig, MachineConfig};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -39,7 +40,11 @@ impl JobConfig {
     pub fn extras(&self) -> Vec<Extra> {
         let databases = self.databases.iter().map(|d| Extra::Database(Box::new(d.clone())));
         let disks = self.disks.iter().cloned().map(Extra::Disk);
-        databases.chain(disks).chain(self.machines.iter().cloned().map(Extra::Machine)).collect()
+        let machines = self.machines.iter().cloned().map(Extra::Machine);
+        let vsphere = self.vsphere.iter().cloned().map(Extra::Vsphere);
+        let hyperv = self.hyperv.iter().cloned().map(Extra::Hyperv);
+        let proxmox = self.proxmox.iter().cloned().map(Extra::Proxmox);
+        databases.chain(disks).chain(machines).chain(vsphere).chain(hyperv).chain(proxmox).collect()
     }
 }
 
@@ -208,6 +213,15 @@ pub struct JobConfig {
     /// Virtual machines managed by libvirt.
     #[serde(default)]
     pub machines: Vec<MachineConfig>,
+    /// Virtual machines of a VMware vCenter or ESXi host.
+    #[serde(default)]
+    pub vsphere: Vec<VsphereConfig>,
+    /// Virtual machines of the Hyper-V on this computer.
+    #[serde(default)]
+    pub hyperv: Vec<HypervConfig>,
+    /// Virtual machines and containers of the Proxmox VE node this runs on.
+    #[serde(default)]
+    pub proxmox: Vec<ProxmoxConfig>,
     /// Cron expression, e.g. "0 2 * * *" (5 fields), "0 0 2 * * *" (6 fields) or "@daily".
     pub schedule: Option<String>,
     #[serde(default)]

@@ -25,7 +25,8 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 | **Restore** | Restore a whole snapshot, or matching paths only, to the original location or anywhere else. Restores are atomic per file, keep permissions, ownership (when run as root), ACLs, extended attributes, mtimes, symlinks and names in any encoding, and skip files that are already up to date. |
 | **Emergencies** | Scheduled restore drills that really restore and check the newest backup, a recovery kit for a new computer, and `cbr ready`, which says what is still missing. See the [emergency plan](docs/EMERGENCY.md). |
 | **Verification** | `cbr check` finds missing data. `--read-data` downloads and verifies every chunk, so corruption or tampering is reported. `--repair` lets the next backup replace damaged chunks. The daemon can do this on a schedule and show the result in the dashboard. |
-| **Databases, disks, machines** | SAP HANA, PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Redis, SQLite, whole disks, and KVM virtual machines while they run. |
+| **Databases and disks** | SAP HANA, PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Redis, SQLite, and whole disks. |
+| **Virtual machines** | All or some machines of VMware vSphere/ESXi, Hyper-V, Proxmox VE and KVM, while they run and with nothing installed in them. `cbr restore-vm` creates a VMware machine again. |
 | **Job pipeline** | Pre/post hooks, job history, e-mail reports, alerts to Slack, Teams, Discord, Google Chat or any webhook, Prometheus metrics, exit codes for monitoring. |
 
 ## Install
@@ -58,7 +59,7 @@ and when. It takes effect at once.
 * **Whoever has the token can read and write files as the user that runs `cbr`.** To reach the
   dashboard from another computer, use an SSH tunnel or an HTTPS proxy. `manage = false` in `[web]`
   switches managing off again.
-* Commands around a job, disk images and virtual machines are only set in the config file.
+* Commands around a job, disk images and KVM machines are only set in the config file.
 
 ## Quick start (no config file)
 
@@ -345,7 +346,60 @@ tested with simulated calls. Do not use it for a system you depend on. Retention
 these snapshots: delete old backups in HANA, then run `cbr prune` to free the space. A `prune`
 or `check --repair` makes HANA's log backups wait until it ends.
 
-### Disks and virtual machines
+### VMware, Hyper-V and Proxmox
+
+In the dashboard: *Setup → Add job → Add virtual machines*. Or in the config file:
+
+```toml
+[jobs.vms]
+repository = "nas"
+schedule = "0 1 * * *"
+
+[[jobs.vms.vsphere]]                    # a vCenter, or a single ESXi host; from any computer
+server = "vcenter.example.com"
+user = "backup@vsphere.local"
+password = "${file:/etc/cbr/vcenter.password}"
+ca_file = "/etc/cbr/vcenter-ca.pem"     # or insecure = true in a network you trust
+machines = ["web*", "db01"]             # default: all, also ones added later
+exclude = ["*-test"]
+quiesce = true                          # default; clean file systems through VMware Tools
+
+[[jobs.vms.hyperv]]                     # cbr runs on the Hyper-V host, as administrator
+staging_dir = 'D:\cbr-export'           # with room for the largest machine
+
+[[jobs.vms.proxmox]]                    # cbr runs on the Proxmox node, as root
+machines = ["*"]                        # its machines and containers
+```
+
+* Machines keep running. Each time the disks are read in full, and only new data is uploaded.
+  There is no changed block tracking yet, so large machines take as long as the network needs.
+* If one machine fails, the others are still saved. The run ends with a warning, the folder of
+  that machine gets an `INCOMPLETE.txt`, and no old backup is deleted in that run.
+* **VMware:** `cbr` takes a snapshot called `cbr-temporary`, downloads the disks and deletes the
+  snapshot, also after an error. If `cbr` is killed, a later run deletes a snapshot older than 12
+  hours. It must reach the ESXi hosts on port 443 too, not only the vCenter. The account needs
+  the rights to create and remove snapshots and to export (vApp › Export); restoring needs vApp ›
+  Import and rights on the datastore, network and resource pool. The free ESXi licence does not
+  allow any of this. Independent disks and raw device mappings are not part of snapshots.
+* **Restore to VMware:** this makes a new machine that is switched off, and changes no other:
+
+  ```sh
+  cbr restore-vm -r nas latest --job vms                              # list
+  cbr restore-vm -r nas latest web01 --job vms --name web01-restored  # create
+  ```
+
+  `--pool`, `--datastore`, `--datacenter` and `--network` choose the place if there are several,
+  and `--server` with `--user` restores to another vCenter. Without `cbr`: restore the folder and
+  use *Deploy OVF Template* in the vSphere client.
+* **Restore to Hyper-V:** restore the folder of the machine, then
+  `Import-VM -Path (the .vmcx file) -Copy -GenerateNewId`.
+* **Restore to Proxmox:**
+  `cbr cat -r nas latest proxmox/web01/vzdump-qemu-100.vma --job vms | qmrestore - 200 --unique`
+* **How far this is tested:** VMware with VMware's own API simulator and a stand-in server,
+  Hyper-V and Proxmox only with stand-in programs. None of them has run against a real system
+  yet. Restore one machine as a test before you depend on it.
+
+### Disks and KVM machines
 
 ```toml
 [jobs.images]
@@ -373,7 +427,7 @@ freeze = true                           # clean file systems; needs the QEMU gue
   `machine.xml` names, e.g. `qemu-img convert -O qcow2 vda.img web01.qcow2`, put it at the path
   given there, and run `virsh define machine.xml`.
 * Tested with a real virtual machine and with image files. LVM snapshots and `freeze` are
-  tested only with stand-ins or not at all. VMware and Hyper-V are not supported.
+  tested only with stand-ins or not at all.
 
 ### Windows
 

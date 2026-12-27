@@ -9,6 +9,7 @@ pub mod copy;
 pub mod crypto;
 pub mod database;
 pub mod drill;
+pub mod hypervisor;
 pub mod image;
 pub mod kit;
 pub mod maintenance;
@@ -25,6 +26,7 @@ pub mod setup;
 pub mod sftp;
 pub mod storage;
 pub mod undelete;
+pub mod vsphere;
 pub mod web;
 #[cfg(windows)]
 mod windows;

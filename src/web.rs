@@ -7,7 +7,7 @@ use crate::drill::DRILL_PREFIX;
 use crate::model::{NodeKind, Tree};
 use crate::readiness;
 use crate::restore::{self, RestoreOptions};
-use crate::setup::{self, AlertForm, JobForm, StorageForm};
+use crate::setup::{self, AlertForm, GuestForm, JobForm, StorageForm};
 use crate::{notify, providers};
 use crate::repo::Repo;
 use crate::scheduler::{self, JobRun, JobRunner, Status, RESTORE_PREFIX};
@@ -114,6 +114,7 @@ pub async fn serve(
         .route("/api/setup/storage", post(add_storage))
         .route("/api/setup/storage/test", post(test_storage))
         .route("/api/setup/storage/{name}", delete(remove_storage))
+        .route("/api/setup/guests", post(guests))
         .route("/api/setup/jobs/{name}", get(job_form).post(add_job).put(change_job).delete(remove_job))
         .route("/api/setup/alerts", get(alerts).put(save_alerts))
         .route("/api/setup/alerts/test", post(test_alerts))
@@ -600,6 +601,10 @@ async fn job_form(State(st): State<AppState>, Path(name): Path<String>) -> Respo
         Some(job) => Json(setup::job_values(job)).into_response(),
         None => error(StatusCode::NOT_FOUND, format!("unknown job '{name}'")),
     }
+}
+
+async fn guests(Json(form): Json<GuestForm>) -> Response {
+    answer(setup::guests(form).await)
 }
 
 async fn add_job(State(st): State<AppState>, Path(name): Path<String>, Json(form): Json<JobForm>) -> Response {

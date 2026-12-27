@@ -464,6 +464,14 @@ async fn run_steps(
         run.warn(format!("{} items could not be read", snap.stats.errors));
     }
 
+    let problems = progress.backup.problems.lock().unwrap().clone();
+    let incomplete = problems.iter().any(|p| p.incomplete);
+    for p in problems {
+        // Already in the log since it happened.
+        run.status = Status::Warning;
+        run.messages.push(p.text);
+    }
+
     // An unmounted disk looks like an empty folder. Do not let such snapshots push the
     // good ones out of the retention window.
     let retention = if snap.stats.files == 0 && had_files_before(&repo, &snap).await? {
@@ -472,6 +480,9 @@ async fn run_steps(
              mounted? Old snapshots were kept"
                 .into(),
         );
+        None
+    } else if incomplete {
+        run.warn("old snapshots were kept, because this one is not complete".into());
         None
     } else {
         job.retention.as_ref()

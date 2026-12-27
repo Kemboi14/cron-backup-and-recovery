@@ -9,7 +9,9 @@ use cron_backup_recovery::repo::Repo;
 use cron_backup_recovery::restore::{restore, RestoreOptions};
 use cron_backup_recovery::scheduler::{self, Status};
 use cron_backup_recovery::drill::{self, DrillOptions};
+use cron_backup_recovery::hypervisor;
 use cron_backup_recovery::readiness::{self, Level};
+use cron_backup_recovery::vsphere::{Client, Login, Place, Upload};
 use cron_backup_recovery::{copy, kit, maintenance, open_repo, storage};
 use futures::StreamExt;
 use humansize::{format_size, BINARY};
@@ -142,6 +144,47 @@ enum Command {
         /// With `latest`: only backups of this computer, if several share the repository
         #[arg(long)]
         host: Option<String>,
+    },
+    /// Create a new VMware virtual machine from a backup. It stays switched off, and no
+    /// existing machine is changed
+    RestoreVm {
+        #[command(flatten)]
+        repo: RepoArg,
+        /// Snapshot id (prefix) or `latest`
+        snapshot: String,
+        /// Name of the machine in the backup. Leave it out to list them
+        machine: Option<String>,
+        /// Name of the new machine [default: the old name]
+        #[arg(long)]
+        name: Option<String>,
+        /// With `latest`: pick the latest snapshot of this job
+        #[arg(long)]
+        job: Option<String>,
+        /// With `latest`: only backups of this computer, if several share the repository
+        #[arg(long)]
+        host: Option<String>,
+        /// Restore to this vCenter or ESXi host [default: the one it came from]
+        #[arg(long)]
+        server: Option<String>,
+        /// Account on that server. The password is asked for, or taken from CBR_VSPHERE_PASSWORD
+        #[arg(long)]
+        user: Option<String>,
+        /// Certificate (PEM) that signed the one of the server
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+        /// Accept any certificate; only in a network you trust
+        #[arg(long)]
+        insecure: bool,
+        #[arg(long)]
+        datacenter: Option<String>,
+        #[arg(long)]
+        datastore: Option<String>,
+        /// Cluster or host to run on, or CLUSTER/POOL for a resource pool
+        #[arg(long)]
+        pool: Option<String>,
+        /// Network for adapters whose own network does not exist there
+        #[arg(long)]
+        network: Option<String>,
     },
     /// Show what changed between two snapshots
     Diff {
@@ -390,6 +433,9 @@ fn validate_config(config: &Config) -> i32 {
     }
     for (name, job) in &config.jobs {
         // Sources, schedules and patterns were checked while loading.
+        for v in &job.vsphere {
+            check(format!("{} of job '{name}'", v.label()), cron_backup_recovery::config::expand_env(&v.password).map(|_| ()));
+        }
         let url = job.webhook_url.as_ref().or(config.general.webhook_url.as_ref());
         let res = url.map(|u| cron_backup_recovery::config::expand_env(u).map(|_| ()));
         check(format!("job '{name}'"), res.unwrap_or(Ok(())));
@@ -482,7 +528,8 @@ fn start(cli: Cli) -> Result<i32> {
         clap_complete::generate(shell, &mut <Cli as clap::CommandFactory>::command(), "cbr", &mut std::io::stdout());
         return Ok(0);
     }
-    let config = load_config(cli.config.as_ref())?;
+    // `setup` makes the config file if there is none.
+    let config = if matches!(cli.command, Command::Setup) { Config::default() } else { load_config(cli.config.as_ref())? };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(real_main(cli, config))
 }
@@ -791,6 +838,83 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                 out.write_all(&data?).await?;
             }
             out.flush().await?;
+        }
+
+        Command::RestoreVm { repo, snapshot, machine, name, job, host, server, user, ca_file, insecure, datacenter, datastore, pool, network } => {
+            let r = Arc::new(open_repo(&config, &repo.repo, true).await?);
+            let snap = r.find_snapshot_of(&snapshot, job.as_deref(), host.as_deref()).await?;
+            let tree = r.load_tree(&snap.id).await?;
+            let saved = hypervisor::saved_machines(tree.nodes.iter().map(|n| n.path.as_str()));
+            let title = |dir: &str| dir.splitn(3, '/').nth(2).unwrap_or(dir).to_string();
+            let Some(machine) = machine else {
+                println!("VMware machines in snapshot {} of {}:", snap.short_id(), local(snap.time));
+                for (dir, complete) in &saved {
+                    println!("  {}{}", title(dir), if *complete { "" } else { "  (INCOMPLETE: use an older snapshot)" });
+                }
+                return Ok(0);
+            };
+            let found: Vec<_> = saved.iter().filter(|(dir, _)| *dir == machine || title(dir) == machine).collect();
+            let (dir, complete) = match found.as_slice() {
+                [one] => *one,
+                [] => bail!("snapshot {} has no VMware machine '{machine}'; leave the name out to list them", snap.short_id()),
+                many => bail!("several servers have it. Name one: {}", many.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join(", ")),
+            };
+            if !complete {
+                bail!("the backup of {machine} in snapshot {} is not complete; use an older one", snap.short_id());
+            }
+            let known = config.jobs.values().flat_map(|j| &j.vsphere).find(|v| match &server {
+                Some(s) => v.server == *s,
+                None => dir.starts_with(&format!("{}/", v.repo_path())),
+            });
+            let mut login = match (known, &server) {
+                (Some(v), _) => v.login(),
+                (None, Some(s)) => Login { server: s.clone(), ..Default::default() },
+                (None, None) => bail!("the server this machine came from is not in the config; use --server and --user"),
+            };
+            if known.is_none() && user.is_none() {
+                bail!("--user is needed for {}", login.server);
+            }
+            if let Some(user) = user {
+                login.user = user;
+                login.password = "${CBR_VSPHERE_PASSWORD}".into();
+                if std::env::var_os("CBR_VSPHERE_PASSWORD").is_none() {
+                    if !std::io::stdin().is_terminal() {
+                        bail!("set CBR_VSPHERE_PASSWORD to the password of {}", login.user);
+                    }
+                    std::env::set_var("CBR_VSPHERE_PASSWORD", rpassword::prompt_password(format!("Password of {}: ", login.user))?);
+                }
+            }
+            login.ca_file = ca_file.or(login.ca_file);
+            login.insecure |= insecure;
+
+            let mut ovf = None;
+            let mut disks = Vec::new();
+            for n in tree.nodes.iter().filter(|n| n.kind == NodeKind::File) {
+                let Some(file) = n.path.strip_prefix(&format!("{dir}/")) else { continue };
+                if file == "machine.ovf" {
+                    let mut text = Vec::new();
+                    for id in &n.chunks {
+                        text.extend(r.get_chunk(id).await?);
+                    }
+                    ovf = Some(String::from_utf8(text)?);
+                } else {
+                    let repo = r.clone();
+                    let chunks = futures::stream::iter(n.chunks.clone()).map(move |id| {
+                        let repo = repo.clone();
+                        async move { repo.get_chunk(&id).await.map_err(|e| std::io::Error::other(format!("{e:#}"))) }
+                    });
+                    disks.push(Upload { name: file.into(), size: n.size, body: reqwest::Body::wrap_stream(chunks.buffered(4)) });
+                }
+            }
+            let ovf = ovf.context("this backup has no machine.ovf. Restore the .vmdk files and create the machine by hand")?;
+            let name = name.unwrap_or_else(|| title(dir));
+            let client = Arc::new(Client::login(&login).await?);
+            let place = Place { datacenter, datastore, pool, network };
+            let result = client.deploy(&ovf, &name, &place, disks).await;
+            client.logout().await;
+            result?;
+            println!("created virtual machine '{name}' on {}. It is switched off.", login.server);
+            println!("If the old machine still runs, do not start this one in the same network: both have the same address.");
         }
 
         Command::Diff { repo, from, to } => {

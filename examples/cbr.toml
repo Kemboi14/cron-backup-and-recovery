@@ -165,3 +165,14 @@ keep_monthly = 6
 # database = "HDB"
 # user_key = "CBRBACKUP"          # made with hdbuserstore
 # staging_dir = "/hana/backup/cbr"
+
+# Virtual machines of a vCenter or ESXi host, without anything installed in them.
+# Hyper-V and Proxmox work too: see the README.
+# [jobs.vms]
+# repository = "nas"
+# schedule = "0 1 * * *"
+# [[jobs.vms.vsphere]]
+# server = "vcenter.example.com"
+# user = "backup@vsphere.local"
+# password = "${VCENTER_PASSWORD}"
+# machines = ["*"]

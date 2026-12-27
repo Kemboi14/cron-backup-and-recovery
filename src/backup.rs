@@ -7,6 +7,7 @@
 
 use crate::crypto::Keys;
 use crate::database::{self, DatabaseConfig};
+use crate::hypervisor::{HypervConfig, ProxmoxConfig, VsphereConfig};
 use crate::image::{DiskConfig, MachineConfig};
 use crate::meta::{encode_name, read_xattrs};
 use crate::model::{Node, NodeKind, Snapshot, SnapshotStats, Tree};
@@ -46,6 +47,9 @@ pub enum Extra {
     Database(Box<DatabaseConfig>),
     Disk(DiskConfig),
     Machine(MachineConfig),
+    Vsphere(VsphereConfig),
+    Hyperv(HypervConfig),
+    Proxmox(ProxmoxConfig),
     /// Read a file or pipe once, from start to end.
     Stream { path: String, from: PathBuf },
 }
@@ -57,6 +61,9 @@ impl Extra {
             Extra::Database(d) => d.label(),
             Extra::Disk(d) => d.label(),
             Extra::Machine(m) => m.label(),
+            Extra::Vsphere(v) => v.label(),
+            Extra::Hyperv(v) => v.label(),
+            Extra::Proxmox(v) => v.label(),
             Extra::Stream { from, .. } => from.display().to_string(),
         }
     }
@@ -67,6 +74,9 @@ impl Extra {
             Extra::Database(d) => d.repo_path(),
             Extra::Disk(d) => d.repo_path(),
             Extra::Machine(m) => m.repo_path(),
+            Extra::Vsphere(v) => v.repo_path(),
+            Extra::Hyperv(v) => v.repo_path(),
+            Extra::Proxmox(v) => v.repo_path(),
             Extra::Stream { path, .. } => path.clone(),
         }
     }
@@ -76,15 +86,22 @@ impl Extra {
             Extra::Database(d) => d.validate(),
             Extra::Disk(d) => d.validate(),
             Extra::Machine(m) => m.validate(),
+            Extra::Vsphere(v) => v.validate(),
+            Extra::Hyperv(v) => v.validate(),
+            Extra::Proxmox(v) => v.validate(),
             Extra::Stream { .. } => Ok(()),
         }
     }
 
-    fn dump(&self, store: database::Store<'_>) -> Result<()> {
+    /// `report` takes problems that do not stop the backup.
+    fn dump(&self, store: database::Store<'_>, report: Report<'_>) -> Result<()> {
         match self {
             Extra::Database(d) => database::dump(d, store),
             Extra::Disk(d) => d.dump(store),
             Extra::Machine(m) => m.dump(store),
+            Extra::Vsphere(v) => v.dump(store, report),
+            Extra::Hyperv(v) => v.dump(store, report),
+            Extra::Proxmox(v) => v.dump(store, report),
             Extra::Stream { path, from } => {
                 let mut file = std::fs::File::open(from).with_context(|| format!("opening {}", from.display()))?;
                 store(path, &mut file).map(|_| ())
@@ -93,6 +110,17 @@ impl Extra {
     }
 }
 
+/// Something that went wrong without stopping the backup.
+#[derive(Debug, Clone)]
+pub struct Problem {
+    pub text: String,
+    /// Something is missing in the snapshot. Older ones must not be deleted in its favour.
+    pub incomplete: bool,
+}
+
+/// Fails when the backup was stopped.
+pub type Report<'a> = &'a mut dyn FnMut(Problem) -> Result<()>;
+
 /// Live counters of a running backup.
 #[derive(Debug, Default)]
 pub struct Progress {
@@ -100,6 +128,7 @@ pub struct Progress {
     /// Logical size of the files handled so far.
     pub bytes: AtomicU64,
     pub uploaded_bytes: AtomicU64,
+    pub problems: Mutex<Vec<Problem>>,
 }
 
 enum Msg {
@@ -113,6 +142,7 @@ enum Msg {
         unchanged: bool,
     },
     Error(String),
+    Problem(Problem),
 }
 
 pub fn build_globset(patterns: &[String]) -> Result<GlobSet> {
@@ -263,7 +293,9 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
     let progress = opts.progress.clone().unwrap_or_default();
     let mut stats = SnapshotStats::default();
     let mut nodes = Vec::new();
+    progress.problems.lock().unwrap().clear();
     let mut uploads = FuturesUnordered::new();
+    let received: Result<()> = async {
     loop {
         tokio::select! {
             Some(res) = uploads.next(), if !uploads.is_empty() => res?,
@@ -294,13 +326,24 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
                     warn!("{e}");
                     stats.errors += 1;
                 }
+                Some(Msg::Problem(p)) => {
+                    warn!("{}", p.text);
+                    progress.problems.lock().unwrap().push(p);
+                }
             }
         }
     }
     while let Some(res) = uploads.next().await {
         res?;
     }
-    producer.await.context("scanner thread panicked")??;
+    Ok(())
+    }
+    .await;
+    // Also after an error: it may have to delete a snapshot of a virtual machine.
+    drop(rx);
+    let produced = producer.await.context("scanner thread panicked")?;
+    received?;
+    produced?;
 
     nodes.sort_by(|a, b| a.path.cmp(&b.path));
     stats.duration_secs = started.elapsed().as_secs_f64();
@@ -406,7 +449,7 @@ fn dump_extras(extras: &[Extra], shared: &Shared) -> Result<HashSet<String>> {
                 unchanged: false,
             })?;
             Ok(size)
-        })?;
+        }, &mut |problem| shared.send(Msg::Problem(problem)))?;
     }
     Ok(paths)
 }

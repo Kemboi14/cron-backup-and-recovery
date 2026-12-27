@@ -345,6 +345,8 @@ pub struct JobForm {
     #[serde(default)]
     databases: Vec<DatabaseForm>,
     #[serde(default)]
+    guests: Vec<GuestForm>,
+    #[serde(default)]
     exclude: Vec<String>,
     schedule: Option<String>,
     drill_schedule: Option<String>,
@@ -403,16 +405,102 @@ impl DatabaseForm {
     }
 }
 
+/// Virtual machines of one hypervisor.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct GuestForm {
+    /// Keep this entry of the config as it is.
+    keep: Option<usize>,
+    /// "vsphere", "hyperv" or "proxmox"
+    #[serde(rename = "type")]
+    kind: String,
+    server: Option<String>,
+    user: Option<String>,
+    password: Option<String>,
+    insecure: bool,
+    staging_dir: Option<String>,
+    /// Empty: all.
+    machines: Vec<String>,
+}
+
+const HYPERVISORS: [&str; 3] = ["vsphere", "hyperv", "proxmox"];
+
+impl GuestForm {
+    fn text<'a>(&self, v: &'a Option<String>, what: &str) -> Result<&'a str> {
+        let v = filled(v).with_context(|| format!("enter the {what}"))?;
+        if v.contains("${") {
+            bail!("'{v}' is not possible as {what}");
+        }
+        Ok(v)
+    }
+
+    fn table(&self, file: &Path, job: &str) -> Result<Table> {
+        let mut t = Table::new();
+        match self.kind.as_str() {
+            "vsphere" => {
+                let server = self.text(&self.server, "server")?;
+                set(&mut t, "server", Some(server));
+                set(&mut t, "user", Some(self.text(&self.user, "user")?));
+                let password = self.password.as_deref().filter(|p| !p.is_empty()).context("enter the password of the server")?;
+                set(&mut t, "password", Some(reference(&save_secret(file, &format!("{job}.{server}.vsphere-password"), password)?)?));
+                set(&mut t, "insecure", self.insecure.then_some(true));
+            }
+            "hyperv" => set(&mut t, "staging_dir", Some(self.text(&self.staging_dir, "folder for exports")?)),
+            "proxmox" => {}
+            other => bail!("unknown kind of virtual machines '{other}'"),
+        }
+        set(&mut t, "machines", texts(&self.machines));
+        Ok(t)
+    }
+}
+
+/// The machines to choose from.
+pub async fn guests(form: GuestForm) -> Result<Value> {
+    let list = match form.kind.as_str() {
+        "vsphere" => {
+            let login = crate::vsphere::Login {
+                server: form.text(&form.server, "server")?.into(),
+                user: form.text(&form.user, "user")?.into(),
+                password: form.password.clone().filter(|p| !p.is_empty()).context("enter the password of the server")?,
+                ca_file: None,
+                insecure: form.insecure,
+                ..Default::default()
+            };
+            crate::hypervisor::vsphere_guests(&login.literal()).await?
+        }
+        "hyperv" => tokio::task::spawn_blocking(crate::hypervisor::hyperv_guests).await??,
+        "proxmox" => tokio::task::spawn_blocking(crate::hypervisor::proxmox_guests).await??,
+        other => bail!("unknown kind of virtual machines '{other}'"),
+    };
+    Ok(list.iter().map(|g| json!({ "name": g.name, "running": g.running, "size": g.size })).collect())
+}
+
 /// What the form needs to change a job. Without secrets.
 pub fn job_values(job: &JobConfig) -> Value {
     let databases: Vec<Value> = job.databases.iter().enumerate().map(|(i, d)| json!({ "keep": i, "label": d.label() })).collect();
+    let named = |kind: &str, labels: Vec<String>| -> Vec<Value> { labels.into_iter().enumerate().map(|(i, l)| json!({ "type": kind, "keep": i, "label": l })).collect() };
+    let guests = [
+        named("vsphere", job.vsphere.iter().map(|v| v.label()).collect()),
+        named("hyperv", job.hyperv.iter().map(|v| v.label()).collect()),
+        named("proxmox", job.proxmox.iter().map(|v| v.label()).collect()),
+    ]
+    .concat();
     json!({
         "repository": job.repository, "copy_to": job.copy_to,
-        "sources": job.sources, "databases": databases, "exclude": job.exclude,
+        "sources": job.sources, "databases": databases, "guests": guests, "exclude": job.exclude,
         "schedule": job.schedule, "drill_schedule": job.drill_schedule,
         "retention": job.retention.clone().unwrap_or_default(), "catch_up": job.catch_up,
         "others": job.disks.len() + job.machines.len(),
     })
+}
+
+/// Remove a list of tables, in either way of writing it.
+fn take_tables(t: &mut Table, key: &str) -> Vec<Table> {
+    match t.remove(key) {
+        Some(Item::ArrayOfTables(a)) => a.into_iter().collect(),
+        Some(Item::Value(toml_edit::Value::Array(a))) => a.iter().filter_map(|v| v.as_inline_table().cloned().map(|i| i.into_table())).collect(),
+        _ => Vec::new(),
+    }
 }
 
 pub async fn save_job(runner: &JobRunner, name: &str, form: JobForm, new: bool) -> Result<()> {
@@ -437,11 +525,7 @@ pub async fn save_job(runner: &JobRunner, name: &str, form: JobForm, new: bool) 
         set(t, "schedule", filled(&form.schedule));
         set(t, "drill_schedule", filled(&form.drill_schedule));
         set(t, "catch_up", form.catch_up.then_some(true));
-        let old = match t.remove("databases") {
-            Some(Item::ArrayOfTables(a)) => a.into_iter().collect(),
-            Some(Item::Value(toml_edit::Value::Array(a))) => a.iter().filter_map(|v| v.as_inline_table().cloned().map(|i| i.into_table())).collect(),
-            _ => Vec::new(),
-        };
+        let old = take_tables(t, "databases");
         let mut databases = ArrayOfTables::new();
         for d in &form.databases {
             databases.push(match d.keep {
@@ -451,6 +535,22 @@ pub async fn save_job(runner: &JobRunner, name: &str, form: JobForm, new: bool) 
         }
         if !databases.is_empty() {
             t.insert("databases", Item::ArrayOfTables(databases));
+        }
+        if let Some(g) = form.guests.iter().find(|g| !HYPERVISORS.contains(&g.kind.as_str())) {
+            bail!("unknown kind of virtual machines '{}'", g.kind);
+        }
+        for kind in HYPERVISORS {
+            let old = take_tables(t, kind);
+            let mut new = ArrayOfTables::new();
+            for g in form.guests.iter().filter(|g| g.kind == kind) {
+                new.push(match g.keep {
+                    Some(i) => old.get(i).cloned().context("the virtual machines of this job have changed; open the form again")?,
+                    None => g.table(&file, name)?,
+                });
+            }
+            if !new.is_empty() {
+                t.insert(kind, Item::ArrayOfTables(new));
+            }
         }
         let r = &form.retention;
         if r.is_empty() {

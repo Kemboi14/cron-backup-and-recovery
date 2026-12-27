@@ -130,6 +130,27 @@ async fn from_nothing_to_a_restored_file() {
     assert!(!s.config().contains("shop"));
     assert!(s.call(Method::DELETE, "setup/storage/main", None).await.1["error"].as_str().unwrap().contains("docs"));
 
+    // virtual machines
+    let mut vms = job("@daily");
+    vms["databases"] = json!([]);
+    vms["guests"] = json!([{ "type": "vsphere", "server": "127.0.0.1:1", "user": "me", "password": "vm-secret", "machines": ["web01"] }, { "type": "proxmox" }]);
+    s.ok(Method::PUT, "setup/jobs/docs", Some(vms.clone())).await;
+    assert!(!s.config().contains("vm-secret") && s.config().contains("[[jobs.docs.proxmox]]"), "{}", s.config());
+    let values = s.ok(Method::GET, "setup/jobs/docs", None).await;
+    assert!(values["guests"][0]["label"].as_str().unwrap().contains("web01") && !values.to_string().contains("secret"), "{values}");
+    vms["guests"] = json!([{ "type": "vsphere", "keep": 0 }]);
+    s.ok(Method::PUT, "setup/jobs/docs", Some(vms.clone())).await;
+    assert!(s.config().contains("web01") && !s.config().contains("proxmox"), "{}", s.config());
+    for bad in [json!({ "type": "vsphere", "server": "https://x/y", "user": "u", "password": "p" }), json!({ "type": "vsphere", "server": "x" }), json!({ "type": "hyperv", "staging_dir": "rel" }), json!({ "type": "other" })] {
+        vms["guests"] = json!([bad]);
+        s.refused(Method::PUT, "setup/jobs/docs", vms.clone()).await;
+    }
+    let ask = json!({ "type": "vsphere", "server": "127.0.0.1:1", "user": "me", "password": "${file:/etc/passwd}" });
+    let e = s.refused(Method::POST, "setup/guests", ask).await;
+    assert!(e.contains("cannot reach") && !e.contains("root:"), "{e}");
+    vms["guests"] = json!([]);
+    s.ok(Method::PUT, "setup/jobs/docs", Some(vms)).await;
+
     // backup, restore, download
     s.ok(Method::POST, "jobs/docs/run", None).await;
     s.until(|o| o["jobs"][0]["last"]["status"] == "success").await;

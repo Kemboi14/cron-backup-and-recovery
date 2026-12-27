@@ -353,11 +353,68 @@ function databaseRow(remove) {
   return el;
 }
 
+const HYPERVISORS = {
+  vsphere: ["VMware vSphere or ESXi", ["server", "user", "password", "insecure"], "Machines keep running. cbr takes a snapshot, copies the disks and deletes the snapshot again. The account needs the rights to do that; free ESXi licences do not allow it."],
+  hyperv: ["Microsoft Hyper-V", ["staging_dir"], "cbr must run on the Hyper-V host itself, as administrator. Each machine is exported to this folder first and deleted from it afterwards."],
+  proxmox: ["Proxmox VE", [], "cbr must run on the Proxmox node itself, as root. It reads the machines and containers of that node."],
+};
+
+/** One hypervisor, with all of its machines or some. */
+function guestRow(remove) {
+  const kind = select(Object.entries(HYPERVISORS).map(([k, [name]]) => [k, name]), "vsphere");
+  const input = { server: text("", { placeholder: "vcenter.example.com" }), user: text("", { placeholder: "backup@vsphere.local" }), password: secret(),
+    staging_dir: text("", { placeholder: "D:\\cbr-export" }) };
+  const insecure = tick("Accept any certificate", false, "Needed when the server has the certificate it was installed with. Only in a network you trust: someone in between could read the password. Safer: set ca_file in the config file.");
+  const boxes = { server: field("Server", input.server), user: field("User", input.user), password: field("Password", input.password), insecure, staging_dir: field("Folder for exports", input.staging_dir, "With room for the largest machine.") };
+  const help = h("p", { className: "help" });
+  const every = tick("All machines, also ones added later", true, null, () => { some.hidden = every.box.checked; });
+  const list = h("div", { className: "machines" }, h("p", { className: "help" }, "List the machines to choose from them."));
+  const picked = new Set();
+  const connection = () => {
+    const out = { type: kind.value };
+    for (const k of HYPERVISORS[kind.value][1]) {
+      if (k === "insecure") out[k] = insecure.box.checked;
+      else out[k] = k === "password" ? input[k].value : input[k].value.trim();
+    }
+    return out;
+  };
+  const load = h("button", { type: "button", onclick: async () => {
+    load.disabled = true;
+    list.replaceChildren(h("p", { className: "help" }, "Asking for the machines…"));
+    try {
+      const found = await send("POST", "guests", connection());
+      list.replaceChildren(...found.map((g) => tick(g.name, picked.has(g.name), `${g.running ? "Running" : "Off"}${g.size ? `, ${bytes(g.size)}` : ""}`,
+        (e) => { if (e.target.checked) picked.add(g.name); else picked.delete(g.name); })));
+      if (!found.length) list.replaceChildren(h("p", { className: "help" }, "There are no machines that this account can see."));
+    } catch (e) {
+      list.replaceChildren(h("p", { className: "error" }, e.message));
+    }
+    load.disabled = false;
+  } }, "List machines");
+  const some = h("div", { className: "stack" }, h("div", { className: "row" }, load), list);
+  some.hidden = true;
+  const show = () => {
+    const [, fields, about] = HYPERVISORS[kind.value];
+    for (const k in boxes) boxes[k].hidden = !fields.includes(k);
+    help.textContent = about;
+    picked.clear();
+    list.replaceChildren(h("p", { className: "help" }, "List the machines to choose from them."));
+  };
+  kind.addEventListener("change", show);
+  show();
+  const el = h("div", { className: "db guests" }, field("Where they run", kind), help, Object.values(boxes), every, some, h("button", { type: "button", onclick: () => remove(el) }, "Remove"));
+  el.value = () => {
+    if (!every.box.checked && !picked.size) throw new Error("Choose at least one virtual machine, or all.");
+    return { ...connection(), machines: every.box.checked ? [] : [...picked] };
+  };
+  return el;
+}
+
 async function jobForm(existing) {
   const repos = overview.repositories.map((r) => r.name);
   if (!repos.length) return [empty("Add storage first", "A job needs a place for its backups.")];
   const job = existing ? await api("setup/jobs/" + part(existing)) : {
-    repository: repos[0], copy_to: [], sources: [], databases: [], exclude: [], schedule: "0 2 * * *", drill_schedule: "0 14 1 * *",
+    repository: repos[0], copy_to: [], sources: [], databases: [], guests: [], exclude: [], schedule: "0 2 * * *", drill_schedule: "0 14 1 * *",
     retention: { keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, catch_up: true, others: 0 };
   const name = text(existing || "", { placeholder: "documents", autofocus: !existing });
 
@@ -376,6 +433,12 @@ async function jobForm(existing) {
     const row = h("div", { className: "row kept" }, h("b", {}, d.label), h("button", { type: "button", onclick: () => row.remove() }, "Remove"));
     row.value = () => ({ keep: d.keep });
     databases.append(row);
+  }
+  const guests = h("div", { className: "stack" });
+  for (const g of job.guests) {
+    const row = h("div", { className: "row kept" }, h("b", {}, g.label), h("button", { type: "button", onclick: () => row.remove() }, "Remove"));
+    row.value = () => ({ type: g.type, keep: g.keep });
+    guests.append(row);
   }
   const exclude = h("textarea", { rows: 3, value: job.exclude.join("\n"), spellcheck: false, placeholder: "**/node_modules\n**/*.tmp" });
 
@@ -400,9 +463,9 @@ async function jobForm(existing) {
     const out = {
       repository: main.value, copy_to: [...picked].filter((r) => r !== main.value && repos.includes(r)),
       sources: [...folders.children].map((r) => r.box.value.trim()).filter(Boolean),
-      databases: [...databases.children].map((r) => r.value()), exclude: exclude.value.split("\n").map((s) => s.trim()).filter(Boolean),
+      databases: [...databases.children].map((r) => r.value()), guests: [...guests.children].map((r) => r.value()), exclude: exclude.value.split("\n").map((s) => s.trim()).filter(Boolean),
       schedule: schedule.value(), drill_schedule: drill.value(), retention, catch_up: catchUp.box.checked };
-    if (!out.sources.length && !out.databases.length && !job.others) throw new Error("Choose a folder or a database to back up.");
+    if (!out.sources.length && !out.databases.length && !out.guests.length && !job.others) throw new Error("Choose a folder, a database or virtual machines to back up.");
     return out;
   };
   const save = (f, run) => f.busy("Saving…", async () => {
@@ -420,8 +483,10 @@ async function jobForm(existing) {
     group("What to back up", null, h("h4", {}, "Folders"), folders, h("button", { type: "button", onclick: () => addFolder() }, "Add folder"),
       h("h4", {}, "Databases"), h("p", { className: "help" }, "Copying the files of a running database gives a broken backup. Add it here instead. Its backup tool, such as pg_dump, must be installed on this computer."),
       databases, h("button", { type: "button", onclick: () => databases.append(databaseRow(removeRow)) }, "Add database"),
+      h("h4", {}, "Virtual machines"), h("p", { className: "help" }, "Whole machines from VMware, Hyper-V or Proxmox, without installing anything in them."),
+      guests, h("button", { type: "button", onclick: () => guests.append(guestRow(removeRow)) }, "Add virtual machines"),
       h("details", { open: job.exclude.length > 0 }, h("summary", {}, "Leave something out"), field("Patterns, one per line", exclude, "** stands for any folders, * for part of a name.")),
-      job.others > 0 && h("p", { className: "help" }, `This job also has ${plural(job.others, "disk image or virtual machine", "disk images or virtual machines")}. Change those in the config file.`)),
+      job.others > 0 && h("p", { className: "help" }, `This job also has ${plural(job.others, "disk image or KVM machine", "disk images or KVM machines")}. Change those in the config file.`)),
     group("Where to", null, field("Main storage", main), repos.length > 1 ? h("fieldset", {}, h("legend", {}, "Also copy to"), copies)
       : h("p", { className: "help" }, "Add a second storage to keep a copy somewhere else. One of them should be away from this computer.")),
     group("When", null, schedule, drill, h("p", { className: "help" }, "The test restores the newest backup to a scratch folder, checks every file, and deletes it again."), catchUp),

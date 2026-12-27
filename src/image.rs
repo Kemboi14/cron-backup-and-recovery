@@ -36,7 +36,7 @@ pub struct MachineConfig {
     pub freeze: bool,
 }
 
-fn safe_name(name: &str) -> String {
+pub(crate) fn safe_name(name: &str) -> String {
     let safe: String = name.chars().map(|c| if c.is_alphanumeric() || "._- ".contains(c) { c } else { '_' }).collect();
     if safe.trim_matches(['.', ' ']).is_empty() { "_".into() } else { safe }
 }
