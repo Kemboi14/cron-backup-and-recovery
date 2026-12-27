@@ -911,7 +911,7 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
     let mut handles = Vec::new();
     if let Some(addr) = web {
         let token = web_token(&config)?;
-        let listener = crate::web::bind(&addr, token.is_some()).await?;
+        let listener = crate::web::bind(&addr, token.is_some() || !crate::users::load(&config)?.is_empty()).await?;
         let (runner, stop) = (runner.clone(), stop_rx.clone());
         handles.push(tokio::spawn(async move {
             if let Err(e) = crate::web::serve(listener, runner, token, stop).await {

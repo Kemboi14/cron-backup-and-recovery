@@ -24,7 +24,7 @@ static EDITING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ---- files ---------------------------------------------------------------
 
-fn private_file(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn private_file(path: &Path, data: &[u8]) -> Result<()> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -202,6 +202,12 @@ pub struct StorageForm {
     locked: bool,
     /// Password of the backups. Empty = make one.
     password: Option<String>,
+}
+
+impl StorageForm {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 #[derive(Serialize)]

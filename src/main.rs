@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use clap::{Args, Parser, Subcommand};
+use cron_backup_recovery::users::{self, Role};
+use cron_backup_recovery::audit;
 use cron_backup_recovery::backint::{self, BackintArgs};
 use cron_backup_recovery::backup::{backup, BackupOptions};
 use cron_backup_recovery::config::{Config, Retention};
@@ -59,6 +61,30 @@ struct SnapshotArgs {
     /// With `latest`: only backups of this computer, if several share the repository
     #[arg(long)]
     host: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum UserCommand {
+    /// List them
+    List,
+    /// Add someone. The password is asked for, or read from the input
+    Add {
+        name: String,
+        #[arg(long, value_enum, default_value = "viewer")]
+        role: Role,
+    },
+    /// Change what someone may do
+    Role {
+        name: String,
+        #[arg(value_enum)]
+        role: Role,
+    },
+    /// Set a new password, which also signs this person out everywhere
+    Password { name: String },
+    /// Switch two-step sign-in off for someone who lost the phone and the spare codes
+    ResetTwoStep { name: String },
+    /// Delete someone
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -280,6 +306,20 @@ enum Command {
         from: String,
         to: String,
     },
+    /// People who may sign in to the dashboard, each with a role
+    #[command(subcommand)]
+    User(UserCommand),
+    /// Show who signed in to the dashboard and what they changed, newest first
+    Audit {
+        /// Number of lines
+        #[arg(short, long, default_value_t = 50)]
+        number: usize,
+        /// Check that no line was changed or removed
+        #[arg(long)]
+        verify: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Clear a ransomware alarm: the files of this backup are fine. Older backups were kept because
     /// of it, and retention may delete them again
     Trust {
@@ -484,6 +524,20 @@ fn bytes(n: u64) -> String {
 
 fn local(t: DateTime<Utc>) -> String {
     t.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// For a person: asked for twice, or one line of the input in a script.
+fn new_user_password(name: &str) -> Result<String> {
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    let a = rpassword::prompt_password(format!("New password for {name}: "))?;
+    if a != rpassword::prompt_password("Repeat password: ")? {
+        bail!("passwords do not match");
+    }
+    Ok(a)
 }
 
 fn ask_new_password(name: &str) -> Result<String> {
@@ -1152,6 +1206,68 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                 println!("{l}");
             }
             println!("{} changes between {} and {}", lines.len(), a.short_id(), b.short_id());
+        }
+
+        Command::User(what) => {
+            let (action, target) = match what {
+                UserCommand::List => {
+                    let all = users::load(&config)?;
+                    if all.is_empty() {
+                        println!("nobody yet; add someone with `cbr user add NAME --role admin`");
+                        return Ok(0);
+                    }
+                    println!("{:<24} {:<10} {:<9} LAST SIGN-IN", "NAME", "ROLE", "TWO-STEP");
+                    for (name, u) in &all {
+                        println!("{name:<24} {:<10} {:<9} {}", u.role.to_string(), if u.has_two_step() { "on" } else { "off" }, u.last_seen.map_or("never".into(), local));
+                    }
+                    return Ok(0);
+                }
+                UserCommand::Add { name, role } => {
+                    users::add(&config, &name, role, &new_user_password(&name)?)?;
+                    println!("{name} can sign in to the dashboard as {role}");
+                    ("add a user", format!("{name} as {role}"))
+                }
+                UserCommand::Role { name, role } => {
+                    users::set_role(&config, &name, role)?;
+                    println!("{name} is now {role}");
+                    ("change a user", format!("{name}: role {role}"))
+                }
+                UserCommand::Password { name } => {
+                    users::set_password(&config, &name, &new_user_password(&name)?)?;
+                    println!("the password of {name} is changed");
+                    ("change a user", format!("{name}: new password"))
+                }
+                UserCommand::ResetTwoStep { name } => {
+                    users::disable_two_step(&config, &name)?;
+                    println!("{name} signs in with the password only, until two-step sign-in is set up again");
+                    ("change a user", format!("{name}: two-step sign-in off"))
+                }
+                UserCommand::Remove { name } => {
+                    users::remove(&config, &name)?;
+                    println!("{name} is deleted");
+                    ("delete a user", name)
+                }
+            };
+            let who = ["SUDO_USER", "USER", "USERNAME"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()));
+            audit::note(&config, audit::Entry::new(&who.unwrap_or_else(|| "unknown".into()), "command line", action, &target, true));
+        }
+
+        Command::Audit { number, verify, json } => {
+            if verify {
+                let (count, last) = audit::verify(&config)?;
+                println!("{count} lines, none changed or missing between them. Checksum of the last line: {last}");
+                println!("Lines cut off at the end only show if you compare the number and checksum with an earlier copy.");
+                return Ok(0);
+            }
+            let entries = audit::read(&config, number)?;
+            quiet_broken_pipe();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+                return Ok(0);
+            }
+            for e in &entries {
+                println!("{:<20} {:<18} {:<16} {}{}{}", local(e.time), e.who, e.from, e.action, if e.target.is_empty() { String::new() } else { format!(": {}", e.target) }, if e.ok { "" } else { "  REFUSED OR FAILED" });
+            }
         }
 
         Command::Trust { snapshot, repo } => {

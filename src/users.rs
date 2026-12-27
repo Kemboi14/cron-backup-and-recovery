@@ -1,0 +1,534 @@
+//! People who may use the dashboard: passwords, roles and two-step sign-in. Kept in
+//! `users.json` in the state folder, apart from the settings. The access token of the `[web]`
+//! section always works too, so that nobody can lock everyone out.
+
+use crate::config::Config;
+use crate::crypto::{derive_kek, random_bytes};
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Each role may also do what the ones before it may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// See jobs, results and the names of files in backups
+    Viewer,
+    /// Also start backups, checks and restore drills
+    Operator,
+    /// Also restore and download everything that is in the backups
+    Restorer,
+    /// Everything, also settings and people
+    Admin,
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Role::Viewer => "viewer",
+            Role::Operator => "operator",
+            Role::Restorer => "restorer",
+            Role::Admin => "admin",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Password {
+    salt: String,
+    hash: String,
+    m: u32,
+    t: u32,
+    p: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TwoStep {
+    /// Shared with the app on the phone, base32.
+    secret: String,
+    /// The 30 seconds of the last code used: each code works once.
+    #[serde(default)]
+    used: u64,
+    /// Checksums of the codes for a lost phone. Each works once.
+    #[serde(default)]
+    spare: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct User {
+    pub role: Role,
+    password: Password,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    two_step: Option<TwoStep>,
+    pub created: DateTime<Utc>,
+    #[serde(default)]
+    pub last_seen: Option<DateTime<Utc>>,
+    /// Changes with the password. Sign-ins made with another value have ended.
+    #[serde(default)]
+    pub stamp: String,
+}
+
+impl User {
+    pub fn has_two_step(&self) -> bool {
+        self.two_step.is_some()
+    }
+
+    pub fn spare_codes(&self) -> usize {
+        self.two_step.as_ref().map_or(0, |t| t.spare.len())
+    }
+}
+
+pub type Users = BTreeMap<String, User>;
+
+// ---- file ----------------------------------------------------------------
+
+fn path(config: &Config) -> PathBuf {
+    config.general.state_dir.join("users.json")
+}
+
+pub fn load(config: &Config) -> Result<Users> {
+    match std::fs::read(path(config)) {
+        Ok(data) => serde_json::from_slice(&data).with_context(|| format!("{} is damaged", path(config).display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Users::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path(config).display())),
+    }
+}
+
+/// Change the file while nobody else does: the daemon and `cbr user` can run at the same time.
+fn change<T>(config: &Config, work: impl FnOnce(&mut Users) -> Result<T>) -> Result<T> {
+    let dir = &config.general.state_dir;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let lock = File::create(dir.join("users.lock"))?;
+    lock.lock()?;
+    let mut users = load(config)?;
+    let result = work(&mut users)?;
+    let new = dir.join("users.json.new");
+    let _ = std::fs::remove_file(&new);
+    crate::setup::private_file(&new, &serde_json::to_vec_pretty(&users)?)?;
+    // On Windows this fails for a moment while the dashboard reads the file.
+    let mut tries = 0;
+    while let Err(e) = std::fs::rename(&new, path(config)) {
+        tries += 1;
+        if tries > 20 {
+            return Err(e).context("saving the users");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(result)
+}
+
+fn with<T>(config: &Config, name: &str, work: impl FnOnce(&mut User) -> Result<T>) -> Result<T> {
+    change(config, |users| work(users.get_mut(name).ok_or_else(|| anyhow!("there is no user '{name}'"))?))
+}
+
+// ---- passwords -----------------------------------------------------------
+
+fn hash(password: &str) -> Result<Password> {
+    let salt: [u8; 16] = random_bytes();
+    let (m, t, p) = (19 * 1024, 2, 1);
+    Ok(Password { salt: hex::encode(salt), hash: hex::encode(derive_kek(password, &salt, m, t, p)?), m, t, p })
+}
+
+fn matches(saved: &Password, password: &str) -> Result<bool> {
+    let given = derive_kek(password, &hex::decode(&saved.salt)?, saved.m, saved.t, saved.p)?;
+    Ok(same(&given, &hex::decode(&saved.hash)?))
+}
+
+/// Compare without telling by the time it takes how much was right.
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn check_name(name: &str) -> Result<()> {
+    let plain = |c: char| c.is_alphanumeric() || "._-@".contains(c);
+    if name.is_empty() || name.chars().count() > 60 || !name.chars().all(plain) {
+        bail!("a user name has 1 to 60 letters, digits or . _ - @");
+    }
+    Ok(())
+}
+
+fn check_password(name: &str, password: &str) -> Result<()> {
+    let count = password.chars().count();
+    if count < 10 {
+        bail!("the password needs at least 10 characters");
+    }
+    if count > 500 {
+        bail!("the password is too long");
+    }
+    if password.to_lowercase().contains(&name.to_lowercase()) && name.chars().count() > 3 {
+        bail!("the password must not contain the user name");
+    }
+    let first = password.chars().next();
+    if password.chars().all(|c| Some(c) == first) {
+        bail!("choose a password that is harder to guess");
+    }
+    Ok(())
+}
+
+// ---- people --------------------------------------------------------------
+
+pub fn add(config: &Config, name: &str, role: Role, password: &str) -> Result<()> {
+    check_name(name)?;
+    check_password(name, password)?;
+    let password = hash(password)?;
+    change(config, |users| {
+        // Two names that look the same would make the audit log useless.
+        if users.keys().any(|n| n.to_lowercase() == name.to_lowercase()) {
+            bail!("there is already a user '{name}'");
+        }
+        users.insert(name.into(), User { role, password, two_step: None, created: Utc::now(), last_seen: None, stamp: hex::encode(random_bytes::<8>()) });
+        Ok(())
+    })
+}
+
+pub fn set_role(config: &Config, name: &str, role: Role) -> Result<()> {
+    with(config, name, |u| {
+        u.role = role;
+        Ok(())
+    })
+}
+
+/// Also ends everything this person has open.
+pub fn set_password(config: &Config, name: &str, password: &str) -> Result<()> {
+    check_password(name, password)?;
+    let password = hash(password)?;
+    with(config, name, |u| {
+        u.password = password;
+        u.stamp = hex::encode(random_bytes::<8>());
+        Ok(())
+    })
+}
+
+pub fn remove(config: &Config, name: &str) -> Result<()> {
+    change(config, |users| users.remove(name).map(|_| ()).ok_or_else(|| anyhow!("there is no user '{name}'")))
+}
+
+/// Whether this is the password of this person, who is signed in already.
+pub fn confirm(config: &Config, name: &str, password: &str) -> Result<()> {
+    let users = load(config)?;
+    let user = users.get(name).with_context(|| format!("there is no user '{name}'"))?;
+    if !matches(&user.password, password)? {
+        bail!("that is not your current password");
+    }
+    Ok(())
+}
+
+// ---- two-step sign-in ----------------------------------------------------
+
+const STEP: u64 = 30;
+const LETTERS: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+fn base32(data: &[u8]) -> String {
+    let mut out = String::new();
+    for block in data.chunks(5) {
+        let mut five = [0u8; 8];
+        five[3..3 + block.len()].copy_from_slice(block);
+        let n = u64::from_be_bytes(five);
+        for i in 0..(block.len() * 8).div_ceil(5) {
+            out.push(LETTERS[(n >> (35 - 5 * i) & 31) as usize] as char);
+        }
+    }
+    out
+}
+
+fn from_base32(text: &str) -> Option<Vec<u8>> {
+    let (mut n, mut bits, mut out) = (0u32, 0, Vec::new());
+    for c in text.bytes() {
+        n = n << 5 | LETTERS.iter().position(|l| *l == c)? as u32;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((n >> bits) as u8);
+            n &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// RFC 6238 with the values every app uses: SHA-1, 6 digits, 30 seconds.
+fn code_at(secret: &[u8], step: u64) -> String {
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret).expect("any length is fine");
+    mac.update(&step.to_be_bytes());
+    let tag = mac.finalize().into_bytes();
+    let at = (tag[19] & 15) as usize;
+    let n = u32::from_be_bytes([tag[at], tag[at + 1], tag[at + 2], tag[at + 3]]) & 0x7fff_ffff;
+    format!("{:06}", n % 1_000_000)
+}
+
+/// The step of a code that fits now, also with a clock that is up to 30 seconds off.
+fn step_of(secret: &str, code: &str, now: u64) -> Option<u64> {
+    let secret = from_base32(secret)?;
+    let step = now / STEP;
+    [step, step.saturating_sub(1), step + 1].into_iter().find(|s| same(code_at(&secret, *s).as_bytes(), code.as_bytes()))
+}
+
+fn now() -> u64 {
+    Utc::now().timestamp().max(0) as u64
+}
+
+/// What the app on the phone needs.
+#[derive(Serialize)]
+pub struct Offer {
+    pub secret: String,
+    /// Rows of the QR code, `#` is dark.
+    pub picture: Vec<String>,
+}
+
+pub fn offer(name: &str) -> Result<Offer> {
+    let secret = base32(&random_bytes::<20>());
+    let escape = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    let host = crate::repo::hostname();
+    let link = format!("otpauth://totp/cbr%20{}:{}?secret={secret}&issuer=cbr%20{}", escape(&host), escape(name), escape(&host));
+    let qr = qrcodegen::QrCode::encode_text(&link, qrcodegen::QrCodeEcc::Medium).map_err(|e| anyhow!("making the QR code: {e}"))?;
+    let picture = (0..qr.size()).map(|y| (0..qr.size()).map(|x| if qr.get_module(x, y) { '#' } else { ' ' }).collect()).collect();
+    Ok(Offer { secret, picture })
+}
+
+fn spare_sum(code: &str) -> String {
+    let plain: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect();
+    blake3::hash(plain.as_bytes()).to_hex().to_string()
+}
+
+/// Switch two-step sign-in on once a code shows that the app works. Returns the spare codes.
+pub fn enable_two_step(config: &Config, name: &str, secret: &str, code: &str) -> Result<Vec<String>> {
+    if from_base32(secret).is_none_or(|s| s.len() < 16) {
+        bail!("that is not a secret made by cbr");
+    }
+    let used = step_of(secret, code.trim(), now()).context("that code is not right. Check that the clocks of the phone and of this computer are right")?;
+    let codes: Vec<String> = (0..8)
+        .map(|_| {
+            let c = base32(&random_bytes::<10>());
+            format!("{}-{}-{}-{}", &c[..4], &c[4..8], &c[8..12], &c[12..16])
+        })
+        .collect();
+    let spare = codes.iter().map(|c| spare_sum(c)).collect();
+    with(config, name, |u| {
+        u.two_step = Some(TwoStep { secret: secret.into(), used, spare });
+        Ok(())
+    })?;
+    Ok(codes)
+}
+
+pub fn disable_two_step(config: &Config, name: &str) -> Result<()> {
+    with(config, name, |u| {
+        u.two_step = None;
+        Ok(())
+    })
+}
+
+// ---- signing in ----------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answer {
+    Welcome,
+    /// The password is right; now the code from the phone.
+    NeedsCode,
+    Wrong,
+}
+
+/// Check a name, a password and, where it is switched on, a code. Slow on purpose.
+pub fn check(config: &Config, name: &str, password: &str, code: Option<&str>) -> Result<Answer> {
+    let users = load(config)?;
+    let Some(user) = users.get(name) else {
+        // Takes as long as for a real one, so that names cannot be guessed.
+        hash(password)?;
+        return Ok(Answer::Wrong);
+    };
+    if !matches(&user.password, password)? {
+        return Ok(Answer::Wrong);
+    }
+    let stamp = user.stamp.clone();
+    let code = code.map(str::trim).filter(|c| !c.is_empty());
+    if user.two_step.is_some() && code.is_none() {
+        return Ok(Answer::NeedsCode);
+    }
+    // Under the lock, so that one code cannot be used twice at the same time.
+    with(config, name, |u| {
+        if u.stamp != stamp {
+            return Ok(Answer::Wrong);
+        }
+        if let (Some(two), Some(code)) = (&mut u.two_step, code) {
+            match step_of(&two.secret, code, now()) {
+                Some(step) if step > two.used => two.used = step,
+                Some(_) => return Ok(Answer::Wrong),
+                None => {
+                    let sum = spare_sum(code);
+                    let i = two.spare.iter().position(|s| same(s.as_bytes(), sum.as_bytes()));
+                    let Some(i) = i else { return Ok(Answer::Wrong) };
+                    two.spare.remove(i);
+                }
+            }
+        } else if u.two_step.is_some() {
+            return Ok(Answer::NeedsCode);
+        }
+        u.last_seen = Some(Utc::now());
+        Ok(Answer::Welcome)
+    })
+}
+
+/// Slows down guessing. Counts by user and by address.
+pub struct Brake {
+    /// Mistakes that cost nothing.
+    free: u32,
+    seen: Mutex<HashMap<String, (u32, Instant)>>,
+}
+
+impl Brake {
+    const FORGET: Duration = Duration::from_secs(3600);
+
+    pub fn new(free: u32) -> Brake {
+        Brake { free, seen: Default::default() }
+    }
+
+    fn pause(&self, failures: u32) -> Duration {
+        match failures.checked_sub(self.free) {
+            None => Duration::ZERO,
+            Some(n) => Duration::from_secs(30 << n.min(5)), // up to 16 minutes
+        }
+    }
+
+    /// How long this one still has to wait.
+    pub fn wait(&self, key: &str) -> Option<Duration> {
+        let map = self.seen.lock().unwrap();
+        let (failures, last) = map.get(key)?;
+        self.pause(*failures).checked_sub(last.elapsed()).filter(|d| !d.is_zero())
+    }
+
+    /// Returns whether it has to wait from now on.
+    pub fn failed(&self, key: &str) -> bool {
+        let mut map = self.seen.lock().unwrap();
+        map.retain(|_, (_, last)| last.elapsed() < Self::FORGET);
+        if map.len() > 10_000 {
+            map.clear(); // someone tries endless names; the address is counted as well
+        }
+        let e = map.entry(key.into()).or_insert((0, Instant::now()));
+        *e = (e.0 + 1, Instant::now());
+        e.0 >= self.free
+    }
+
+    pub fn succeeded(&self, key: &str) {
+        self.seen.lock().unwrap().remove(key);
+    }
+}
+
+/// Who is signed in. In memory only: a restart of cbr signs everyone out.
+#[derive(Default)]
+pub struct Sessions(Mutex<HashMap<[u8; 32], Session>>);
+
+#[derive(Clone)]
+struct Session {
+    name: String,
+    stamp: String,
+    began: Instant,
+}
+
+impl Sessions {
+    const LENGTH: Duration = Duration::from_secs(12 * 3600);
+
+    pub fn open(&self, name: &str, stamp: &str) -> String {
+        let token = hex::encode(random_bytes::<32>());
+        let mut all = self.0.lock().unwrap();
+        all.retain(|_, s| s.began.elapsed() < Self::LENGTH);
+        all.insert(*blake3::hash(token.as_bytes()).as_bytes(), Session { name: name.into(), stamp: stamp.into(), began: Instant::now() });
+        token
+    }
+
+    pub fn close(&self, token: &str) {
+        self.0.lock().unwrap().remove(blake3::hash(token.as_bytes()).as_bytes());
+    }
+
+    /// Name and stamp of the person with this token.
+    pub fn find(&self, token: &str) -> Option<(String, String)> {
+        let all = self.0.lock().unwrap();
+        let s = all.get(blake3::hash(token.as_bytes()).as_bytes())?;
+        (s.began.elapsed() < Self::LENGTH).then(|| (s.name.clone(), s.stamp.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(dir: &std::path::Path) -> Config {
+        let mut c = Config::default();
+        c.general.state_dir = dir.join("state");
+        c
+    }
+
+    #[test]
+    fn codes_are_those_of_the_standard() {
+        // RFC 6238, appendix B, last six digits.
+        let secret = b"12345678901234567890";
+        for (time, code) in [(59, "287082"), (1111111109, "081804"), (1234567890, "005924"), (20000000000, "353130")] {
+            assert_eq!(code_at(secret, time / STEP), code);
+            assert_eq!(step_of(&base32(secret), code, time + 30), Some(time / STEP));
+            assert_eq!(step_of(&base32(secret), code, time + 90), None);
+        }
+        // RFC 4648
+        for (plain, coded) in [("f", "MY"), ("fo", "MZXQ"), ("foo", "MZXW6"), ("foobar", "MZXW6YTBOI")] {
+            assert_eq!(base32(plain.as_bytes()), coded);
+            assert_eq!(from_base32(coded).unwrap(), plain.as_bytes());
+        }
+    }
+
+    #[test]
+    fn signing_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = config(tmp.path());
+        assert!(add(&c, "ann", Role::Viewer, "short").is_err());
+        assert!(add(&c, "an n", Role::Viewer, "long enough 1").is_err());
+        add(&c, "ann", Role::Viewer, "long enough 1").unwrap();
+        assert!(add(&c, "Ann", Role::Admin, "long enough 1").is_err());
+        let go = |pw: &str, code: Option<&str>| check(&c, "ann", pw, code).unwrap();
+        assert_eq!(go("long enough 1", None), Answer::Welcome);
+        assert_eq!(go("long enough 2", None), Answer::Wrong);
+        assert_eq!(check(&c, "bob", "long enough 1", None).unwrap(), Answer::Wrong);
+
+        let secret = offer("ann").unwrap().secret;
+        let key = from_base32(&secret).unwrap();
+        assert!(enable_two_step(&c, "ann", &secret, "12345").is_err());
+        let spare = enable_two_step(&c, "ann", &secret, &code_at(&key, now() / STEP)).unwrap();
+        assert_eq!(go("long enough 1", None), Answer::NeedsCode);
+        assert_eq!(go("long enough 1", Some(" ")), Answer::NeedsCode);
+        assert_eq!(go("wrong password", Some(&spare[0])), Answer::Wrong);
+        assert_eq!(go("long enough 1", Some("000 000")), Answer::Wrong);
+        assert_eq!(go("long enough 1", Some(&code_at(&key, now() / STEP))), Answer::Wrong, "was used to switch it on");
+        assert_eq!(go("long enough 1", Some(&spare[0].to_lowercase())), Answer::Welcome);
+        assert_eq!(go("long enough 1", Some(&spare[0])), Answer::Wrong, "works once");
+        assert_eq!(load(&c).unwrap()["ann"].spare_codes(), 7);
+        let next = code_at(&key, now() / STEP + 1);
+        assert_eq!(go("long enough 1", Some(&next)), Answer::Welcome);
+        assert_eq!(go("long enough 1", Some(&next)), Answer::Wrong);
+
+        let old = load(&c).unwrap()["ann"].stamp.clone();
+        set_password(&c, "ann", "something else").unwrap();
+        assert_ne!(load(&c).unwrap()["ann"].stamp, old);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path(&c)).unwrap().permissions()) & 0o777, 0o600);
+        let text = std::fs::read_to_string(path(&c)).unwrap();
+        assert!(!text.contains("something else") && !text.contains(&spare[1]));
+        std::fs::write(path(&c), "{").unwrap();
+        assert!(load(&c).is_err(), "a damaged file is not an empty one");
+    }
+
+    #[test]
+    fn guessing_gets_slow() {
+        let b = Brake::new(5);
+        for _ in 0..4 {
+            assert!(!b.failed("x"));
+        }
+        assert!(b.wait("x").is_none());
+        assert!(b.failed("x"));
+        assert!(b.wait("x").unwrap() > Duration::from_secs(25));
+        assert!(b.wait("y").is_none());
+        b.succeeded("x");
+        assert!(b.wait("x").is_none());
+        assert_eq!(b.pause(99), Duration::from_secs(960));
+    }
+}

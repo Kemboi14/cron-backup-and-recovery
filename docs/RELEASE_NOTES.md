@@ -9,6 +9,12 @@ storing anything twice, to local disks, servers and cloud storage. With a dashbo
 
 `SHA256SUMS` has the checksums. The programs are not signed, so Windows may ask before it starts them.
 
+## New in 0.12
+
+* **People and roles** for the dashboard: viewer, operator, restorer and administrator.
+* **Two-step sign-in** with an authenticator app and spare codes.
+* **Audit log** of sign-ins and changes, which shows when a line was altered.
+
 ## New in 0.11
 
 * **Ransomware alarm:** a backup that suddenly looks encrypted is marked, and older backups are kept.
@@ -26,4 +32,4 @@ storing anything twice, to local disks, servers and cloud storage. With a dashbo
 * **Tested only against simulators or stand-in programs:** VMware, Hyper-V, Proxmox and SAP HANA.
   Restore one machine as a test before you depend on it.
 * **Not there:** changed block tracking, tape, continuous replication, single mailboxes or objects
-  from Exchange, Active Directory and Microsoft 365, and several users with roles.
+  from Exchange, Active Directory and Microsoft 365, and one dashboard for many computers.

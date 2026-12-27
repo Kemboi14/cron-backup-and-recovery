@@ -30,7 +30,7 @@ const tick = (label, checked, help, onchange) => {
   el.box = box;
   return el;
 };
-const group = (title, about, ...children) => h("section", { className: "panel form-part" }, h("h3", {}, title), about && h("p", { className: "help" }, about), ...children);
+const group = (title, about, ...children) => h("section", { className: "panel form-part" }, title && h("h3", {}, title), about && h("p", { className: "help" }, about), ...children);
 
 /** A form with a place for errors. `submit` may throw. */
 function formOf(children, buttons, submit) {
@@ -181,6 +181,10 @@ function setupPage() {
 async function renderSetup() {
   const { kind, name } = setupPage();
   const box = $("setup");
+  if (!overview.manage && overview.me.person && overview.me.role !== "admin") {
+    setupKey = null;
+    return render(box, "role", () => empty("Only for administrators", "Ask one of them to change settings, or to give you another role."));
+  }
   if (!overview.manage) {
     setupKey = null;
     return render(box, "off", () => [h("h2", { className: "page-title" }, "Setup"), h("div", { className: "panel empty" },
@@ -191,7 +195,7 @@ async function renderSetup() {
   const key = JSON.stringify([kind, name]);
   if (!kind) {
     setupKey = key;
-    return render(box, key + JSON.stringify([overview.repositories, overview.jobs.map((j) => [j.name, j.schedule, j.repository, j.copy_to, j.sources]), alertsText]), setupHome);
+    return render(box, key + JSON.stringify([overview.repositories, overview.jobs.map((j) => [j.name, j.schedule, j.repository, j.copy_to, j.sources]), alertsText, people, Math.floor(Date.now() / 60000)]), setupHome);
   }
   if (setupKey === key) return;
   setupKey = key;
@@ -202,7 +206,7 @@ async function renderSetup() {
     providers ??= await api("setup/providers");
     page = kind === "storage" ? (name ? storageForm(name) : storageKinds())
       : kind === "job" ? await jobForm(name)
-        : kind === "alerts" ? await alertForm() : [empty("Page not found", "Go back to Setup.")];
+        : kind === "alerts" ? await alertForm() : kind === "person" ? personForm(name) : kind === "log" ? await auditPage() : [empty("Page not found", "Go back to Setup.")];
   } catch (e) {
     page = [h("p", { className: "notice bad" }, e.message)];
   }
@@ -242,6 +246,8 @@ function setupHome() {
       : empty("No jobs yet", repositories.length ? "A job says what to back up, when, and where to." : "Add storage first.")),
     head("Alerts"),
     h("div", { className: "panel set-list" }, row("E-mail and chat", alertsText, link("#setup/alerts", "Change", "alerts"))),
+    head("People", "#setup/person", "Add person"),
+    h("div", { className: "panel set-list" }, peopleRows(row, link), row("Audit log", "Who signed in and what was changed", link("#setup/log", "Open", "audit log"))),
   ];
 }
 

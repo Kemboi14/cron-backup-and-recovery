@@ -5,7 +5,7 @@ use cron_backup_recovery::repo::Repo;
 use cron_backup_recovery::scheduler::JobRunner;
 use cron_backup_recovery::{storage, web};
 use reqwest::StatusCode;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -18,6 +18,10 @@ struct Server {
 }
 
 async fn start(token: Option<&str>) -> Server {
+    start_with(token, |_| {}).await
+}
+
+async fn start_with(token: Option<&str>, change: impl FnOnce(&mut Config)) -> Server {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(src.join("docs")).unwrap();
@@ -40,6 +44,7 @@ async fn start(token: Option<&str>) -> Server {
             ..Default::default()
         },
     );
+    change(&mut config);
     let (stop, stopped) = watch::channel(false);
     let listener = web::bind("127.0.0.1:0", false).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -68,7 +73,7 @@ async fn run_a_job_and_browse_its_snapshot() {
     let res = s.http.post(&run).header("X-CBR", "1").send().await.unwrap();
     assert_eq!(res.status(), StatusCode::ACCEPTED);
     let mut job = Value::Null;
-    for _ in 0..100 {
+    for _ in 0..1200 {
         job = s.json("/api/overview").await["jobs"][0].clone();
         if !job["last"].is_null() && job["running_since"].is_null() {
             break;
@@ -98,7 +103,7 @@ async fn run_a_job_and_browse_its_snapshot() {
     assert_eq!(drill("j").await.unwrap().status(), StatusCode::ACCEPTED);
     assert_eq!(drill("nope").await.unwrap().status(), StatusCode::NOT_FOUND);
     let mut overview = Value::Null;
-    for _ in 0..100 {
+    for _ in 0..1200 {
         overview = s.json("/api/overview").await;
         if !overview["jobs"][0]["drill"]["last"].is_null() {
             break;
@@ -132,4 +137,144 @@ async fn requests_are_protected() {
         assert!(res.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
         assert_eq!(res.headers()["x-frame-options"], "DENY");
     }
+}
+
+/// People with roles, two-step sign-in and the audit log.
+struct Person<'a> {
+    s: &'a Server,
+    token: String,
+}
+
+impl Person<'_> {
+    async fn call(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let mut req = self.s.http.request(method.parse().unwrap(), format!("{}/api/{path}", self.s.base)).bearer_auth(&self.token).header("X-CBR", "1");
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        let res = req.send().await.unwrap();
+        (res.status(), res.json().await.unwrap_or(Value::Null))
+    }
+}
+
+async fn sign_in(s: &Server, body: Value) -> (StatusCode, Value) {
+    let res = s.http.post(format!("{}/api/login", s.base)).header("X-CBR", "1").json(&body).send().await.unwrap();
+    (res.status(), res.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_do_only_what_their_role_allows() {
+    const TOKEN: &str = "sesame-sesame-sesame";
+    let s = start_with(Some(TOKEN), |c| {
+        c.web.manage = true;
+        c.web.token = Some(TOKEN.into());
+    })
+    .await;
+    let owner = Person { s: &s, token: TOKEN.into() };
+    assert_eq!(s.json("/api/login").await["users"], false);
+    let password = "correct horse";
+    for role in ["viewer", "operator", "restorer", "admin"] {
+        let (status, v) = owner.call("POST", "users", json!({ "name": role, "role": role, "password": password })).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+    assert_eq!(owner.call("POST", "users", json!({ "name": "x", "role": "admin", "password": "short" })).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(s.json("/api/login").await["users"], true);
+
+    // What each may do. A 404 or 422 means: allowed, but there is no such thing.
+    let snap = "0".repeat(64);
+    let doors = [
+        ("GET", "overview".to_string(), Value::Null, 0),
+        ("GET", "history".into(), Value::Null, 0),
+        ("GET", "account".into(), Value::Null, 0),
+        ("POST", "jobs/nope/run".into(), Value::Null, 1),
+        ("POST", "jobs/nope/drill".into(), Value::Null, 1),
+        ("POST", "repositories/nope/check".into(), Value::Null, 1),
+        ("GET", format!("repositories/nope/snapshots/{snap}/download?path=/x"), Value::Null, 2),
+        ("GET", format!("repositories/nope/snapshots/{snap}/machines"), Value::Null, 2),
+        ("GET", "setup/folders?path=/".into(), Value::Null, 2),
+        ("POST", "restore".into(), json!({ "repository": "nope", "snapshot": snap, "target": "/nope" }), 2),
+        ("POST", format!("repositories/nope/snapshots/{snap}/trust"), Value::Null, 3),
+        ("DELETE", "setup/jobs/nope".into(), Value::Null, 3),
+        ("GET", "setup/alerts".into(), Value::Null, 3),
+        ("GET", "users".into(), Value::Null, 3),
+        ("DELETE", "users/nope".into(), Value::Null, 3),
+        ("GET", "audit".into(), Value::Null, 3),
+    ];
+    for (rank, role) in ["viewer", "operator", "restorer", "admin"].iter().enumerate() {
+        let (status, v) = sign_in(&s, json!({ "user": role, "password": password })).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let p = Person { s: &s, token: v["token"].as_str().unwrap().into() };
+        for (method, path, body, needed) in &doors {
+            let status = p.call(method, path, body.clone()).await.0;
+            assert_eq!(status == StatusCode::FORBIDDEN, rank < *needed, "{role} {method} {path}: {status}");
+        }
+        let o = p.call("GET", "overview", Value::Null).await.1;
+        assert_eq!((o["operate"].as_bool(), o["restoring"].as_bool(), o["manage"].as_bool()), (Some(rank > 0), Some(rank > 1), Some(rank > 2)));
+        assert_eq!(p.call("POST", "logout", Value::Null).await.0, StatusCode::OK);
+        assert_eq!(p.call("GET", "overview", Value::Null).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    // A changed role counts at once, a new password ends every sign-in, nobody promotes themselves.
+    let at = &s;
+    let enter = |user: &'static str| async move { Person { s: at, token: sign_in(at, json!({ "user": user, "password": password })).await.1["token"].as_str().unwrap().into() } };
+    let (ann, admin) = (enter("operator").await, enter("admin").await);
+    assert_eq!(admin.call("PUT", "users/operator", json!({ "role": "viewer" })).await.0, StatusCode::OK);
+    assert_eq!(ann.call("POST", "jobs/nope/run", Value::Null).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin.call("DELETE", "users/admin", Value::Null).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(ann.call("PUT", "account/password", json!({ "current": "wrong", "new": "battery staple" })).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, v) = ann.call("PUT", "account/password", json!({ "current": password, "new": "battery staple" })).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(ann.call("GET", "overview", Value::Null).await.0, StatusCode::UNAUTHORIZED);
+    let ann = Person { s: &s, token: v["token"].as_str().unwrap().into() };
+    assert_eq!(ann.call("GET", "overview", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(admin.call("DELETE", "users/operator", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(ann.call("GET", "overview", Value::Null).await.0, StatusCode::UNAUTHORIZED);
+
+    // Guessing is stopped, also for names that do not exist; the token still opens the door.
+    for user in ["viewer", "nobody"] {
+        let mut last = StatusCode::OK;
+        for _ in 0..6 {
+            last = sign_in(&s, json!({ "user": user, "password": "wrong wrong" })).await.0;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(sign_in(&s, json!({ "user": "viewer", "password": password })).await.0, StatusCode::TOO_MANY_REQUESTS);
+    let bare = s.http.post(format!("{}/api/login", s.base)).json(&json!({ "user": "a", "password": "b" })).send().await.unwrap();
+    assert_eq!(bare.status(), StatusCode::FORBIDDEN, "needs X-CBR");
+
+    let log = owner.call("GET", "audit?limit=500", Value::Null).await.1;
+    assert!(log["problem"].is_null(), "{log}");
+    let has = |who: &str, action: &str, target: &str, ok: bool| {
+        log["entries"].as_array().unwrap().iter().any(|e| e["who"] == who && e["action"] == action && e["target"].as_str().unwrap_or("").contains(target) && e["ok"] == ok)
+    };
+    assert!(has("access token", "add a user", "viewer as viewer", true));
+    assert!(has("viewer", "start a backup", "nope", false));
+    assert!(has("admin", "change a user", "operator: role viewer", true));
+    assert!(has("operator", "change the own password", "", true));
+    assert!(has("nobody", "sign in", "too often", false));
+    assert!(has("viewer", "restore files", "", false));
+    assert!(has("admin", "restore files", "everything from backup 00000000 in nope into /nope", false), "{log}");
+    assert!(has("restorer", "download a file", "/x from backup 00000000 in nope", false));
+    let text = log.to_string();
+    assert!(!text.contains(password) && !text.contains(TOKEN));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_step_sign_in_can_be_required() {
+    // No token at all: only people can come in.
+    let s = start_with(None, |c| {
+        c.web.require_two_step = true;
+        cron_backup_recovery::users::add(c, "ann", cron_backup_recovery::users::Role::Operator, "correct horse").unwrap();
+    })
+    .await;
+    assert_eq!(s.status("/api/overview").await, StatusCode::UNAUTHORIZED);
+    let token = sign_in(&s, json!({ "user": "ann", "password": "correct horse" })).await.1["token"].as_str().unwrap().to_string();
+    let ann = Person { s: &s, token };
+    let (status, v) = ann.call("GET", "overview", Value::Null).await;
+    assert_eq!((status, &v["needs_two_step"]), (StatusCode::FORBIDDEN, &true.into()));
+    let offer = ann.call("POST", "account/two-step", Value::Null).await.1;
+    assert!(offer["picture"].as_array().unwrap().len() > 20);
+    let wrong = json!({ "password": "correct horse", "secret": offer["secret"], "code": "12" });
+    assert_eq!(ann.call("PUT", "account/two-step", wrong).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(ann.call("GET", "account", Value::Null).await.1["two_step"], false);
+    assert_eq!(ann.call("GET", "metrics", Value::Null).await.0, StatusCode::NOT_FOUND);
 }

@@ -9,16 +9,17 @@ use crate::readiness;
 use crate::restore::{self, RestoreOptions};
 use crate::guest::{self, Saved, Volume};
 use crate::setup::{self, AlertForm, GuestForm, JobForm, StorageForm};
-use crate::{notify, providers};
+use crate::users::{self, Answer, Brake, Role, Sessions};
+use crate::{audit, notify, providers};
 use crate::repo::Repo;
 use crate::scheduler::{self, JobRun, JobRunner, Status, RESTORE_PREFIX};
 use anyhow::{bail, Context, Result};
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{ConnectInfo, Extension, MatchedPath, Path, Query, RawPathParams, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Json, RequestExt, Router};
 use chrono::{DateTime, Duration, Local, Utc};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,7 @@ const INDEX_HTML: &str = include_str!("web/index.html");
 const STYLE_CSS: &str = include_str!("web/style.css");
 const APP_JS: &str = include_str!("web/app.js");
 const SETUP_JS: &str = include_str!("web/setup.js");
+const PEOPLE_JS: &str = include_str!("web/people.js");
 
 /// Everything the page needs comes from this server; it can never be framed.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
@@ -51,6 +53,13 @@ const MAX_ENTRIES: usize = 1000;
 struct AppState {
     runner: Arc<JobRunner>,
     token: Option<String>,
+    sessions: Arc<Sessions>,
+    /// Slows down guessing of passwords, by user and by address.
+    guesses: Arc<(Brake, Brake)>,
+    /// Checking a password takes memory and time: only a few at once.
+    checking: Arc<tokio::sync::Semaphore>,
+    /// Only this computer can reach the dashboard.
+    local: bool,
     /// Host header values accepted when no token is set (DNS-rebinding protection).
     allowed_hosts: Arc<Vec<String>>,
     /// Unlocked repositories: deriving the key from the password is slow on purpose.
@@ -104,6 +113,10 @@ pub async fn serve(
     let state = AppState {
         runner,
         token,
+        sessions: Default::default(),
+        guesses: Arc::new((Brake::new(5), Brake::new(30))),
+        checking: Arc::new(tokio::sync::Semaphore::new(2)),
+        local: addr.ip().is_loopback(),
         allowed_hosts: Arc::new(allowed_hosts),
         repos: Default::default(),
         tree: Default::default(),
@@ -111,19 +124,25 @@ pub async fn serve(
         history: Default::default(),
         stopping: stop.clone(),
     };
-    let manage = Router::new()
+    let may = |role: Role| middleware::from_fn(move |req, next| at_least(role, req, next));
+    let restoring = Router::new()
         .route("/api/repositories/{name}/snapshots/{id}/download", get(download))
         .route("/api/repositories/{name}/snapshots/{id}/machines", get(machines))
         .route("/api/repositories/{name}/snapshots/{id}/machines/files", get(machine_files))
         .route("/api/repositories/{name}/snapshots/{id}/machines/download", get(machine_download))
         .route("/api/repositories/{name}/snapshots/{id}/machines/places", get(machine_places))
-        .route("/api/repositories/{name}/snapshots/{id}/trust", post(trust))
         .route("/api/jobs/{name}/pictures", get(pictures))
         .route("/api/jobs/{name}/pictures/{file}", get(picture))
         .route("/api/restore", post(restore_now))
-        .route("/api/restore-machine", post(restore_machine))
-        .route("/api/setup/providers", get(|| async { Json(providers::all()) }))
         .route("/api/setup/folders", get(folders))
+        .route("/api/restore-machine", post(restore_machine))
+        .route_layer(may(Role::Restorer));
+    let settings = Router::new()
+        .route("/api/repositories/{name}/snapshots/{id}/trust", post(trust))
+        .route("/api/users", get(people).post(add_person))
+        .route("/api/users/{name}", axum::routing::put(change_person).delete(remove_person))
+        .route("/api/audit", get(audit_log))
+        .route("/api/setup/providers", get(|| async { Json(providers::all()) }))
         .route("/api/setup/storage", post(add_storage))
         .route("/api/setup/storage/test", post(test_storage))
         .route("/api/setup/storage/{name}", delete(remove_storage))
@@ -131,16 +150,26 @@ pub async fn serve(
         .route("/api/setup/jobs/{name}", get(job_form).post(add_job).put(change_job).delete(remove_job))
         .route("/api/setup/alerts", get(alerts).put(save_alerts))
         .route("/api/setup/alerts/test", post(test_alerts))
+        .route_layer(may(Role::Admin));
+    let manage = restoring
+        .merge(settings)
         .route_layer(middleware::from_fn_with_state(state.clone(), managers_only));
-    let protected = Router::new()
-        .route("/api/overview", get(overview))
-        .route("/api/history", get(history))
+    let operating = Router::new()
         .route("/api/jobs/{name}/run", post(run_now))
         .route("/api/jobs/{name}/drill", post(drill_now))
         .route("/api/repositories/{name}/check", post(check_now))
+        .route_layer(may(Role::Operator));
+    let protected = Router::new()
+        .route("/api/overview", get(overview))
+        .route("/api/history", get(history))
+        .route("/api/account", get(account))
+        .route("/api/account/password", axum::routing::put(change_password))
+        .route("/api/account/two-step", post(offer_two_step).put(enable_two_step).delete(disable_two_step))
+        .route("/api/logout", post(sign_out))
         .route("/api/repositories/{name}/snapshots", get(snapshots))
         .route("/api/repositories/{name}/snapshots/{id}/files", get(files))
         .route("/metrics", get(metrics))
+        .merge(operating)
         .merge(manage)
         .route_layer(middleware::from_fn_with_state(state.clone(), guard));
     let app = Router::new()
@@ -148,12 +177,14 @@ pub async fn serve(
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
         .route("/setup.js", get(|| async { asset("text/javascript; charset=utf-8", SETUP_JS) }))
+        .route("/people.js", get(|| async { asset("text/javascript; charset=utf-8", PEOPLE_JS) }))
         .route("/healthz", get(|| async { Json(json!({ "status": "ok" })) }))
+        .route("/api/login", get(ways_in).post(sign_in))
         .merge(protected)
         .layer(middleware::map_response(security_headers))
         .with_state(state);
     info!("web dashboard listening on http://{addr}");
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             let _ = stop.changed().await;
         })
@@ -179,10 +210,6 @@ async fn security_headers(mut res: Response) -> Response {
     res
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 fn error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
@@ -192,39 +219,367 @@ fn internal(e: anyhow::Error) -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
 }
 
-/// Authentication and request-forgery protection for every API route.
-async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response {
-    let headers = req.headers();
-    match &st.token {
-        Some(token) => {
-            let presented = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "));
-            if !presented.is_some_and(|p| constant_time_eq(p.as_bytes(), token.as_bytes())) {
-                if presented.is_some() {
-                    warn!("dashboard request with a wrong token");
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
-                return error(StatusCode::UNAUTHORIZED, "missing or invalid token");
-            }
-        }
-        None => {
-            let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-            if !st.allowed_hosts.iter().any(|h| h == host) {
-                return error(
-                    StatusCode::FORBIDDEN,
-                    "unexpected Host header; set a [web] token to use another host name",
-                );
-            }
+/// Who sent a request.
+#[derive(Clone)]
+struct Who {
+    name: String,
+    role: Role,
+    /// One of `cbr user`, not the access token.
+    person: bool,
+    two_step: bool,
+    from: String,
+}
+
+const TOKEN_NAME: &str = "access token";
+
+/// Put into an answer to say in the audit log what was done exactly.
+#[derive(Clone)]
+struct Detail(String);
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
+}
+
+/// Find out who it is. `Err` is the answer when nobody is signed in.
+async fn identify(st: &AppState, headers: &HeaderMap, from: String) -> std::result::Result<Who, Response> {
+    let given = bearer(headers);
+    if let (Some(given), Some(token)) = (given, &st.token) {
+        if users::same(given.as_bytes(), token.as_bytes()) {
+            return Ok(Who { name: TOKEN_NAME.into(), role: Role::Admin, person: false, two_step: false, from });
         }
     }
-    // A custom header cannot be sent cross-site without a CORS preflight,
-    // which this server never approves: blocks drive-by "run job" requests.
-    if !req.method().is_safe() && !headers.contains_key("x-cbr") {
+    let users = users::load(&st.runner.config()).map_err(internal)?;
+    if let Some((name, stamp)) = given.and_then(|t| st.sessions.find(t)) {
+        // Read each time, so that a changed role or password counts at once.
+        if let Some(u) = users.get(&name).filter(|u| u.stamp == stamp) {
+            return Ok(Who { role: u.role, two_step: u.has_two_step(), name, person: true, from });
+        }
+    }
+    if st.token.is_none() && users.is_empty() && st.local {
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if !st.allowed_hosts.iter().any(|h| h == host) {
+            return Err(error(StatusCode::FORBIDDEN, "unexpected Host header; set a [web] token to use another host name"));
+        }
+        return Ok(Who { name: "anyone on this computer".into(), role: Role::Admin, person: false, two_step: false, from });
+    }
+    if given.is_some() {
+        warn!("dashboard request from {from} with a wrong token or an old sign-in");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    Err(error(StatusCode::UNAUTHORIZED, "missing or invalid token"))
+}
+
+/// A custom header cannot be sent cross-site without a CORS preflight, which this server never
+/// approves: blocks drive-by "run job" requests.
+fn forged(method: &Method, headers: &HeaderMap) -> bool {
+    !method.is_safe() && !headers.contains_key("x-cbr")
+}
+
+/// Authentication, request-forgery protection and audit log for every API route.
+async fn guard(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, mut req: Request, next: Next) -> Response {
+    let who = match identify(&st, req.headers(), addr.ip().to_canonical().to_string()).await {
+        Ok(who) => who,
+        Err(res) => return res,
+    };
+    if forged(req.method(), req.headers()) {
         return error(StatusCode::FORBIDDEN, "missing X-CBR header");
     }
-    next.run(req).await
+    let own = |p: &str| p.starts_with("/api/account") || p == "/api/logout";
+    if who.person && !who.two_step && st.runner.config().web.require_two_step && !own(req.uri().path()) {
+        let body = json!({ "error": "set up two-step sign-in first", "needs_two_step": true });
+        return (StatusCode::FORBIDDEN, Json(body)).into_response();
+    }
+    let done = action(&mut req).await;
+    req.extensions_mut().insert(who.clone());
+    let res = next.run(req).await;
+    if let Some((action, target)) = done {
+        let target = res.extensions().get::<Detail>().map_or(target, |d| d.0.clone());
+        let ok = res.status().is_success();
+        st.audit(audit::Entry::new(&who.name, &who.from, action, &target, ok)).await;
+    }
+    res
+}
+
+/// What a request does, for the audit log. None if it only looks at something.
+async fn action(req: &mut Request) -> Option<(&'static str, String)> {
+    let route = req.extensions().get::<MatchedPath>()?.as_str().to_string();
+    let parts: Vec<String> = match req.extract_parts::<RawPathParams>().await {
+        Ok(p) => p.iter().map(|(_, v)| v.to_string()).collect(),
+        Err(_) => Vec::new(),
+    };
+    let query = Query::<HashMap<String, String>>::try_from_uri(req.uri()).map(|q| q.0).unwrap_or_default();
+    let asked = |k: &str| query.get(k).map(String::as_str).unwrap_or_default();
+    let name = parts.first().cloned().unwrap_or_default();
+    let short = |id: &String| id.chars().take(8).collect::<String>();
+    let backup = || parts.get(1).map(|id| format!("backup {} in {name}", short(id))).unwrap_or_default();
+    Some(match (req.method().as_str(), route.trim_start_matches("/api/")) {
+        ("GET", "repositories/{name}/snapshots/{id}/download") => ("download a file", format!("{} from {}", asked("path"), backup())),
+        ("GET", "repositories/{name}/snapshots/{id}/machines/download") => ("download a file", format!("{} of {} from {}", asked("path"), asked("machine"), backup())),
+        ("GET" | "HEAD", _) => return None,
+        (_, "setup/storage/test" | "setup/guests" | "setup/alerts/test" | "account/two-step") if req.method() == Method::POST => return None,
+        (_, "logout") => ("sign out", String::new()),
+        (_, "jobs/{name}/run") => ("start a backup", name),
+        (_, "jobs/{name}/drill") => ("start a restore drill", name),
+        (_, "repositories/{name}/check") => ("start a check", name),
+        (_, "repositories/{name}/snapshots/{id}/trust") => ("clear a ransomware alarm", backup()),
+        (_, "restore") => ("restore files", name),
+        (_, "restore-machine") => ("restore a machine", name),
+        ("POST", "setup/storage") => ("add storage", name),
+        ("DELETE", "setup/storage/{name}") => ("remove storage", name),
+        ("POST", "setup/jobs/{name}") => ("add a job", name),
+        ("PUT", "setup/jobs/{name}") => ("change a job", name),
+        ("DELETE", "setup/jobs/{name}") => ("delete a job", name),
+        ("PUT", "setup/alerts") => ("change the alerts", name),
+        ("POST", "users") => ("add a user", name),
+        ("PUT", "users/{name}") => ("change a user", name),
+        ("DELETE", "users/{name}") => ("delete a user", name),
+        ("PUT", "account/password") => ("change the own password", name),
+        ("PUT", "account/two-step") => ("switch two-step sign-in on", name),
+        ("DELETE", "account/two-step") => ("switch two-step sign-in off", name),
+        (_, other) => ("change", other.to_string()),
+    })
+}
+
+async fn at_least(role: Role, req: Request, next: Next) -> Response {
+    match req.extensions().get::<Who>() {
+        Some(who) if who.role >= role => next.run(req).await,
+        Some(who) => error(StatusCode::FORBIDDEN, format!("this needs the role '{role}'; {} has '{}'", who.name, who.role)),
+        None => error(StatusCode::UNAUTHORIZED, "missing or invalid token"),
+    }
+}
+
+// ---- signing in and people ------------------------------------------------
+
+/// Whether the sign-in asks for a name or only for the token.
+async fn ways_in(State(st): State<AppState>) -> Response {
+    match users::load(&st.runner.config()) {
+        Ok(u) => Json(json!({ "users": !u.is_empty() })).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SignIn {
+    user: String,
+    password: String,
+    code: Option<String>,
+}
+
+fn later(wait: std::time::Duration) -> Response {
+    let minutes = wait.as_secs().div_ceil(60);
+    error(StatusCode::TOO_MANY_REQUESTS, format!("too many wrong tries. Wait {minutes} minute{} and try again", if minutes == 1 { "" } else { "s" }))
+}
+
+async fn sign_in(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(form): Json<SignIn>) -> Response {
+    if forged(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "missing X-CBR header");
+    }
+    let (name, from) = (form.user.trim().to_string(), addr.ip().to_canonical().to_string());
+    let Ok(_turn) = st.checking.acquire().await else { return error(StatusCode::SERVICE_UNAVAILABLE, "cbr is shutting down") };
+    if let Some(wait) = st.guesses.0.wait(&name).max(st.guesses.1.wait(&from)) {
+        return later(wait);
+    }
+    if form.password.len() > 4000 {
+        return error(StatusCode::UNAUTHORIZED, "wrong user name or password");
+    }
+    let (config, user, coded) = (st.runner.config(), name.clone(), form.code.is_some());
+    let checked = tokio::task::spawn_blocking(move || {
+        let answer = users::check(&config, &user, &form.password, form.code.as_deref())?;
+        let stamp = users::load(&config)?.get(&user).map(|u| u.stamp.clone()).unwrap_or_default();
+        anyhow::Ok((answer, stamp))
+    });
+    match checked.await.unwrap_or_else(|e| Err(e.into())) {
+        Ok((Answer::Welcome, stamp)) => {
+            st.guesses.0.succeeded(&name);
+            st.audit(audit::Entry::new(&name, &from, "sign in", "", true)).await;
+            Json(json!({ "token": st.sessions.open(&name, &stamp) })).into_response()
+        }
+        Ok((Answer::NeedsCode, _)) => (StatusCode::UNAUTHORIZED, Json(json!({ "error": "", "needs_code": true }))).into_response(),
+        Ok((Answer::Wrong, _)) => {
+            let blocked = st.guesses.0.failed(&name) | st.guesses.1.failed(&from);
+            warn!("wrong sign-in as '{}' from {from}", name.escape_debug());
+            st.audit(audit::Entry::new(&name, &from, "sign in", if blocked { "wrong too often, has to wait" } else { "" }, false)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            error(StatusCode::UNAUTHORIZED, if coded { "wrong password or code. Each code works once" } else { "wrong user name or password" })
+        }
+        Err(e) => internal(e),
+    }
+}
+
+async fn sign_out(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(token) = bearer(&headers) {
+        st.sessions.close(token);
+    }
+    Json(json!({})).into_response()
+}
+
+async fn account(State(st): State<AppState>, Extension(who): Extension<Who>) -> Response {
+    let users = match users::load(&st.runner.config()) {
+        Ok(u) => u,
+        Err(e) => return internal(e),
+    };
+    let spare = users.get(&who.name).filter(|_| who.person).map(|u| u.spare_codes());
+    Json(json!({ "name": who.name, "role": who.role, "person": who.person, "two_step": who.two_step, "spare_codes": spare,
+        "require_two_step": st.runner.config().web.require_two_step })).into_response()
+}
+
+impl AppState {
+    async fn audit(&self, entry: audit::Entry) {
+        let config = self.runner.config();
+        let _ = tokio::task::spawn_blocking(move || audit::note(&config, entry)).await;
+    }
+
+    /// Do something with the own account after the password was given again.
+    async fn own<T: Send + 'static>(&self, who: &Who, password: String, work: impl FnOnce(&crate::config::Config, &str) -> Result<T> + Send + 'static) -> std::result::Result<T, Response> {
+        if !who.person {
+            return Err(error(StatusCode::UNPROCESSABLE_ENTITY, "you are signed in with the access token, which has no account"));
+        }
+        let Ok(_turn) = self.checking.acquire().await else { return Err(error(StatusCode::SERVICE_UNAVAILABLE, "cbr is shutting down")) };
+        // Someone at an unlocked computer must not be able to guess either.
+        if let Some(wait) = self.guesses.0.wait(&who.name) {
+            return Err(later(wait));
+        }
+        let (config, name) = (self.runner.config(), who.name.clone());
+        let done = tokio::task::spawn_blocking(move || match users::confirm(&config, &name, &password) {
+            Ok(()) => Ok(work(&config, &name)),
+            Err(e) => Err(e),
+        });
+        match done.await.unwrap_or_else(|e| Err(e.into())) {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}"))),
+            Err(e) => {
+                self.guesses.0.failed(&who.name);
+                Err(error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))
+            }
+        }
+    }
+
+    /// Run something that is slow or waits for a file lock.
+    async fn apart<T: Send + 'static>(&self, work: impl FnOnce(&crate::config::Config) -> Result<T> + Send + 'static) -> Result<T> {
+        let config = self.runner.config();
+        tokio::task::spawn_blocking(move || work(&config)).await?
+    }
+}
+
+#[derive(Deserialize)]
+struct NewPassword {
+    current: String,
+    new: String,
+}
+
+async fn change_password(State(st): State<AppState>, Extension(who): Extension<Who>, Json(form): Json<NewPassword>) -> Response {
+    let changed = st.own(&who, form.current, move |config, name| {
+        users::set_password(config, name, &form.new)?;
+        Ok(users::load(config)?.get(name).map(|u| u.stamp.clone()).unwrap_or_default())
+    });
+    match changed.await {
+        // All sign-ins have ended, also this one: here is a new one.
+        Ok(stamp) => Json(json!({ "token": st.sessions.open(&who.name, &stamp) })).into_response(),
+        Err(res) => res,
+    }
+}
+
+async fn offer_two_step(Extension(who): Extension<Who>) -> Response {
+    answer(users::offer(&who.name))
+}
+
+#[derive(Deserialize)]
+struct TwoStepForm {
+    password: String,
+    #[serde(default)]
+    secret: String,
+    #[serde(default)]
+    code: String,
+}
+
+async fn enable_two_step(State(st): State<AppState>, Extension(who): Extension<Who>, Json(form): Json<TwoStepForm>) -> Response {
+    match st.own(&who, form.password, move |config, name| users::enable_two_step(config, name, &form.secret, &form.code)).await {
+        Ok(codes) => Json(json!({ "codes": codes })).into_response(),
+        Err(res) => res,
+    }
+}
+
+async fn disable_two_step(State(st): State<AppState>, Extension(who): Extension<Who>, Json(form): Json<TwoStepForm>) -> Response {
+    match st.own(&who, form.password, users::disable_two_step).await {
+        Ok(()) => Json(json!({})).into_response(),
+        Err(res) => res,
+    }
+}
+
+async fn people(State(st): State<AppState>) -> Response {
+    let users = match users::load(&st.runner.config()) {
+        Ok(u) => u,
+        Err(e) => return internal(e),
+    };
+    Json(users.iter().map(|(name, u)| json!({ "name": name, "role": u.role, "two_step": u.has_two_step(), "last_seen": u.last_seen })).collect::<Vec<_>>()).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewPerson {
+    name: String,
+    role: Role,
+    password: String,
+}
+
+async fn add_person(State(st): State<AppState>, Json(form): Json<NewPerson>) -> Response {
+    let detail = Detail(format!("{} as {}", form.name, form.role));
+    let mut res = answer(st.apart(move |c| users::add(c, &form.name, form.role, &form.password)).await);
+    res.extensions_mut().insert(detail);
+    res
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersonChange {
+    role: Option<Role>,
+    password: Option<String>,
+    #[serde(default)]
+    reset_two_step: bool,
+}
+
+async fn change_person(State(st): State<AppState>, Extension(who): Extension<Who>, Path(name): Path<String>, Json(form): Json<PersonChange>) -> Response {
+    if who.person && who.name == name {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "change your own password on the page of your account; your role can only be changed by someone else");
+    }
+    let what: Vec<String> = [form.role.map(|r| format!("role {r}")), form.password.as_ref().map(|_| "new password".into()), form.reset_two_step.then(|| "two-step sign-in off".into())].into_iter().flatten().collect();
+    let detail = Detail(format!("{name}: {}", what.join(", ")));
+    let done = st.apart(move |c| {
+        // The one that can be refused comes first.
+        if let Some(p) = &form.password {
+            users::set_password(c, &name, p)?;
+        }
+        if let Some(role) = form.role {
+            users::set_role(c, &name, role)?;
+        }
+        if form.reset_two_step {
+            users::disable_two_step(c, &name)?;
+        }
+        Ok(())
+    });
+    let mut res = answer(done.await);
+    res.extensions_mut().insert(detail);
+    res
+}
+
+async fn remove_person(State(st): State<AppState>, Extension(who): Extension<Who>, Path(name): Path<String>) -> Response {
+    if who.person && who.name == name {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "you cannot delete yourself");
+    }
+    answer(st.apart(move |c| users::remove(c, &name)).await)
+}
+
+#[derive(Deserialize)]
+struct Limit {
+    limit: Option<usize>,
+}
+
+async fn audit_log(State(st): State<AppState>, Query(q): Query<Limit>) -> Response {
+    let read = st.apart(move |c| Ok((audit::read(c, q.limit.unwrap_or(100).min(5000))?, audit::verify(c))));
+    match read.await {
+        Ok((entries, whole)) => Json(json!({ "entries": entries, "problem": whole.err().map(|e| format!("{e:#}")) })).into_response(),
+        Err(e) => internal(e),
+    }
 }
 
 impl AppState {
@@ -355,7 +710,7 @@ struct SettingsView<'a> {
     replicas: Vec<&'a str>,
 }
 
-async fn overview(State(st): State<AppState>) -> Response {
+async fn overview(State(st): State<AppState>, Extension(who): Extension<Who>) -> Response {
     let cfg = &*st.runner.config();
     let running = st.runner.running();
     let runs = match st.load_history().await {
@@ -457,7 +812,10 @@ async fn overview(State(st): State<AppState>) -> Response {
         "now": Utc::now().to_rfc3339(),
         "jobs": jobs,
         "repositories": repositories,
-        "manage": cfg.web.manage,
+        "me": { "name": who.name, "role": who.role, "person": who.person },
+        "operate": who.role >= Role::Operator,
+        "restoring": cfg.web.manage && who.role >= Role::Restorer,
+        "manage": cfg.web.manage && who.role >= Role::Admin,
         "restores": restores,
         "readiness": readiness::assess(cfg, &runs, Utc::now()),
     }))
@@ -646,9 +1004,12 @@ async fn test_storage(Json(form): Json<StorageForm>) -> Response {
 }
 
 async fn add_storage(State(st): State<AppState>, Json(form): Json<StorageForm>) -> Response {
+    let detail = Detail(form.name().to_string());
     // In its own task: closing the page must not stop it halfway.
     let runner = st.runner.clone();
-    answer(tokio::spawn(async move { setup::add_storage(&runner, form).await }).await.unwrap_or_else(|e| Err(e.into())))
+    let mut res = answer(tokio::spawn(async move { setup::add_storage(&runner, form).await }).await.unwrap_or_else(|e| Err(e.into())));
+    res.extensions_mut().insert(detail);
+    res
 }
 
 async fn remove_storage(State(st): State<AppState>, Path(name): Path<String>) -> Response {
@@ -730,7 +1091,19 @@ struct RestoreForm {
 }
 
 /// Restore into a new or empty folder, so that nothing can be overwritten.
-async fn restore_now(State(st): State<AppState>, Json(form): Json<RestoreForm>) -> Response {
+async fn restore_now(st: State<AppState>, form: Json<RestoreForm>) -> Response {
+    let what = match form.paths.as_slice() {
+        [] => "everything".into(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+    };
+    let detail = Detail(format!("{what} from backup {} in {} into {}", form.snapshot.chars().take(8).collect::<String>(), form.repository, form.target.display()));
+    let mut res = start_restore(st, form).await;
+    res.extensions_mut().insert(detail);
+    res
+}
+
+async fn start_restore(State(st): State<AppState>, Json(form): Json<RestoreForm>) -> Response {
     if let Err(res) = st.check_repo(&form.repository) {
         return res;
     }
@@ -973,7 +1346,14 @@ struct RestoreMachineForm {
 }
 
 /// Create a VMware machine from its backup. It is a new one; no existing machine is changed.
-async fn restore_machine(State(st): State<AppState>, Json(form): Json<RestoreMachineForm>) -> Response {
+async fn restore_machine(st: State<AppState>, form: Json<RestoreMachineForm>) -> Response {
+    let detail = Detail(format!("{} from backup {} in {} as {}", form.machine, form.snapshot.chars().take(8).collect::<String>(), form.repository, form.name));
+    let mut res = start_machine_restore(st, form).await;
+    res.extensions_mut().insert(detail);
+    res
+}
+
+async fn start_machine_restore(State(st): State<AppState>, Json(form): Json<RestoreMachineForm>) -> Response {
     if let Err(res) = st.check_snapshot(&form.repository, &form.snapshot) {
         return res;
     }
@@ -1095,9 +1475,9 @@ mod tests {
 
     #[test]
     fn token_compare() {
-        assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(users::same(b"abc", b"abc"));
+        assert!(!users::same(b"abc", b"abd"));
+        assert!(!users::same(b"abc", b"abcd"));
     }
 
     #[tokio::test]

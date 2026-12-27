@@ -61,6 +61,9 @@ pub struct WebConfig {
     /// token can then read and write files as the user that runs cbr. Needs a token.
     #[serde(default)]
     pub manage: bool,
+    /// People (see `cbr user`) must set up two-step sign-in before they can do anything.
+    #[serde(default)]
+    pub require_two_step: bool,
 }
 
 /// `[email]`: send job results and reports by e-mail.

@@ -8,6 +8,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230f6e6e'/%3E%3Cpath d='M7 12a5 5 0 1 0 1.6-3.7M8 5v3.6h3.6' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 <script src="setup.js" defer></script>
+<script src="people.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -27,6 +28,7 @@
     </nav>
     <div class="tools">
       <span id="live" class="live">Loading</span>
+      <a id="me" class="me" href="#account" title="Your account" hidden></a>
       <button id="theme" class="quiet" type="button"></button>
       <button id="signout" class="quiet" type="button" hidden>Sign out</button>
     </div>
@@ -99,6 +101,10 @@
     <div id="lost"></div>
   </section>
 
+  <section id="view-account" aria-label="Account" hidden>
+    <div id="account"></div>
+  </section>
+
   <section id="view-setup" aria-label="Setup" hidden>
     <div id="setup"></div>
   </section>
@@ -107,16 +113,6 @@
 <div id="tip" role="tooltip" hidden></div>
 <div id="toast" role="status" aria-live="polite"></div>
 
-<dialog id="login" aria-labelledby="login-title">
-  <form method="dialog">
-    <h2 id="login-title">Sign in</h2>
-    <p>Enter the access token from the <code>[web]</code> section of the cbr config.</p>
-    <input type="text" autocomplete="username" value="cbr" hidden>
-    <label>Access token <input id="token" type="password" autocomplete="current-password" required></label>
-    <p id="login-error" class="error" role="alert"></p>
-    <button class="primary">Sign in</button>
-  </form>
-</dialog>
 <noscript><p class="notice bad">The dashboard needs JavaScript.</p></noscript>
 </body>
 </html>

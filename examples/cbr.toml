@@ -15,6 +15,7 @@ concurrency = 8                     # parallel uploads/downloads
 listen = "127.0.0.1:8484"
 # token = "${CBR_WEB_TOKEN}"        # required to listen on a non-loopback address
 # manage = true                     # change settings and restore from the browser; see `cbr setup`
+# require_two_step = true           # people from `cbr user` must also use a code from their phone
 
 # [email]
 # server = "smtp.example.com"

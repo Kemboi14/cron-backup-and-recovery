@@ -2,6 +2,7 @@
 //! backups to S3 and many other storage backends.
 
 pub mod alarm;
+pub mod audit;
 pub mod backint;
 pub mod backup;
 pub mod boot;
@@ -30,6 +31,7 @@ pub mod setup;
 pub mod sftp;
 pub mod storage;
 pub mod undelete;
+pub mod users;
 pub mod vsphere;
 pub mod web;
 mod vma;

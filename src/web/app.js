@@ -157,20 +157,7 @@ const TOKEN = "cbr-token";
 let signingIn = null;
 
 function signIn(message) {
-  signingIn ??= new Promise((resolve) => {
-    const dialog = $("login");
-    $("login-error").textContent = message;
-    $("token").value = "";
-    dialog.oncancel = (e) => e.preventDefault(); // nothing to see without a token
-    dialog.querySelector("form").onsubmit = (e) => {
-      e.preventDefault();
-      localStorage.setItem(TOKEN, $("token").value.trim());
-      dialog.close();
-      signingIn = null;
-      resolve();
-    };
-    dialog.showModal();
-  });
+  signingIn ??= askSignIn(message).finally(() => { signingIn = null; });
   return signingIn;
 }
 
@@ -188,12 +175,13 @@ async function api(path, options = {}) {
     }
     if (res.status === 401) {
       // Another request may have signed in with a new token meanwhile.
-      if (localStorage.getItem(TOKEN) === token) await signIn(token ? "That token was not accepted." : "");
+      if (localStorage.getItem(TOKEN) === token) await signIn(token ? "Please sign in again." : "");
       continue;
     }
     $("signout").hidden = !token;
     const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || `the server answered ${res.status}`);
+    if (body?.needs_two_step) forceTwoStep();
+    if (!res.ok) throw new Error(body?.error || `the server answered ${res.status}`);
     return body;
   }
 }
@@ -282,7 +270,7 @@ function jobRow(j, missedShown) {
       j.missed && missedShown && "Missed the last one"),
     fact("Size", bytes(j.last_backup?.stats?.total_bytes)),
     h("div", { className: "act" },
-      h("button", { type: "button", "aria-disabled": String(!!j.running_since), "data-focus": "run-" + j.name, "aria-label": `Run ${j.name} now`,
+      overview.operate && h("button", { type: "button", "aria-disabled": String(!!j.running_since), "data-focus": "run-" + j.name, "aria-label": `Run ${j.name} now`,
         onclick: (e) => runJob(j.name, e.currentTarget) }, j.running_since ? "Running" : "Run now")),
     notices(j, missedShown));
 }
@@ -339,7 +327,7 @@ function renderJobs(all) {
     ? [heads("Job", "Last runs", "Last backup", "Next run", "Size", ""),
       together && h("div", { className: "missed extra warning" },
         h("p", {}, h("b", {}, `${missed.length} jobs missed a scheduled run.`), ` cbr or this computer was probably off. Set catch_up = true to make up for this by itself.`),
-        waiting.length > 0 && h("button", { type: "button", "data-focus": "run-missed", onclick: (e) => runAll(waiting, e.currentTarget) }, `Run ${waiting.length === 1 ? "it" : `all ${waiting.length}`} now`)),
+        overview.operate && waiting.length > 0 && h("button", { type: "button", "data-focus": "run-missed", onclick: (e) => runAll(waiting, e.currentTarget) }, `Run ${waiting.length === 1 ? "it" : `all ${waiting.length}`} now`)),
       // One kind of job needs no headings.
       ...(urgent.length && fine.length ? [...group("Needs attention", urgent, "warning"), ...group("No problems", fine, "")] : jobs.map((j) => jobRow(j, together)))]
     : all.length ? empty("No matching jobs", "No job name, folder, repository or tag contains this text.")
@@ -359,7 +347,7 @@ function repoRow(r) {
     h("div", { className: "state" }, h("span", { className: "status " + state }, icon(state), label)),
     fact("Last check", r.last_check ? relative(r.last_check.finished) : "None yet", r.last_check && when(r.last_check.finished)),
     fact("Next check", r.next_check ? relative(r.next_check) : "Manual only", r.next_check && when(r.next_check)),
-    h("div", { className: "act" }, h("button", { type: "button", "aria-disabled": String(!!r.checking_since), "data-focus": "check-" + r.name,
+    h("div", { className: "act" }, overview.operate && h("button", { type: "button", "aria-disabled": String(!!r.checking_since), "data-focus": "check-" + r.name,
       "aria-label": `Check ${r.name} now`, onclick: (e) => checkRepo(r.name, e.currentTarget) }, r.checking_since ? "Checking" : "Check now")),
     summary && ["failed", "warning"].includes(state) && h("div", { className: "extra " + state }, summary));
 }
@@ -446,7 +434,7 @@ function drillRow(j) {
     h("div", { className: "state" }, h("span", { className: "status " + state }, icon(state), label)),
     fact("Last drill", last ? relative(last.finished) : "None yet", last && when(last.finished)),
     fact("Time needed", last && last.status !== "failed" ? duration(last) : "–"),
-    h("div", { className: "act" }, h("button", { type: "button", "aria-disabled": String(!!running_since), "data-focus": "drill-" + j.name, "aria-label": `Test a restore of ${j.name}`,
+    h("div", { className: "act" }, overview.operate && h("button", { type: "button", "aria-disabled": String(!!running_since), "data-focus": "drill-" + j.name, "aria-label": `Test a restore of ${j.name}`,
       title: next ? `Next drill ${relative(next)}` : "Not scheduled", onclick: (e) => drillJob(j.name, e.currentTarget) }, running_since ? "Testing" : "Test restore")),
     last?.messages.length > 0 && !running_since && h("div", { className: "extra " + (state === "success" ? "plain" : state) }, last.messages.join("\n")));
 }
@@ -541,9 +529,9 @@ function renderJobHead(j) {
         h("div", { className: "buttons" },
           overview.manage && h("a", { className: "button", "data-focus": "change", href: "#setup/job/" + encodeURIComponent(j.name) }, "Change"),
           h("button", { type: "button", "data-focus": "snaps", onclick: () => openRestore(j) }, "Restore files"),
-          h("button", { type: "button", "data-focus": "drill", "aria-disabled": String(!!j.drill.running_since), title: "Restores the newest backup to a scratch folder, checks it and deletes it again",
+          overview.operate && h("button", { type: "button", "data-focus": "drill", "aria-disabled": String(!!j.drill.running_since), title: "Restores the newest backup to a scratch folder, checks it and deletes it again",
             onclick: (e) => drillJob(j.name, e.currentTarget) }, j.drill.running_since ? "Testing" : "Test restore"),
-          h("button", { type: "button", className: "primary", "data-focus": "run", "aria-disabled": String(!!j.running_since),
+          overview.operate && h("button", { type: "button", className: "primary", "data-focus": "run", "aria-disabled": String(!!j.running_since),
             onclick: (e) => runJob(j.name, e.currentTarget) }, j.running_since ? "Running" : "Run now"))),
       ...notices(j),
       h("dl", { className: "figures" }, figures.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v)))),
@@ -556,7 +544,7 @@ let screensOf = null;
 async function loadScreens(j) {
   const box = $("job-screens");
   const key = j.name + (j.drill.last?.finished || "");
-  if (!overview.manage || !j.settings.boot_test) {
+  if (!overview.restoring || !j.settings.boot_test) {
     screensOf = null;
     return render(box, "none", () => null);
   }
@@ -765,7 +753,7 @@ function openSnap(s, quiet = false) {
     h("div", { className: "machines-in", id: "machines", hidden: true }),
     h("div", { className: "files", id: "files" }),
     h("div", { className: "command", id: "command" }));
-  if (overview.manage) loadMachines(s);
+  if (overview.restoring) loadMachines(s);
   // Start in the folder that was backed up instead of at the root of the disk.
   const source = s.paths.length === 1 ? s.paths[0].replaceAll("\\", "/").replace(/^\/+/, "") : "";
   // Going through older versions of the same job: stay in the folder.
@@ -842,7 +830,7 @@ function renderFiles(list, query) {
   const row = (e) => {
     const inherited = parentsPicked(e.path);
     const name = query ? h("span", {}, e.name, h("small", {}, "/" + e.path)) : h("span", {}, e.name);
-    const save = overview.manage && e.kind === "file" && h("button", { type: "button", className: "link get", "aria-label": `Download ${e.name}`, onclick: (ev) => downloadFile(e, ev.currentTarget) }, "Download");
+    const save = overview.restoring && e.kind === "file" && h("button", { type: "button", className: "link get", "aria-label": `Download ${e.name}`, onclick: (ev) => downloadFile(e, ev.currentTarget) }, "Download");
     const label = e.kind === "dir"
       ? h("button", { type: "button", className: "link", onclick: () => go(e.path) }, name) : name;
     return h("tr", {},
@@ -892,7 +880,7 @@ function buildCommand() {
     summary.textContent = restore.picked.size ? `Restore ${plural(restore.picked.size, "selected item")}` : "Restore the whole snapshot";
     const danger = restore.original && restore.overwrite && !restore.dry;
     note.className = "note" + (danger ? " extra warning" : "");
-    note.textContent = overview.manage && !restore.original ? "Choose a new or empty folder. Your current files are not touched, and every restored file is checked."
+    note.textContent = overview.restoring && !restore.original ? "Choose a new or empty folder. Your current files are not touched, and every restored file is checked."
       : restore.dry ? "This only lists what would be restored. Turn off \"Preview only\" when the list looks right."
       : danger ? "Files that changed since this snapshot are replaced with their older version."
         : restore.original ? "Only missing files are put back. Existing files stay as they are."
@@ -902,11 +890,11 @@ function buildCommand() {
   const folder = h("input", { type: "text", value: restore.target, spellcheck: false, "aria-label": "Folder to restore into",
     oninput: (e) => { restore.target = e.target.value.trim(); update(); } });
   const place = (label, original) => h("label", {}, h("input", { type: "radio", name: "place", checked: restore.original === original,
-    onchange: () => { restore.original = original; if (overview.manage) buildCommand(); else update(); } }), label);
+    onchange: () => { restore.original = original; if (overview.restoring) buildCommand(); else update(); } }), label);
   update();
   const check = (label, get, set) => h("label", {}, h("input", { type: "checkbox", checked: get(), onchange: (e) => { set(e.target.checked); update(); } }), label);
   // From the dashboard only into a new folder: there nothing can be overwritten.
-  if (overview.manage && !restore.original) {
+  if (overview.restoring && !restore.original) {
     const browse = h("button", { type: "button", onclick: async () => { const p = await chooseFolder(restore.target); if (p) { folder.value = restore.target = p; update(); } } }, "Browse");
     note.className = "note";
     $("command").replaceChildren(summary, h("div", { className: "row" }, place("Into a separate folder", false), folder, browse, place("Back to the original place", true)), note,
@@ -947,7 +935,7 @@ async function copy(value, element, done = "Command copied") {
 
 // ---- page ----------------------------------------------------------------
 
-const VIEWS = ["jobs", "job", "activity", "restore", "emergency", "setup"];
+const VIEWS = ["jobs", "job", "activity", "restore", "emergency", "setup", "account"];
 let view = null;
 
 function route() {
@@ -975,7 +963,7 @@ function route() {
     next = "setup";
     if (view === "setup" && overview) {
       scrollTo(0, 0);
-      return void renderSetup();
+      return void loadPeople().then(renderSetup);
     }
     setupKey = null;
   }
@@ -996,7 +984,8 @@ function enterView() {
   if (view === "job") loadJob().catch(showOffline);
   if (view === "activity") loadRuns().catch(showOffline);
   if (view === "restore") loadSnaps();
-  if (view === "setup") loadAlertsText().then(renderSetup);
+  if (view === "setup") Promise.all([loadAlertsText(), loadPeople()]).then(renderSetup);
+  if (view === "account") { delete $("account").dataset.open; renderAccount(); }
 }
 
 function fillSelect(select, names, first) {
@@ -1043,6 +1032,9 @@ async function refresh() {
     document.title = (bad ? `(${bad} failed) ` : "") + "Backup and Recovery";
     fillSelect($("f-job"), [...data.jobs.map((j) => j.name), ...data.jobs.filter((j) => j.drill.last).map((j) => DRILL + j.name), ...data.repositories.map((r) => CHECK + r.name)], "All jobs");
     fillSelect($("r-repo"), data.repositories.map((r) => r.name));
+    $("me").hidden = !data.me.person;
+    $("me").textContent = data.me.name;
+    document.querySelector('nav a[href="#setup"]').hidden = data.me.person && data.me.role !== "admin";
     renderHealth(data.jobs, data.repositories);
     renderJobs(data.jobs);
     renderRepos(data.repositories);
@@ -1077,8 +1069,7 @@ $("theme").addEventListener("click", () => {
   setTheme(next);
 });
 $("signout").addEventListener("click", () => {
-  localStorage.removeItem(TOKEN);
-  location.reload();
+  signOut();
 });
 for (const id of ["f-job", "f-status"]) {
   $(id).addEventListener("change", () => { runLimit = 50; loadRuns().catch(showOffline); });

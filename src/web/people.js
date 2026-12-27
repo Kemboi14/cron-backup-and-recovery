@@ -1,0 +1,244 @@
+"use strict";
+
+// Signing in, the own account, people and the audit log. Uses the helpers of app.js and setup.js.
+
+const ROLES = [
+  ["viewer", "Viewer: sees jobs, results and file names"],
+  ["operator", "Operator: also starts backups, checks and drills"],
+  ["restorer", "Restorer: also restores and downloads backed-up files"],
+  ["admin", "Administrator: everything, also settings and people"],
+];
+const roleName = (role) => ROLES.find(([r]) => r === role)?.[1].split(":")[0] || role;
+const codeInput = (props) => h("input", { type: "text", inputMode: "text", autocomplete: "one-time-code", spellcheck: false, maxLength: 24, ...props });
+
+// ---- signing in ----------------------------------------------------------
+
+/** Ask for a name and password, or for the access token where there are no people. */
+async function askSignIn(message) {
+  const ways = await fetch("api/login").then((r) => r.json()).catch(() => ({}));
+  return new Promise((resolve) => {
+    let byToken = !ways.users;
+    let coded = false;
+    const user = h("input", { type: "text", autocomplete: "username", autocapitalize: "none", spellcheck: false });
+    const password = h("input", { type: "password", autocomplete: "current-password" });
+    const code = codeInput();
+    const token = h("input", { type: "password", autocomplete: "off" });
+    const problem = h("p", { className: "error", role: "alert" }, message);
+    const about = h("p", {});
+    const button = h("button", { className: "primary" }, "Sign in");
+    const rows = { user: h("label", {}, "User", user), password: h("label", {}, "Password", password),
+      code: h("label", {}, "Code from the app, or a spare code", code), token: h("label", {}, "Access token", token) };
+    const swap = h("button", { type: "button", className: "link", hidden: !ways.users, onclick: () => { byToken = !byToken; coded = false; problem.textContent = ""; show(); } });
+    const show = () => {
+      rows.user.hidden = rows.password.hidden = byToken || coded;
+      rows.code.hidden = byToken || !coded;
+      rows.token.hidden = !byToken;
+      swap.textContent = byToken ? "Sign in with a name" : "Use the access token";
+      about.textContent = byToken ? "Enter the access token that `cbr setup` prints on the server.".replaceAll("`", "") : coded ? `Two-step sign-in for ${user.value.trim()}` : "";
+      about.hidden = !about.textContent;
+      (byToken ? token : coded ? code : user).focus();
+    };
+    const form = h("form", { method: "dialog", noValidate: true }, h("h2", {}, "Sign in"), about, Object.values(rows), problem, button, swap);
+    const dialog = h("dialog", { "aria-label": "Sign in" }, form);
+    dialog.addEventListener("cancel", (e) => e.preventDefault()); // nothing to see without signing in
+    const done = (value) => {
+      localStorage.setItem(TOKEN, value);
+      dialog.close();
+      dialog.remove();
+      resolve();
+    };
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (byToken) return token.value.trim() ? done(token.value.trim()) : token.focus();
+      if (button.disabled) return;
+      button.disabled = true;
+      problem.textContent = "";
+      try {
+        const res = await fetch("api/login", { method: "POST", headers: { "X-CBR": "1", "Content-Type": "application/json" },
+          body: JSON.stringify({ user: user.value.trim(), password: password.value, code: coded ? code.value.trim() : null }) });
+        const body = await res.json().catch(() => ({}));
+        if (res.ok) return done(body.token);
+        if (body.needs_code) coded = true;
+        else problem.textContent = sentence(body.error || `the server answered ${res.status}`);
+        code.value = "";
+      } catch {
+        problem.textContent = "The cbr daemon is not reachable.";
+      } finally {
+        button.disabled = false;
+      }
+      show();
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+    show();
+  });
+}
+const sentence = (s) => s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? "" : ".");
+
+async function signOut() {
+  await api("logout", { method: "POST" }).catch(() => {});
+  localStorage.removeItem(TOKEN);
+  location.reload();
+}
+
+// ---- two-step sign-in ----------------------------------------------------
+
+function qrPicture(rows) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  const size = rows.length + 8; // a white border of 4 is part of the code
+  svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "QR code for the authenticator app");
+  svg.setAttribute("shape-rendering", "crispEdges");
+  const path = (fill, d) => {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("fill", fill);
+    p.setAttribute("d", d);
+    svg.append(p);
+  };
+  path("#fff", `M0 0h${size}v${size}H0z`);
+  path("#000", rows.flatMap((row, y) => [...row].map((c, x) => (c === "#" ? `M${x + 4} ${y + 4}h1v1h-1z` : ""))).join(""));
+  svg.classList.add("qr");
+  return svg;
+}
+
+/** The steps to switch it on. `done` is called when the spare codes are saved. */
+async function twoStepSteps(done) {
+  const offer = await api("account/two-step", { method: "POST" });
+  const password = secret({ autocomplete: "current-password" });
+  const code = codeInput({ inputMode: "numeric" });
+  const box = h("div", {});
+  const form = formOf([
+    h("ol", { className: "steps" },
+      h("li", {}, h("p", {}, "Scan this with an authenticator app, such as Google Authenticator, Microsoft Authenticator or Aegis."), qrPicture(offer.picture),
+        h("details", {}, h("summary", {}, "No camera?"), h("p", { className: "help" }, "Type this key into the app: "), h("code", { className: "key" }, offer.secret.match(/.{4}/g).join(" ")))),
+      h("li", {}, field("Code that the app shows now", code)),
+      h("li", {}, field("Your password", password))),
+  ], [mainButton("Switch on")], (f) => f.busy("Checking…", async () => {
+    const { codes } = await api("account/two-step", { method: "PUT", body: JSON.stringify({ password: password.value, secret: offer.secret, code: code.value.replaceAll(" ", "") }) });
+    const list = h("pre", { className: "sample", tabIndex: 0 }, codes.join("\n"));
+    box.replaceChildren(h("h3", {}, "Keep these spare codes"),
+      h("p", { className: "help" }, "Each works once instead of the app, for the day the phone is lost. They are not shown again. Print them, or keep them in a password manager."),
+      list, h("div", { className: "row" }, h("button", { type: "button", onclick: () => copy(codes.join("\n"), list, "Codes copied") }, "Copy"),
+        h("button", { type: "button", className: "primary", onclick: done }, "I have saved them")));
+  }));
+  box.append(form);
+  return box;
+}
+
+let forcing = false;
+/** The server wants two-step sign-in before anything else. */
+async function forceTwoStep() {
+  if (forcing) return;
+  forcing = true;
+  const el = h("dialog", { className: "wide", "aria-label": "Two-step sign-in" }, h("h2", {}, "Set up two-step sign-in"),
+    h("p", { className: "about" }, "It is required here. From now on you need your password and a code from your phone."),
+    await twoStepSteps(() => location.reload()), h("button", { type: "button", className: "link", onclick: signOut }, "Sign out"));
+  el.addEventListener("cancel", (e) => e.preventDefault());
+  document.body.append(el);
+  el.showModal();
+}
+
+// ---- the own account -----------------------------------------------------
+
+async function renderAccount() {
+  const box = $("account");
+  if (box.dataset.open) return; // forms are built once
+  box.dataset.open = "1";
+  let a;
+  try {
+    a = await api("account");
+  } catch (e) {
+    delete box.dataset.open;
+    return box.replaceChildren(h("p", { className: "notice bad" }, e.message));
+  }
+  const again = () => { delete box.dataset.open; return renderAccount(); };
+  if (!a.person) {
+    return box.replaceChildren(...title("Account", localStorage.getItem(TOKEN) ? "You are signed in with the access token. Everyone who has it can do everything, and the audit log cannot tell them apart." : "Nobody needs to sign in here, because only this computer can open the page."),
+      overview.manage ? h("a", { className: "button primary", href: "#setup/person" }, "Add a person") : h("p", { className: "muted" }, "Add people on the server with: cbr user add NAME --role admin"));
+  }
+  const current = secret({ autocomplete: "current-password" }), first = secret(), second = secret();
+  const passwords = formOf([group("Password", null, field("Current password", current), field("New password", first, "At least 10 characters."), field("New password again", second))],
+    [mainButton("Change password")], (f) => f.busy("Saving…", async () => {
+      if (first.value !== second.value) throw new Error("The two new passwords are different.");
+      const { token } = await api("account/password", { method: "PUT", body: JSON.stringify({ current: current.value, new: first.value }) });
+      localStorage.setItem(TOKEN, token);
+      for (const i of [current, first, second]) i.value = "";
+      toast("Password changed. You are signed out everywhere else");
+    }));
+  const two = h("section", { className: "panel form-part two-step" }, h("h3", {}, "Two-step sign-in"));
+  if (a.two_step) {
+    const password = secret({ autocomplete: "current-password" });
+    two.append(h("p", {}, h("span", { className: "status success" }, icon("success"), "On")),
+      h("p", { className: "help" }, `${plural(a.spare_codes, "spare code")} left. To get new ones or to use another phone, switch it off and on again.`),
+      formOf([field("Your password", password)], [mainButton("Switch off")], (f) => f.busy("Switching off…", async () => {
+        await api("account/two-step", { method: "DELETE", body: JSON.stringify({ password: password.value }) });
+        toast("Two-step sign-in is off");
+        again();
+      })));
+  } else {
+    two.append(h("p", { className: "help" }, "A stolen password is then not enough: signing in also needs a code from your phone."),
+      h("button", { type: "button", onclick: async (e) => {
+        try { e.target.replaceWith(await twoStepSteps(() => { toast("Two-step sign-in is on"); again(); })); } catch (err) { toast(err.message); }
+      } }, "Set up"));
+  }
+  box.replaceChildren(...title(a.name, ROLES.find(([r]) => r === a.role)[1] + "."), h("div", { className: "account" }, passwords, two));
+}
+
+// ---- people --------------------------------------------------------------
+
+let people = [];
+async function loadPeople() {
+  if (overview?.manage) people = await api("users").catch(() => []);
+}
+
+const peopleRows = (row, link) => (people.length ? people.map((p) => row(p.name, [roleName(p.role), p.two_step ? "two-step sign-in" : "password only", p.last_seen ? `last here ${relative(p.last_seen)}` : "never signed in"].join(" · "),
+  overview.me.person && overview.me.name === p.name ? h("a", { className: "button", href: "#account" }, "Your account") : link("#setup/person/" + part(p.name), "Change", p.name)))
+  : [empty("Only the access token so far", "Give everyone a name and a role. Then the audit log shows who did what.")]);
+
+function personForm(name) {
+  const p = people.find((x) => x.name === name);
+  if (name && !p) return [empty("Nobody with this name", "Go back to Setup.")];
+  const who = text("", { autocapitalize: "none", autofocus: true });
+  const role = select(ROLES, p?.role || "viewer");
+  const password = secret();
+  const make = h("button", { type: "button", onclick: () => { password.type = "text"; password.value = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => "abcdefghjkmnpqrstuvwxyz23456789"[b % 31]).join("").match(/.{4}/g).join("-"); } }, "Make one");
+  const note = h("p", { className: "help" }, "Restorers and administrators can read everything that is in the backups, and write files on this computer as the user that runs cbr.");
+  const reset = p?.two_step && tick("Switch two-step sign-in off", false, "For someone who lost the phone and the spare codes.");
+  const el = formOf([group(null, null, !p && field("Name", who), field("Role", role), note,
+    field(p ? "New password" : "Password", password, p ? "Leave this empty to keep the old one. A new one signs this person out everywhere." : "At least 10 characters. They can change it after signing in.", make), reset)],
+  [mainButton(p ? "Save" : "Add"), p && h("button", { type: "button", className: "danger", onclick: async () => {
+    if (!await confirmBox(`Delete ${name}?`, "This person is signed out at once and cannot come in again.", "Delete")) return;
+    try { await api("users/" + part(name), { method: "DELETE" }); toast(`${name} deleted`); location.hash = "setup"; } catch (e) { toast(e.message); }
+  } }, "Delete"), cancel()].filter(Boolean), (f) => f.busy("Saving…", async () => {
+    if (p) await api("users/" + part(name), { method: "PUT", body: JSON.stringify({ role: role.value === p.role ? null : role.value, password: password.value || null, reset_two_step: !!reset?.box?.checked }) });
+    else await api("users", { method: "POST", body: JSON.stringify({ name: who.value.trim(), role: role.value, password: password.value }) });
+    toast(p ? "Saved" : `${who.value.trim()} can sign in now`);
+    location.hash = "setup";
+  }));
+  return [...title(p ? name : "Add a person"), el];
+}
+
+// ---- audit log -----------------------------------------------------------
+
+async function auditPage(limit = 100) {
+  const { entries, problem } = await api("audit?limit=" + limit);
+  const find = h("input", { type: "search", placeholder: "Find a person or action", "aria-label": "Find a person or action", oninput: () => fill() });
+  const body = h("tbody", {});
+  const fill = () => {
+    const q = find.value.trim().toLowerCase();
+    const shown = entries.filter((e) => !q || [e.who, e.from, e.action, e.target].some((t) => t?.toLowerCase().includes(q)));
+    body.replaceChildren(...shown.map((e) => h("tr", {},
+      h("td", { className: "nowrap" }, when(e.time)), h("td", {}, h("b", {}, e.who), h("small", {}, e.from)),
+      h("td", {}, sentence(e.action).slice(0, -1), e.target && h("small", {}, e.target)), h("td", {}, e.ok ? "" : h("span", { className: "status failed" }, icon("failed"), "Refused or failed")))));
+    if (!shown.length) body.append(h("tr", {}, h("td", { colSpan: 4 }, empty("Nothing found", entries.length ? "No line contains this text." : "Sign-ins and changes appear here."))));
+  };
+  fill();
+  const more = entries.length === limit && h("button", { type: "button", onclick: async () => {
+    try { const page = await auditPage(limit * 5); $("setup").replaceChildren($("setup").firstChild, ...page); } catch (e) { toast(e.message); }
+  } }, "Show older lines");
+  return [...title("Audit log", "Every sign-in and every change made here or with cbr user, newest first."),
+    problem && h("p", { className: "notice bad", role: "alert" }, `Someone may have changed the log: ${problem}`),
+    h("div", { className: "filters" }, find), h("div", { className: "panel audit" }, h("table", {}, h("thead", {}, h("tr", {}, ["Time", "Who", "What", ""].map((t) => h("th", { scope: "col" }, t)))), body)), more].filter(Boolean);
+}

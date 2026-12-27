@@ -1,6 +1,6 @@
 [package]
 name = "cron-backup-recovery"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "Cron Backup and Recovery (cbr): scheduled, deduplicated, encrypted backups to S3 and many other storage backends"
 license = "Apache-2.0"
@@ -59,13 +59,17 @@ lz4_flex = "0.11"
 walkdir = "2"
 globset = "0.4"
 hex = "0.4"
+# Two-step sign-in: the codes are HMAC-SHA1 by definition.
+hmac = "0.12"
+sha1 = "0.10"
+qrcodegen = "1.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 humansize = "2"
 gethostname = "0.5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies", "stream"] }
 roxmltree = "0.20"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
 rpassword = "7"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
 # SFTP protocol; the connection itself is made by the system `ssh` program.

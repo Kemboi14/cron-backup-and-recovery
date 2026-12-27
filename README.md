@@ -14,6 +14,7 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 | Feature | Description |
 |---|---|
 | **Web dashboard** | `cbr daemon` serves a browser console: overall health, live progress, run history, a file browser for every snapshot and a "Run now" button. After `cbr setup` it also adds storage, jobs and alerts, restores into a new folder and downloads single files. Light and dark, desktop and phone. |
+| **People and roles** | Viewers, operators, restorers and administrators, each with their own password and, if wanted, two-step sign-in. An audit log shows who did what. |
 | **Forever-incremental** | After the first full backup, only changed data is read and uploaded. Files with an unchanged size, mtime and ctime are not even re-read. |
 | **Global deduplication** | Content-defined chunking (FastCDC, ~1 MiB chunks) dedups across files, snapshots, jobs and machines that share a repository. Chunking, hashing and encryption run on all CPU cores (up to 8). |
 | **Compression** | LZ4, used only when it actually shrinks a chunk. |
@@ -627,10 +628,43 @@ A useful alert is a job without a recent backup, whatever the reason:
 `check:REPOSITORY`: `cbr_job_last_status{job=~"check:.*"} == 2` means a failed check, and
 `drill:JOB` a restore drill.
 
+### People, roles and the audit log
+
+The access token opens everything and does not tell people apart. Give each person a name instead,
+under Setup → People or on the server:
+
+```sh
+cbr user add maria --role operator     # asks for a password
+cbr user list                          # also: role, password, reset-two-step, remove
+cbr audit                              # who did what; --verify looks for changed lines
+```
+
+| Role | May |
+|---|---|
+| `viewer` | see jobs, results and the names of files in backups |
+| `operator` | also start backups, checks and restore drills |
+| `restorer` | also restore and download everything that is in the backups |
+| `admin` | everything, also settings, people and clearing a ransomware alarm |
+
+* A restorer can write backed-up files into new folders on the server as the user that runs `cbr`.
+  Where that is root, give this role only to people you would trust with root.
+* **Two-step sign-in:** everyone can switch it on under their name at the top, with any authenticator
+  app, and gets eight spare codes. `require_two_step = true` in `[web]` makes it a duty for people;
+  the access token is not affected, so keep it locked away.
+* After five wrong passwords a name has to wait, first 30 seconds and at most 16 minutes. The access
+  token still works then. A sign-in lasts 12 hours, or until `cbr` restarts.
+* The audit log is `audit.jsonl` in the state folder. It has sign-ins, everything started, restored,
+  downloaded or changed in the dashboard, and `cbr user` commands; not other commands. Each line has
+  a checksum of the one before, so a changed line shows. Whoever can write the file could still make
+  a new one or cut off its end: copy it, or the checksum that `--verify` prints, to another computer.
+* Passwords cross the network in plain text unless you use HTTPS or an SSH tunnel, as above.
+
 ## Commands
 
 | Command | Purpose |
 |---|---|
+| `user add/list/role/password/reset-two-step/remove` | People who may use the dashboard, and their roles |
+| `audit` | Who signed in to the dashboard and what they changed |
 | `init -r REPO [--no-encryption]` | Create a repository |
 | `run JOB... \| --all` | Run jobs now (hooks, backup, retention, copy, notify) |
 | `backup -r REPO PATH... [--job N] [-e GLOB]` | Ad-hoc backup |
