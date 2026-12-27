@@ -20,6 +20,8 @@ pub struct Config {
     #[serde(default)]
     pub web: WebConfig,
     pub backint: Option<BackintConfig>,
+    /// Mail server for alerts and reports.
+    pub email: Option<EmailConfig>,
     /// The file this was loaded from.
     #[serde(skip)]
     pub file: Option<PathBuf>,
@@ -50,6 +52,46 @@ pub struct WebConfig {
     pub listen: Option<String>,
     /// Access token (may be `${ENV_VAR}`). Required when listening on a non-loopback address.
     pub token: Option<String>,
+    /// Allow changing the settings and restoring files from the dashboard. Whoever has the
+    /// token can then read and write files as the user that runs cbr. Needs a token.
+    #[serde(default)]
+    pub manage: bool,
+}
+
+/// `[email]`: send job results and reports by e-mail.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct EmailConfig {
+    pub server: String,
+    /// Default: 587, or 465 with `security = "tls"`, or 25 with "none".
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub security: MailSecurity,
+    pub username: Option<String>,
+    /// May be `${ENV_VAR}` or `${file:PATH}`.
+    pub password: Option<String>,
+    pub from: String,
+    pub to: Vec<String>,
+    /// Which job results are mailed.
+    #[serde(default = "problems_only")]
+    pub on: WebhookOn,
+    /// When to send a summary of all jobs (cron expression). Unset = never.
+    pub report_schedule: Option<String>,
+}
+
+fn problems_only() -> WebhookOn {
+    WebhookOn::Problems
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MailSecurity {
+    /// Connect in plain text, then switch to TLS before anything is sent.
+    #[default]
+    Starttls,
+    Tls,
+    /// No encryption: only for a mail server on this computer or a trusted network.
+    None,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,6 +186,10 @@ pub struct RepoConfig {
     pub check_schedule: Option<String>,
     /// Share of the stored data to download and verify in each scheduled check, 0-100.
     pub check_data_percent: Option<u8>,
+    /// The storage refuses to delete or change data for some time (object lock). This only
+    /// tells `cbr ready`; the lock itself is set at the provider.
+    #[serde(default)]
+    pub immutable: bool,
 }
 
 /// A backup job: what to back up, where, and when.
@@ -275,6 +321,12 @@ impl Config {
                 bail!("repository '{name}': check_data_percent must be between 0 and 100");
             }
         }
+        if let Some(mail) = &self.email {
+            crate::notify::check(mail).context("[email]")?;
+        }
+        if self.web.manage && self.web.token.is_none() {
+            bail!("[web] manage = true needs a token");
+        }
         if let Some(b) = &self.backint {
             if !self.repositories.contains_key(&b.repository) {
                 bail!("[backint] references unknown repository '{}'", b.repository);
@@ -286,6 +338,9 @@ impl Config {
             }
             if name.starts_with(crate::scheduler::CHECK_PREFIX) {
                 bail!("job name '{name}' is reserved for repository checks");
+            }
+            if name.starts_with(crate::scheduler::RESTORE_PREFIX) {
+                bail!("job name '{name}' is reserved for restores");
             }
             if name.starts_with(crate::drill::DRILL_PREFIX) {
                 bail!("job name '{name}' is reserved for restore drills");
@@ -418,7 +473,11 @@ impl RepoConfig {
     }
 }
 
-/// Replace `${NAME}` with the value of environment variable NAME.
+/// `${file:PATH}` in a value stands for the content of that file.
+pub const FILE_REF: &str = "file:";
+
+/// Replace `${NAME}` with the value of environment variable NAME, and `${file:PATH}` with the
+/// content of a file.
 pub fn expand_env(input: &str) -> Result<String> {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -429,9 +488,14 @@ pub fn expand_env(input: &str) -> Result<String> {
             .find('}')
             .with_context(|| format!("unterminated ${{ in '{input}'"))?;
         let name = &after[..end];
-        let value = std::env::var(name)
-            .with_context(|| format!("environment variable {name} is not set"))?;
-        out.push_str(&value);
+        if let Some(path) = name.strip_prefix(FILE_REF) {
+            let text = std::fs::read_to_string(path).with_context(|| format!("reading the secret in {path}"))?;
+            out.push_str(text.trim_end_matches(['\r', '\n']));
+        } else {
+            let value = std::env::var(name)
+                .with_context(|| format!("environment variable {name} is not set"))?;
+            out.push_str(&value);
+        }
         rest = &after[end + 1..];
     }
     out.push_str(rest);

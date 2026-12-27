@@ -255,6 +255,25 @@ enum Command {
     Validate,
     /// List configured jobs and their next run
     Jobs,
+    /// Set up the dashboard for managing cbr: storage, jobs, alerts and restores in the browser
+    Setup,
+    /// Bring back a repository that was deleted in a bucket with versioning or object lock
+    Undelete {
+        #[command(flatten)]
+        repo: RepoArg,
+        /// Also undo changes made after this moment, e.g. "2026-12-24 18:00"
+        #[arg(long)]
+        before: Option<String>,
+        /// Only list what would be put back
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Summary of the last 7 days
+    Report {
+        /// Send it by e-mail instead of printing it
+        #[arg(long)]
+        send: bool,
+    },
     /// Run the scheduler: execute jobs on their cron schedules
     Daemon {
         /// Also serve the web dashboard on this address, e.g. 127.0.0.1:8484
@@ -328,6 +347,17 @@ fn ask_new_password(name: &str) -> Result<String> {
     Ok(a)
 }
 
+/// A moment in local time.
+fn parse_time(text: &str) -> Result<DateTime<Utc>> {
+    if let Ok(t) = DateTime::parse_from_rfc3339(text) {
+        return Ok(t.with_timezone(&Utc));
+    }
+    let t = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M")
+        .with_context(|| format!("'{text}' is not a time; write it like \"2026-12-24 18:00\""))?;
+    let t = t.and_local_timezone(Local).earliest().context("this local time does not exist")?;
+    Ok(t.with_timezone(&Utc))
+}
+
 /// Let `cbr ls ... | head` end quietly instead of with a "broken pipe" panic.
 fn quiet_broken_pipe() {
     #[cfg(unix)]
@@ -354,6 +384,9 @@ fn validate_config(config: &Config) -> i32 {
     }
     if let Some(token) = &config.web.token {
         check("web token".into(), cron_backup_recovery::config::expand_env(token).map(|_| ()));
+    }
+    if let Some(mail) = &config.email {
+        check("e-mail".into(), cron_backup_recovery::config::expand_env(mail.password.as_deref().unwrap_or_default()).map(|_| ()));
     }
     for (name, job) in &config.jobs {
         // Sources, schedules and patterns were checked while loading.
@@ -552,6 +585,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
         Command::Ready { json } => {
             let findings = readiness::assess(&config, &scheduler::read_history(&config, usize::MAX)?, Utc::now());
             let worst = findings.iter().map(|f| f.level).max().unwrap_or(Level::Ok);
+            quiet_broken_pipe();
             if json {
                 println!("{}", serde_json::to_string_pretty(&findings)?);
             } else {
@@ -958,6 +992,39 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
+            }
+        }
+
+        Command::Setup => {
+            let path = cli.config.clone().unwrap_or_else(Config::default_path);
+            let (listen, token) = cron_backup_recovery::setup::prepare(&path)?;
+            println!("The dashboard can now manage cbr. Settings: {}\n", path.display());
+            println!("1. Start cbr, or restart it if it runs already: `cbr daemon`, or restart its service.");
+            println!("2. Open this link. It signs you in, so do not share it:\n");
+            println!("   http://{listen}/#token={token}\n");
+            println!("Whoever has this token can read and write files as the user that runs cbr.");
+        }
+
+        Command::Undelete { repo, before, dry_run } => {
+            let before = before.map(|t| parse_time(&t)).transpose()?;
+            let op = storage::build_operator(&config.repository(&repo.repo)?)?;
+            let r = cron_backup_recovery::undelete::undelete(&op, before, dry_run).await?;
+            let what = if dry_run { "would be put back" } else { "put back" };
+            println!("{} files looked at, {} {what}", r.looked_at, r.restored.len());
+            if !dry_run {
+                println!("now run `cbr check -r {} --read-data` to verify all of it", repo.repo);
+            }
+        }
+
+        Command::Report { send } => {
+            if send {
+                cron_backup_recovery::notify::send_report(&config).await?;
+                println!("report sent");
+            } else {
+                let runs = scheduler::read_history(&config, usize::MAX)?;
+                let (subject, text) = cron_backup_recovery::notify::report(&config, &runs, 7);
+                quiet_broken_pipe();
+                println!("{subject}\n\n{text}");
             }
         }
 

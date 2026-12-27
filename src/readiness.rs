@@ -158,6 +158,7 @@ pub fn assess(config: &Config, runs: &[JobRun], now: DateTime<Utc>) -> Vec<Findi
     let mut fresh = Question::new("backups");
     let mut copies = Question::new("copies");
     let mut away = Question::new("away");
+    let mut locked = Question::new("locked");
     let mut intact = Question::new("intact");
     let mut drills = Question::new("drills");
 
@@ -189,6 +190,9 @@ pub fn assess(config: &Config, runs: &[JobRun], now: DateTime<Utc>) -> Vec<Findi
 
         if job.copy_to.is_empty() {
             copies.add(Level::Advice, name, format!("only in {}", job.repository));
+        }
+        if !std::iter::once(&job.repository).chain(&job.copy_to).filter_map(|r| config.repositories.get(r)).any(|r| r.immutable) {
+            locked.add(Level::Advice, name, "someone with control of this computer could delete every copy");
         }
         let best = std::iter::once(&job.repository)
             .chain(&job.copy_to)
@@ -236,11 +240,11 @@ pub fn assess(config: &Config, runs: &[JobRun], now: DateTime<Utc>) -> Vec<Findi
     }
 
     let mut alerts = Question::new("alerts");
-    let silent: Vec<&str> = match config.general.webhook_url {
-        Some(_) => Vec::new(),
-        None => config.jobs.iter().filter(|(_, j)| j.webhook_url.is_none()).map(|(n, _)| n.as_str()).collect(),
+    let silent: Vec<&str> = match config.email.is_some() || config.general.webhook_url.is_some() {
+        true => Vec::new(),
+        false => config.jobs.iter().filter(|(_, j)| j.webhook_url.is_none()).map(|(n, _)| n.as_str()).collect(),
     };
-    silent.iter().for_each(|n| alerts.add(Level::Advice, n, "no webhook"));
+    silent.iter().for_each(|n| alerts.add(Level::Advice, n, "no alerts"));
 
     vec![
         fresh.answer("Every job has a recent backup", "Some data has no recent backup",
@@ -249,6 +253,8 @@ pub fn assess(config: &Config, runs: &[JobRun], now: DateTime<Utc>) -> Vec<Findi
             "Add a repository on another computer or in the cloud and list it in `copy_to` of the job. If this is a disk you unplug or a synced folder, this advice does not apply."),
         copies.answer("Every backup has a second copy", "Some backups exist only once",
             "Add a second repository to `copy_to` of the job."),
+        locked.answer("An attacker cannot delete the backups", "Ransomware could delete the backups too",
+            "Keep one copy in a bucket with object lock, which refuses deletion for some time, and set `immutable = true` on it. A disk that is unplugged after each backup protects as well."),
         intact.answer("The stored data was checked recently", if damaged { "A check of the stored data failed" } else { "The stored data is not checked" },
             if damaged { "Open the repository's check in the activity list and follow \"When something is damaged\" in the README." } else { "Set `check_schedule` on the repository, or press \"Check now\" in the dashboard." }),
         drills.answer("Restores were tested recently", if failed_drill { "A restore drill failed" } else { "Restores are not tested" },
@@ -256,7 +262,7 @@ pub fn assess(config: &Config, runs: &[JobRun], now: DateTime<Utc>) -> Vec<Findi
         kits.answer("The recovery kit is up to date", "There is no up-to-date recovery kit",
             "Run `cbr recovery-kit` and keep the result away from this computer. Without the password, backups cannot be opened."),
         alerts.answer("Failures are reported", "Nobody is told when a backup fails",
-            "Set `webhook_url` in [general], or watch /metrics with your monitoring."),
+            "Set up e-mail or chat alerts: on the Setup page, or with `[email]` or `webhook_url` in the config."),
     ]
 }
 

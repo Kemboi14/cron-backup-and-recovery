@@ -13,7 +13,7 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 
 | Feature | Description |
 |---|---|
-| **Web dashboard** | `cbr daemon` serves a browser console: overall health, live progress, run history, a file browser for every snapshot and a "Run now" button. Light and dark, desktop and phone. |
+| **Web dashboard** | `cbr daemon` serves a browser console: overall health, live progress, run history, a file browser for every snapshot and a "Run now" button. After `cbr setup` it also adds storage, jobs and alerts, restores into a new folder and downloads single files. Light and dark, desktop and phone. |
 | **Forever-incremental** | After the first full backup, only changed data is read and uploaded. Files with an unchanged size, mtime and ctime are not even re-read. |
 | **Global deduplication** | Content-defined chunking (FastCDC, ~1 MiB chunks) dedups across files, snapshots, jobs and machines that share a repository. Chunking, hashing and encryption run on all CPU cores (up to 8). |
 | **Compression** | LZ4, used only when it actually shrinks a chunk. |
@@ -26,7 +26,7 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 | **Emergencies** | Scheduled restore drills that really restore and check the newest backup, a recovery kit for a new computer, and `cbr ready`, which says what is still missing. See the [emergency plan](docs/EMERGENCY.md). |
 | **Verification** | `cbr check` finds missing data. `--read-data` downloads and verifies every chunk, so corruption or tampering is reported. `--repair` lets the next backup replace damaged chunks. The daemon can do this on a schedule and show the result in the dashboard. |
 | **Databases, disks, machines** | SAP HANA, PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Redis, SQLite, whole disks, and KVM virtual machines while they run. |
-| **Job pipeline** | Pre/post hooks, job history, JSON webhook notifications, Prometheus metrics, exit codes for monitoring. |
+| **Job pipeline** | Pre/post hooks, job history, e-mail reports, alerts to Slack, Teams, Discord, Google Chat or any webhook, Prometheus metrics, exit codes for monitoring. |
 
 ## Install
 
@@ -38,6 +38,27 @@ cbr completions bash | sudo tee /usr/share/bash-completion/completions/cbr >/dev
 
 For Windows see [below](#windows). Pushing a version tag such as `v0.7.2` to GitHub builds a release
 with programs for Linux (x64, ARM) and Windows.
+
+## Quick start in the browser
+
+```sh
+cbr setup        # makes a config file and an access token, and prints a link
+cbr daemon       # or start the service
+```
+
+Open the link. The *Setup* page asks where the backups go (a disk, a server or one of more than
+20 cloud services, with the steps for each), tests the connection, and then asks what to back up
+and when. It takes effect at once.
+
+![Adding storage in the dashboard](docs/setup.png)
+
+* Secrets go into private files in the folder `secrets` next to the config file, which refers to
+  them as `${file:PATH}`. Comments and options you added by hand are kept, and the version before
+  the last change is in `cbr.toml.bak`.
+* **Whoever has the token can read and write files as the user that runs `cbr`.** To reach the
+  dashboard from another computer, use an SSH tunnel or an HTTPS proxy. `manage = false` in `[web]`
+  switches managing off again.
+* Commands around a job, disk images and virtual machines are only set in the config file.
 
 ## Quick start (no config file)
 
@@ -133,6 +154,7 @@ A run that was due while the daemon was off is skipped, and the dashboard says s
 | `check_schedule` | When the daemon verifies the repository (cron expression) |
 | `check_data_percent` | Share of the data to download and verify each time, picked at random (default 5). 0 only checks that everything is present. Cloud providers may charge for downloads. |
 | `upload_limit_kib` | Average upload rate limit in KiB/s |
+| `immutable` | Set to `true` if the storage has object lock, so that `cbr ready` knows |
 
 A backup you have never restored is a hope, not a backup: set `check_schedule` on every
 repository and `drill_schedule` on every job.
@@ -161,6 +183,48 @@ cbr recovery-kit          # settings, keys, program and instructions for a new c
   in `cbr.toml`. Keep it away from the computer.
 * The [emergency plan](docs/EMERGENCY.md) says what to prepare, and what to do after a fire,
   ransomware or a mistake.
+
+### Alerts and reports
+
+```toml
+[email]
+server = "smtp.example.com"       # port 587 with STARTTLS; security = "tls" uses port 465
+username = "backup@example.com"
+password = "${file:/etc/cbr/secrets/email.password}"
+from = "backup@example.com"
+to = ["admin@example.com"]
+on = "problems"                   # or "always"
+report_schedule = "0 8 * * MON"   # summary of the last 7 days
+```
+
+`webhook_url` in `[general]` or a job posts to a chat or your own service. Incoming webhooks of
+Slack, Microsoft Teams, Discord and Google Chat get readable text, all others the result as JSON.
+`cbr report` prints the summary, `cbr report --send` mails it.
+
+### Protection against ransomware
+
+Someone who controls this computer can use its keys to delete the backups. A bucket with object
+lock refuses that. At the provider, create the bucket with object lock and a default retention,
+for example 30 days. Then tick *Object lock* on the Setup page, or set:
+
+```toml
+[repositories.offsite]
+immutable = true
+[repositories.offsite.options]
+checksum_algorithm = "crc32c"     # needed for uploads to such a bucket
+enable_versioning = "true"        # lets `cbr undelete` see old versions
+```
+
+After an attack, bring everything back with new keys, then check it:
+
+```sh
+cbr undelete -r offsite --dry-run                          # deleted files
+cbr undelete -r offsite --before "2026-12-24 18:00"        # also undo later changes
+cbr check -r offsite --read-data
+```
+
+Data stays until its lock ends, also after `prune`, so it needs more space. Add a lifecycle rule
+that removes old versions after that time. Tested with SeaweedFS as the S3 server.
 
 ### Running as a service
 
@@ -362,7 +426,9 @@ Security defaults:
   `Authorization: Bearer <token>`, and the page asks for the token once.
 * Without a token, requests must carry a local `Host` header, which blocks DNS rebinding.
 * Starting a job needs an `X-CBR` header, so other websites cannot trigger jobs.
-* Restores stay on the command line. The dashboard shows file names, never file contents.
+* Without `manage`, the dashboard shows file names, never file contents, and gives the command for
+  a restore. With it, restores go only into a new or empty folder, so nothing can be overwritten.
+  Putting files back in their original place stays on the command line.
 * The page loads nothing from other servers, and a strict content security policy applies.
 
 For remote access, put it behind a TLS reverse proxy or an SSH tunnel
@@ -409,6 +475,9 @@ A useful alert is a job without a recent backup, whatever the reason:
 | `copy --from REPO --to REPO [--job N]` | Replicate snapshots |
 | `stats -r REPO` | Size, dedup ratio |
 | `validate` | Check the config file |
+| `setup` | Make the dashboard ready for managing `cbr` and print its link |
+| `undelete -r REPO [--before TIME] [--dry-run]` | Bring back a deleted or overwritten repository from old versions in the bucket |
+| `report [--send]` | Summary of the last 7 days, printed or mailed |
 | `jobs`, `daemon [--web ADDR]`, `history [--job N] [--json]` | Scheduling and dashboard |
 | `change-password -r REPO`, `unlock -r REPO [--all]` | Housekeeping |
 | `backends`, `completions SHELL` | Supported storage backends, shell completions |

@@ -44,7 +44,7 @@ function icon(name) {
 
 const LABELS = { success: "Success", warning: "Warning", failed: "Failed", running: "Running", never: "Never run" };
 const PHASES = { "pre-command": "Running pre-command", backup: "Backing up", retention: "Removing old snapshots",
-  check: "Verifying the repository", drill: "Testing a restore", copy: "Copying to other repositories", "post-command": "Running post-command" };
+  check: "Verifying the repository", drill: "Testing a restore", restore: "Restoring", copy: "Copying to other repositories", "post-command": "Running post-command" };
 const status = (s) => h("span", { className: "status " + s }, icon(s), LABELS[s]);
 
 const number = (n) => (n == null ? "–" : n.toLocaleString());
@@ -179,6 +179,7 @@ async function api(path, options = {}) {
     const token = localStorage.getItem(TOKEN);
     const headers = { "X-CBR": "1" };
     if (token) headers.Authorization = "Bearer " + token;
+    if (options.body) headers["Content-Type"] = "application/json";
     let res;
     try {
       res = await fetch("api/" + path, { ...options, headers });
@@ -204,8 +205,10 @@ const stateOf = (j) => (j.running_since ? "running" : j.last ? j.last.status : "
 
 const CHECK = "check:";
 const DRILL = "drill:";
+const RESTORE = "restore:";
 const jobTitle = (name) => (name.startsWith(CHECK) ? `Check of ${name.slice(CHECK.length)}`
-  : name.startsWith(DRILL) ? `Restore drill of ${name.slice(DRILL.length)}` : name);
+  : name.startsWith(DRILL) ? `Restore drill of ${name.slice(DRILL.length)}`
+    : name.startsWith(RESTORE) ? `Restore of ${name.slice(RESTORE.length)}` : name);
 
 function healthOf(jobs, repos) {
   const damaged = repos.filter((r) => r.last_check?.status === "failed");
@@ -340,6 +343,7 @@ function renderJobs(all) {
       // One kind of job needs no headings.
       ...(urgent.length && fine.length ? [...group("Needs attention", urgent, "warning"), ...group("No problems", fine, "")] : jobs.map((j) => jobRow(j, together)))]
     : all.length ? empty("No matching jobs", "No job name, folder, repository or tag contains this text.")
+      : overview.manage ? h("div", { className: "empty" }, h("strong", {}, "Nothing is backed up yet"), "Choose where the backups go, then what to back up.", h("p", {}, h("a", { className: "button primary", href: "#setup" }, "Set up the first backup")))
       : h("div", { className: "empty" }, h("strong", {}, "No jobs yet"), "Add one to the config file, then restart the daemon:", h("br"), h("pre", { className: "sample" }, SAMPLE)));
 }
 
@@ -533,6 +537,7 @@ function renderJobHead(j) {
       h("div", { className: "job-head" },
         h("div", {}, h("h2", { id: "job-title" }, j.name), status(stateOf(j))),
         h("div", { className: "buttons" },
+          overview.manage && h("a", { className: "button", "data-focus": "change", href: "#setup/job/" + encodeURIComponent(j.name) }, "Change"),
           h("button", { type: "button", "data-focus": "snaps", onclick: () => openRestore(j) }, "Restore files"),
           h("button", { type: "button", "data-focus": "drill", "aria-disabled": String(!!j.drill.running_since), title: "Restores the newest backup to a scratch folder, checks it and deletes it again",
             onclick: (e) => drillJob(j.name, e.currentTarget) }, j.drill.running_since ? "Testing" : "Test restore"),
@@ -785,6 +790,7 @@ function renderFiles(list, query) {
   const row = (e) => {
     const inherited = parentsPicked(e.path);
     const name = query ? h("span", {}, e.name, h("small", {}, "/" + e.path)) : h("span", {}, e.name);
+    const save = overview.manage && e.kind === "file" && h("button", { type: "button", className: "link get", "aria-label": `Download ${e.name}`, onclick: (ev) => downloadFile(e, ev.currentTarget) }, "Download");
     const label = e.kind === "dir"
       ? h("button", { type: "button", className: "link", onclick: () => go(e.path) }, name) : name;
     return h("tr", {},
@@ -796,7 +802,7 @@ function renderFiles(list, query) {
           } else restore.picked.delete(e.path);
           buildCommand();
         } })),
-      h("td", {}, h("div", { className: "name" }, icon(e.kind), label)),
+      h("td", {}, h("div", { className: "name" }, icon(e.kind), label, save)),
       h("td", { className: "num" }, e.kind === "symlink" ? "Link" : e.kind === "dir" && query ? "–" : bytes(e.size)),
       h("td", { className: "num when" }, e.mtime == null ? "–" : when(e.mtime * 1000)));
   };
@@ -834,7 +840,8 @@ function buildCommand() {
     summary.textContent = restore.picked.size ? `Restore ${plural(restore.picked.size, "selected item")}` : "Restore the whole snapshot";
     const danger = restore.original && restore.overwrite && !restore.dry;
     note.className = "note" + (danger ? " extra warning" : "");
-    note.textContent = restore.dry ? "This only lists what would be restored. Turn off \"Preview only\" when the list looks right."
+    note.textContent = overview.manage && !restore.original ? "Choose a new or empty folder. Your current files are not touched, and every restored file is checked."
+      : restore.dry ? "This only lists what would be restored. Turn off \"Preview only\" when the list looks right."
       : danger ? "Files that changed since this snapshot are replaced with their older version."
         : restore.original ? "Only missing files are put back. Existing files stay as they are."
           : "Your current files are not touched.";
@@ -843,9 +850,17 @@ function buildCommand() {
   const folder = h("input", { type: "text", value: restore.target, spellcheck: false, "aria-label": "Folder to restore into",
     oninput: (e) => { restore.target = e.target.value.trim(); update(); } });
   const place = (label, original) => h("label", {}, h("input", { type: "radio", name: "place", checked: restore.original === original,
-    onchange: () => { restore.original = original; update(); } }), label);
+    onchange: () => { restore.original = original; if (overview.manage) buildCommand(); else update(); } }), label);
   update();
   const check = (label, get, set) => h("label", {}, h("input", { type: "checkbox", checked: get(), onchange: (e) => { set(e.target.checked); update(); } }), label);
+  // From the dashboard only into a new folder: there nothing can be overwritten.
+  if (overview.manage && !restore.original) {
+    const browse = h("button", { type: "button", onclick: async () => { const p = await chooseFolder(restore.target); if (p) { folder.value = restore.target = p; update(); } } }, "Browse");
+    note.className = "note";
+    $("command").replaceChildren(summary, h("div", { className: "row" }, place("Into a separate folder", false), folder, browse, place("Back to the original place", true)), note,
+      h("div", { className: "row" }, h("button", { type: "button", className: "primary", onclick: (e) => restoreHere(e.currentTarget) }, "Restore now")));
+    return;
+  }
   $("command").replaceChildren(
     summary,
     h("div", { className: "row" },
@@ -860,20 +875,27 @@ function buildCommand() {
       h("span", { className: "muted" }, overview.windows ? "Run it in PowerShell on the server." : "Run it in a terminal on the server.")));
 }
 
-async function copy(value, element) {
+function renderRestores(list) {
+  render($("restores"), Math.floor(Date.now() / 30000) + JSON.stringify(list), () => list.length ? [h("h2", { className: "group" }, "Restores from this page"), h("div", { className: "panel set-list" }, list.map((r) => {
+    const state = r.running_since ? "running" : r.last.status;
+    return h("article", { className: "set-row" }, h("div", {}, h("h4", {}, jobTitle(r.name)), h("p", { className: "muted" }, r.running_since ? `Started ${relative(r.running_since)}` : `${relative(r.last.finished)}. ${r.last.messages.join(" ")}`)), status(state));
+  }))] : null);
+}
+
+async function copy(value, element, done = "Command copied") {
   try {
     await navigator.clipboard.writeText(value);
-    toast("Command copied");
+    toast(done);
   } catch {
     // Browsers only allow clipboard access on https and localhost.
     getSelection().selectAllChildren(element);
-    toast("Press Ctrl+C to copy the selected command");
+    toast("Press Ctrl+C to copy the selected text");
   }
 }
 
 // ---- page ----------------------------------------------------------------
 
-const VIEWS = ["jobs", "job", "activity", "restore", "emergency"];
+const VIEWS = ["jobs", "job", "activity", "restore", "emergency", "setup"];
 let view = null;
 
 function route() {
@@ -897,6 +919,14 @@ function route() {
     } catch { /* a damaged link: show the newest snapshot */ }
     if (view === "restore" && overview) return void loadSnaps();
   }
+  if (wanted.startsWith("setup")) {
+    next = "setup";
+    if (view === "setup" && overview) {
+      scrollTo(0, 0);
+      return void renderSetup();
+    }
+    setupKey = null;
+  }
   if (next === view && name === jobName) return;
   jobName = name;
   showTip(null);
@@ -914,6 +944,7 @@ function enterView() {
   if (view === "job") loadJob().catch(showOffline);
   if (view === "activity") loadRuns().catch(showOffline);
   if (view === "restore") loadSnaps();
+  if (view === "setup") loadAlertsText().then(renderSetup);
 }
 
 function fillSelect(select, names, first) {
@@ -948,6 +979,8 @@ async function refresh() {
       announceFinished(checks(overview), checks(data));
       const drills = (d) => d.jobs.map((j) => ({ name: jobTitle(DRILL + j.name), running_since: j.drill.running_since, last: j.drill.last }));
       announceFinished(drills(overview), drills(data));
+      const restores = (d) => d.restores.map((r) => ({ name: jobTitle(r.name), running_since: r.running_since, last: r.last }));
+      announceFinished(restores(overview), restores(data));
     }
     overview = data;
     $("host").textContent = `${data.hostname} · v${data.version}`;
@@ -963,10 +996,12 @@ async function refresh() {
     renderRepos(data.repositories);
     renderReadyNote(data.readiness, data.jobs);
     renderEmergency(data);
+    renderRestores(data.restores);
     if (first) enterView();
+    else if (view === "setup") renderSetup();
     else if (view === "activity") await loadRuns();
     else if (view === "job") await loadJob();
-    if (data.jobs.some((j) => j.running_since || j.drill.running_since) || data.repositories.some((r) => r.checking_since)) delay = 1500;
+    if (data.jobs.some((j) => j.running_since || j.drill.running_since) || data.restores.some((r) => r.running_since) || data.repositories.some((r) => r.checking_since)) delay = 1500;
   } catch (e) {
     showOffline(e);
   } finally {
@@ -1019,5 +1054,10 @@ document.addEventListener("focusout", () => showTip(null));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 addEventListener("hashchange", route);
 
+// The link printed by `cbr setup` signs in. The part behind # never leaves the browser.
+if (location.hash.startsWith("#token=")) {
+  localStorage.setItem(TOKEN, location.hash.slice(7));
+  history.replaceState(null, "", location.pathname + "#setup");
+}
 route();
 refresh();

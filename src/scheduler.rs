@@ -1,7 +1,7 @@
 //! Job runner and cron scheduler daemon.
 
 use crate::backup::{backup, BackupOptions, Progress};
-use crate::config::{Config, JobConfig, WebhookOn};
+use crate::config::{Config, JobConfig};
 use crate::model::{Snapshot, SnapshotStats};
 use crate::drill::{self, DrillOptions, DRILL_PREFIX};
 use crate::{copy, maintenance, open_repo};
@@ -127,6 +127,8 @@ impl std::fmt::Display for Status {
 
 /// Runs named `check:REPOSITORY` verify a repository instead of making a backup.
 pub const CHECK_PREFIX: &str = "check:";
+/// Runs named `restore:...` were started from the dashboard.
+pub const RESTORE_PREFIX: &str = "restore:";
 /// Data verified per scheduled check unless `check_data_percent` is set.
 const CHECK_DEFAULT_PERCENT: u8 = 5;
 
@@ -411,22 +413,12 @@ async fn run_check(config: &Config, mut run: JobRun, progress: &JobProgress) -> 
     Some(run)
 }
 
-/// Write a finished run to the history and notify the webhook.
+/// Write a finished run to the history and tell people about it.
 pub(crate) async fn finish_run(config: &Config, run: &JobRun) {
     if let Err(e) = record_history(config, run) {
         warn!("could not write job history: {e:#}");
     }
-    let job = config.jobs.get(job_of(&run.job));
-    let when = job.and_then(|j| j.webhook_on).unwrap_or(config.general.webhook_on);
-    if when == WebhookOn::Problems && run.status == Status::Success {
-        return;
-    }
-    let url = job.and_then(|j| j.webhook_url.as_ref()).or(config.general.webhook_url.as_ref());
-    if let Some(url) = url {
-        if let Err(e) = notify(url, run).await {
-            warn!("webhook notification failed: {e:#}");
-        }
-    }
+    crate::notify::finished(config, run).await;
 }
 
 async fn run_steps(
@@ -544,28 +536,6 @@ async fn apply_retention(
     (forgotten, pruned)
 }
 
-async fn notify(url: &str, run: &JobRun) -> Result<()> {
-    let url = crate::config::expand_env(url)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()?;
-    let mut attempt = 1;
-    loop {
-        let res = client.post(&url).json(run).send().await.and_then(|r| r.error_for_status());
-        let err = match res {
-            Ok(_) => return Ok(()),
-            // Webhook URLs often contain a secret: keep them out of the log.
-            Err(e) => e.without_url(),
-        };
-        // A 4xx answer will not change by asking again.
-        if attempt == 3 || err.status().is_some_and(|s| s.is_client_error()) {
-            return Err(err.into());
-        }
-        tokio::time::sleep(Duration::from_secs(2 * attempt)).await;
-        attempt += 1;
-    }
-}
-
 /// The history file is trimmed to `HISTORY_KEEP` runs when it grows beyond this size.
 const HISTORY_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const HISTORY_KEEP: usize = 5000;
@@ -630,7 +600,7 @@ pub struct RunningJob {
 
 /// Runs jobs while making sure the same job never runs twice at the same time.
 pub struct JobRunner {
-    pub config: Arc<Config>,
+    config: watch::Sender<Arc<Config>>,
     running: std::sync::Mutex<HashMap<String, RunningJob>>,
 }
 
@@ -648,9 +618,18 @@ impl Drop for RunningGuard<'_> {
 impl JobRunner {
     pub fn new(config: Arc<Config>) -> Arc<JobRunner> {
         Arc::new(JobRunner {
-            config,
+            config: watch::Sender::new(config),
             running: Default::default(),
         })
+    }
+
+    pub fn config(&self) -> Arc<Config> {
+        self.config.borrow().clone()
+    }
+
+    /// Use new settings from now on. Jobs that are running finish with the old ones.
+    pub fn set_config(&self, config: Config) {
+        self.config.send_replace(Arc::new(config));
     }
 
     /// Jobs currently running, with their start time.
@@ -660,6 +639,15 @@ impl JobRunner {
 
     /// Run a job; returns `None` without doing anything if it is already running.
     pub async fn run(&self, name: &str) -> Option<JobRun> {
+        let (config, job) = (self.config(), name.to_string());
+        self.run_with(name, |progress| async move { run_job(&config, &job, &progress).await }).await
+    }
+
+    /// Run `work` as a job called `name`, visible in the dashboard.
+    pub async fn run_with<F>(&self, name: &str, work: impl FnOnce(Arc<JobProgress>) -> F) -> Option<JobRun>
+    where
+        F: std::future::Future<Output = Option<JobRun>> + Send + 'static,
+    {
         let progress = Arc::new(JobProgress::default());
         {
             let mut running = self.running.lock().unwrap();
@@ -677,9 +665,8 @@ impl JobRunner {
             name: name.to_string(),
         };
         let started = Utc::now();
-        let (config, job) = (self.config.clone(), name.to_string());
         // In its own task, so that a crash in one job does not end its schedule.
-        let result = tokio::spawn(async move { run_job(&config, &job, &progress).await }).await;
+        let result = tokio::spawn(work(progress)).await;
         match result {
             Ok(None) => {
                 warn!("job '{name}' is already running in another process; skipping");
@@ -688,11 +675,12 @@ impl JobRunner {
             Ok(run) => run,
             Err(e) => {
                 error!("job '{name}' crashed: {e}");
-                let mut run = JobRun::new(&self.config, name);
+                let config = self.config();
+                let mut run = JobRun::new(&config, name);
                 run.started = started;
                 run.status = Status::Failed;
                 run.messages.push(format!("internal error: {e}"));
-                finish_run(&self.config, &run).await;
+                finish_run(&config, &run).await;
                 Some(run)
             }
         }
@@ -732,47 +720,146 @@ pub async fn shutdown_signal() {
     }
 }
 
-/// Run all scheduled jobs forever, optionally serving the web dashboard on `web`.
-/// On SIGINT/SIGTERM, running jobs are allowed to finish.
-pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
-    let mut scheduled = Vec::new();
+type Timed = (String, Schedule);
+
+/// Everything the daemon does on a schedule.
+fn timetable(config: &Config) -> Result<Vec<Timed>> {
+    let mut out = Vec::new();
     for (name, job) in &config.jobs {
         if let Some(expr) = &job.schedule {
-            scheduled.push((name.clone(), parse_schedule(expr)?));
+            out.push((name.clone(), parse_schedule(expr)?));
         }
         if let Some(expr) = &job.drill_schedule {
-            scheduled.push((format!("{DRILL_PREFIX}{name}"), parse_schedule(expr)?));
+            out.push((format!("{DRILL_PREFIX}{name}"), parse_schedule(expr)?));
         }
     }
     for (name, repo) in &config.repositories {
         if let Some(expr) = &repo.check_schedule {
-            scheduled.push((format!("{CHECK_PREFIX}{name}"), parse_schedule(expr)?));
+            out.push((format!("{CHECK_PREFIX}{name}"), parse_schedule(expr)?));
         }
     }
-    if scheduled.is_empty() && web.is_none() {
-        bail!("no job has a `schedule` and the web dashboard is off; nothing to do");
+    Ok(out)
+}
+
+/// Do `action` at every time of the schedule, until `stop` changes.
+async fn at_every<F: std::future::Future<Output = ()>>(
+    name: &str,
+    schedule: &Schedule,
+    mut stop: watch::Receiver<bool>,
+    action: impl Fn() -> F,
+) {
+    while !*stop.borrow() {
+        let Some(next) = schedule.upcoming(Local).next() else {
+            info!("'{name}': schedule has no future runs");
+            return;
+        };
+        info!("'{name}': next run at {}", next.format("%Y-%m-%d %H:%M:%S %Z"));
+        // Sleep in short steps against the wall clock so suspend/resume and
+        // clock changes do not make us miss a run.
+        loop {
+            let now = Local::now();
+            if now >= next {
+                break;
+            }
+            let wait = (next - now).to_std().unwrap_or_default().min(Duration::from_secs(30));
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = stop.changed() => return,
+            }
+        }
+        if !*stop.borrow() {
+            action().await;
+        }
     }
+}
+
+/// Start waiting for all scheduled times. `catch_up`: also make up for missed runs.
+fn start_schedules(runner: &Arc<JobRunner>, stop: &watch::Receiver<bool>, catch_up: bool) -> Vec<tokio::task::JoinHandle<()>> {
+    let config = runner.config();
     for w in config.warnings() {
         warn!("{w}");
     }
-    info!("cbr daemon started with {} scheduled job(s)", scheduled.len());
+    let scheduled = timetable(&config).unwrap_or_default(); // the expressions were checked while loading
+    info!("{} scheduled job(s)", scheduled.len());
+    let history = if catch_up { read_history(&config, usize::MAX).unwrap_or_default() } else { Vec::new() };
+    let mut handles = Vec::new();
+    for (name, schedule) in scheduled {
+        let overdue = config.jobs.get(&name).is_some_and(|j| j.catch_up)
+            && history
+                .iter()
+                .rev()
+                .find(|r| r.job == name)
+                .is_some_and(|r| missed_run(&schedule, r.started, Local::now()));
+        let (runner, stop) = (runner.clone(), stop.clone());
+        handles.push(tokio::spawn(async move {
+            if overdue {
+                info!("job '{name}': a scheduled run was missed; catching up");
+                runner.run(&name).await;
+            }
+            at_every(&name, &schedule, stop, || async {
+                info!("job '{name}': starting");
+                if let Some(run) = runner.run(&name).await {
+                    let took = (run.finished - run.started).num_milliseconds() as f64 / 1000.0;
+                    info!("job '{name}': finished with status {} in {took:.1}s", run.status);
+                }
+            })
+            .await;
+        }));
+    }
+    let report = config.email.as_ref().and_then(|m| m.report_schedule.as_deref()).and_then(|e| parse_schedule(e).ok());
+    if let Some(schedule) = report {
+        let stop = stop.clone();
+        handles.push(tokio::spawn(async move {
+            at_every("e-mail report", &schedule, stop, || async {
+                if let Err(e) = crate::notify::send_report(&config).await {
+                    warn!("could not send the report: {e:#}");
+                }
+            })
+            .await;
+        }));
+    }
+    handles
+}
 
+/// Completes when the service manager asks to read the settings again.
+async fn reload_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut hup) = signal(SignalKind::hangup()) {
+            hup.recv().await;
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// The access token of the dashboard, if one is set.
+fn web_token(config: &Config) -> Result<Option<String>> {
+    let Some(t) = &config.web.token else { return Ok(None) };
+    let token = crate::config::expand_env(t)?.trim().to_string();
+    if token.is_empty() {
+        bail!("the [web] token is empty");
+    }
+    if token.len() < 16 {
+        warn!("the [web] token is short; use e.g. `openssl rand -hex 32`");
+    }
+    Ok(Some(token))
+}
+
+/// Run all scheduled jobs forever, optionally serving the web dashboard on `web`.
+/// On SIGINT/SIGTERM, running jobs are allowed to finish. SIGHUP reads the settings again.
+pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
+    if timetable(&config)?.is_empty() && web.is_none() {
+        bail!("no job has a `schedule` and the web dashboard is off; nothing to do");
+    }
+    info!("cbr daemon started");
     let runner = JobRunner::new(config.clone());
+    let mut changed = runner.config.subscribe();
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut handles = Vec::new();
     if let Some(addr) = web {
-        let token = match &config.web.token {
-            Some(t) => match crate::config::expand_env(t)?.trim() {
-                "" => bail!("the [web] token is empty"),
-                t => {
-                    if t.len() < 16 {
-                        warn!("the [web] token is short; use e.g. `openssl rand -hex 32`");
-                    }
-                    Some(t.to_string())
-                }
-            },
-            None => None,
-        };
+        let token = web_token(&config)?;
         let listener = crate::web::bind(&addr, token.is_some()).await?;
         let (runner, stop) = (runner.clone(), stop_rx.clone());
         handles.push(tokio::spawn(async move {
@@ -782,64 +869,38 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
         }));
     }
     drill::remove_leftovers(&config);
-    let history = read_history(&config, usize::MAX).unwrap_or_default();
-    for (name, schedule) in scheduled {
-        let overdue = config.jobs.get(&name).is_some_and(|j| j.catch_up)
-            && history
-                .iter()
-                .rev()
-                .find(|r| r.job == name)
-                .is_some_and(|r| missed_run(&schedule, r.started, Local::now()));
-        let runner = runner.clone();
-        let mut stop = stop_rx.clone();
-        handles.push(tokio::spawn(async move {
-            if overdue {
-                info!("job '{name}': a scheduled run was missed; catching up");
-                runner.run(&name).await;
-                if *stop.borrow() {
-                    return;
-                }
-            }
-            loop {
-                let Some(next) = schedule.upcoming(Local).next() else {
-                    info!("job '{name}': schedule has no future runs");
-                    break;
-                };
-                info!("job '{name}': next run at {}", next.format("%Y-%m-%d %H:%M:%S %Z"));
-                // Sleep in short steps against the wall clock so suspend/resume and
-                // clock changes do not make us miss a run.
-                loop {
-                    let now = Local::now();
-                    if now >= next {
-                        break;
-                    }
-                    let wait = (next - now)
-                        .to_std()
-                        .unwrap_or_default()
-                        .min(Duration::from_secs(30));
-                    tokio::select! {
-                        _ = tokio::time::sleep(wait) => {}
-                        _ = stop.changed() => return,
+
+    let stop = shutdown_signal();
+    tokio::pin!(stop);
+    let mut first = true;
+    loop {
+        // Each set of schedules lasts until the settings change.
+        let (end, ended) = watch::channel(false);
+        let mut schedules = start_schedules(&runner, &ended, first);
+        first = false;
+        let stopping = loop {
+            tokio::select! {
+                _ = &mut stop => break true,
+                _ = changed.changed() => break false,
+                _ = reload_signal() => {
+                    let Some(file) = &runner.config().file else { continue };
+                    match Config::load(file) {
+                        Ok(new) => runner.set_config(new),
+                        Err(e) => error!("the settings were not changed: {e:#}"),
                     }
                 }
-                if *stop.borrow() {
-                    return;
-                }
-                info!("job '{name}': starting");
-                let Some(run) = runner.run(&name).await else { continue };
-                info!(
-                    "job '{name}': finished with status {} in {:.1}s",
-                    run.status,
-                    (run.finished - run.started).num_milliseconds() as f64 / 1000.0
-                );
-                if *stop.borrow() {
-                    return;
-                }
             }
-        }));
+        };
+        let _ = end.send(true);
+        // Runs that have started finish, also when the settings change.
+        handles.append(&mut schedules);
+        if stopping {
+            break;
+        }
+        handles.retain(|h| !h.is_finished());
+        info!("using the new settings");
     }
 
-    shutdown_signal().await;
     info!("shutdown requested; waiting for running jobs to finish (Ctrl-C again to force)");
     let _ = stop_tx.send(true);
     let wait_all = async {

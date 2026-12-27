@@ -14,13 +14,17 @@ pub mod kit;
 pub mod maintenance;
 pub mod meta;
 pub mod model;
+pub mod notify;
+pub mod providers;
 pub mod readiness;
 pub mod repo;
 pub mod restore;
 pub mod retention;
 pub mod scheduler;
+pub mod setup;
 pub mod sftp;
 pub mod storage;
+pub mod undelete;
 pub mod web;
 #[cfg(windows)]
 mod windows;

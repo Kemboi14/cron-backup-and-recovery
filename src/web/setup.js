@@ -1,0 +1,501 @@
+"use strict";
+
+// The Setup page: storage, jobs and alerts. Uses the helpers of app.js.
+
+const send = (method, path, body) => api("setup/" + path, { method, body: body && JSON.stringify(body) });
+const part = encodeURIComponent;
+let providers = null;
+/** Values typed into forms belong to the page that is open now. */
+let setupKey = null;
+
+// ---- form pieces ---------------------------------------------------------
+
+let fieldId = 0;
+function field(label, input, help, ...beside) {
+  const id = `f${++fieldId}`;
+  input.id = id;
+  if (help) input.setAttribute("aria-describedby", id + "h");
+  return h("div", { className: "field" }, h("label", { htmlFor: id }, label), beside.length ? h("div", { className: "row" }, input, beside) : input, help && h("p", { id: id + "h", className: "help" }, help));
+}
+const text = (value, props) => h("input", { type: "text", value: value ?? "", spellcheck: false, autocomplete: "off", ...props });
+const secret = (props) => h("input", { type: "password", autocomplete: "new-password", ...props });
+const select = (options, value, props) => {
+  const el = h("select", props, options.map(([v, name]) => h("option", { value: v }, name)));
+  el.value = value;
+  return el;
+};
+const tick = (label, checked, help, onchange) => {
+  const box = h("input", { type: "checkbox", checked, onchange });
+  const el = h("label", { className: "tick" }, box, h("span", {}, label, help && h("small", {}, help)));
+  el.box = box;
+  return el;
+};
+const group = (title, about, ...children) => h("section", { className: "panel form-part" }, h("h3", {}, title), about && h("p", { className: "help" }, about), ...children);
+
+/** A form with a place for errors. `submit` may throw. */
+function formOf(children, buttons, submit) {
+  const problem = h("p", { className: "extra failed", role: "alert", hidden: true });
+  const form = h("form", { className: "setup-form", noValidate: true }, ...children, problem, h("div", { className: "row buttons" }, buttons));
+  form.say = (message) => {
+    problem.textContent = message || "";
+    problem.hidden = !message;
+    if (message) problem.scrollIntoView({ block: "nearest" });
+  };
+  form.busy = async (label, work) => {
+    if (form.dataset.busy) return;
+    form.dataset.busy = "1";
+    const button = form.querySelector(".busy-label");
+    const old = button?.textContent;
+    if (button) button.textContent = label;
+    for (const b of form.querySelectorAll(".buttons button")) b.disabled = true;
+    form.say("");
+    try {
+      return await work();
+    } catch (e) {
+      form.say(e.message);
+    } finally {
+      delete form.dataset.busy;
+      if (button) button.textContent = old;
+      for (const b of form.querySelectorAll(".buttons button")) b.disabled = false;
+    }
+  };
+  form.addEventListener("submit", (e) => { e.preventDefault(); submit(form); });
+  return form;
+}
+const mainButton = (label) => h("button", { type: "submit", className: "primary busy-label" }, label);
+const cancel = (to = "#setup") => h("a", { className: "cancel", href: to }, "Cancel");
+
+/** Ask before something that is hard to undo. */
+function confirmBox(title, message, action) {
+  return new Promise((resolve) => {
+    const dialog = h("dialog", { "aria-label": title }, h("form", { method: "dialog" }, h("h2", {}, title), h("p", {}, message),
+      h("div", { className: "row" }, h("button", { value: "yes", className: "danger" }, action), h("button", { value: "", autofocus: true }, "Cancel"))));
+    dialog.addEventListener("close", () => { resolve(dialog.returnValue === "yes"); dialog.remove(); });
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
+/** Let the person click through the folders of the server. */
+function chooseFolder(start) {
+  return new Promise((resolve) => {
+    const list = h("div", { className: "folder-list" });
+    const where = h("code", { className: "where" });
+    const problem = h("p", { className: "error", role: "alert" });
+    const use = h("button", { type: "button", className: "primary", onclick: () => close(where.textContent) }, "Use this folder");
+    const dialog = h("dialog", { className: "folders", "aria-label": "Choose a folder" }, h("h2", {}, "Choose a folder"), where, problem, list,
+      h("div", { className: "row" }, use, h("button", { type: "button", onclick: () => close(null) }, "Cancel")));
+    const close = (value) => { dialog.returnValue = ""; dialog.close(); resolve(value); };
+    dialog.addEventListener("cancel", () => resolve(null));
+    dialog.addEventListener("close", () => dialog.remove());
+    const open = async (path, fallback) => {
+      try {
+        const data = await api("setup/folders?path=" + part(path));
+        problem.textContent = "";
+        where.textContent = data.path;
+        use.disabled = !data.path;
+        const row = (name, to, up) => h("button", { type: "button", className: "folder", onclick: () => open(to) }, icon("dir"), up ? "Up one folder" : name);
+        list.replaceChildren(...(data.parent != null ? [row("", data.parent, true)] : []), ...data.folders.map((f) => row(f.name, f.path)));
+        if (!data.folders.length) list.append(h("p", { className: "muted none" }, "No folders in here."));
+        list.scrollTop = 0;
+      } catch (e) {
+        if (fallback) return open("", false);
+        problem.textContent = e.message;
+      }
+    };
+    document.body.append(dialog);
+    dialog.showModal();
+    open(start || "", true);
+  });
+}
+function folderInput(value, props) {
+  const input = text(value, props);
+  const button = h("button", { type: "button", onclick: async () => {
+    const path = await chooseFolder(input.value.trim());
+    if (path) { input.value = path; input.dispatchEvent(new Event("input")); }
+  } }, "Browse");
+  return [input, button];
+}
+
+// ---- schedules -----------------------------------------------------------
+
+const pad = (n) => String(n).padStart(2, "0");
+/** The choice in the form that matches a cron expression. */
+function readSchedule(expr) {
+  const base = { kind: "daily", time: "02:00", day: "0", date: "1", hours: "6", custom: expr || "" };
+  if (!expr) return { ...base, kind: "none" };
+  const named = { "@daily": "0 0 * * *", "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *", "@hourly": "0 */1 * * *" }[expr.trim()];
+  const f = (named || expr).trim().split(/\s+/);
+  const plain = (v, max) => /^\d+$/.test(v) && +v <= max;
+  if (f.length !== 5 || f[3] !== "*" || !plain(f[0], 59)) return { ...base, kind: "custom" };
+  const [min, hour, dom, , dow] = f;
+  const step = /^\*\/(\d+)$/.exec(hour);
+  if (step && min === "0" && dom === "*" && dow === "*" && ["1", "2", "3", "4", "6", "8", "12"].includes(step[1])) return { ...base, kind: "hours", hours: step[1] };
+  if (!plain(hour, 23)) return { ...base, kind: "custom" };
+  base.time = `${pad(hour)}:${pad(min)}`;
+  if (dom === "*" && dow === "*") return base;
+  if (dom === "*" && /^(1-5|MON-FRI)$/i.test(dow)) return { ...base, kind: "weekdays" };
+  const day = /^[0-7]$/.test(dow) ? dow % 7 : SHORT_DAYS.indexOf(dow.toUpperCase());
+  if (dom === "*" && day >= 0) return { ...base, kind: "weekly", day: String(day) };
+  if (dow === "*" && plain(dom, 28) && +dom > 0) return { ...base, kind: "monthly", date: String(+dom) };
+  return { ...base, kind: "custom" };
+}
+
+function scheduleInput(label, expr, noneLabel, fallback) {
+  const s = readSchedule(expr === undefined ? fallback : expr);
+  const kind = select([["daily", "Every day"], ["weekdays", "Monday to Friday"], ["weekly", "Every week"], ["monthly", "Every month"], ["hours", "Every few hours"], ["custom", "Cron expression"], ["none", noneLabel]], s.kind);
+  const time = h("input", { type: "time", value: s.time, "aria-label": "Time" });
+  const day = select(DAYS.map((d, i) => [String(i), d]), s.day, { "aria-label": "Day of the week" });
+  const date = select(Array.from({ length: 28 }, (_, i) => [String(i + 1), `Day ${i + 1}`]), s.date, { "aria-label": "Day of the month" });
+  const hours = select(["1", "2", "3", "4", "6", "8", "12"].map((n) => [n, n === "1" ? "Every hour" : `Every ${n} hours`]), s.hours, { "aria-label": "How often" });
+  const custom = text(s.custom, { "aria-label": "Cron expression", placeholder: "0 2 * * *" });
+  const value = () => {
+    const [hh, mm] = (time.value || "02:00").split(":").map(Number);
+    return { daily: `${mm} ${hh} * * *`, weekdays: `${mm} ${hh} * * MON-FRI`, weekly: `${mm} ${hh} * * ${SHORT_DAYS[day.value]}`,
+      monthly: `${mm} ${hh} ${date.value} * *`, hours: `0 */${hours.value} * * *`, custom: custom.value.trim(), none: null }[kind.value];
+  };
+  const show = () => {
+    time.hidden = ["hours", "custom", "none"].includes(kind.value);
+    day.hidden = kind.value !== "weekly";
+    date.hidden = kind.value !== "monthly";
+    hours.hidden = kind.value !== "hours";
+    custom.hidden = kind.value !== "custom";
+  };
+  kind.addEventListener("change", show);
+  show();
+  const id = `f${++fieldId}`;
+  kind.id = id;
+  const el = h("div", { className: "field" }, h("label", { htmlFor: id }, label), h("div", { className: "row" }, kind, day, date, hours, time, custom));
+  el.value = value;
+  return el;
+}
+
+// ---- pages ---------------------------------------------------------------
+
+function setupPage() {
+  const [, kind, name] = location.hash.slice(1).split("/").map((s) => { try { return decodeURIComponent(s); } catch { return ""; } });
+  return { kind: kind || "", name };
+}
+
+/** Called when the page opens and after each refresh; forms are only built once. */
+async function renderSetup() {
+  const { kind, name } = setupPage();
+  const box = $("setup");
+  if (!overview.manage) {
+    setupKey = null;
+    return render(box, "off", () => [h("h2", { className: "page-title" }, "Setup"), h("div", { className: "panel empty" },
+      h("strong", {}, "Set up cbr from this page"),
+      "Changing settings and restoring files here is off, because it needs a sign-in. Run this on the server, then restart cbr and open the link it prints:",
+      h("pre", { className: "sample" }, "cbr setup"))]);
+  }
+  const key = JSON.stringify([kind, name]);
+  if (!kind) {
+    setupKey = key;
+    return render(box, key + JSON.stringify([overview.repositories, overview.jobs.map((j) => [j.name, j.schedule, j.repository, j.copy_to, j.sources]), alertsText]), setupHome);
+  }
+  if (setupKey === key) return;
+  setupKey = key;
+  box.dataset.key = key;
+  box.replaceChildren(h("p", { className: "muted" }, "Loading…"));
+  let page;
+  try {
+    providers ??= await api("setup/providers");
+    page = kind === "storage" ? (name ? storageForm(name) : storageKinds())
+      : kind === "job" ? await jobForm(name)
+        : kind === "alerts" ? await alertForm() : [empty("Page not found", "Go back to Setup.")];
+  } catch (e) {
+    page = [h("p", { className: "notice bad" }, e.message)];
+  }
+  if (setupKey !== key) return; // another page was opened meanwhile
+  box.replaceChildren(h("a", { className: "back", href: "#setup" }, "Setup"), ...page);
+  box.querySelector("[autofocus]")?.focus();
+}
+const title = (t, about) => [h("h2", { className: "page-title" }, t), about && h("p", { className: "about" }, about)].filter(Boolean);
+
+let alertsText = "";
+async function loadAlertsText() {
+  if (!overview?.manage) return;
+  try {
+    const a = await api("setup/alerts");
+    alertsText = [a.email && `E-mail to ${a.email.to.join(", ")}`, a.webhook && "Webhook or chat"].filter(Boolean).join(" · ") || "Nobody is told when a backup fails";
+  } catch { alertsText = ""; }
+}
+
+function setupHome() {
+  const { jobs, repositories } = overview;
+  const row = (name, sub, ...actions) => h("article", { className: "set-row" }, h("div", {}, h("h4", {}, name), h("p", { className: "muted" }, sub)), h("div", { className: "row" }, actions));
+  const link = (href, label, name) => h("a", { className: "button", href, "aria-label": name && `${label} ${name}` }, label);
+  const usedBy = (r) => jobs.filter((j) => j.repository === r.name || j.copy_to.includes(r.name)).map((j) => j.name);
+  const head = (t, href, label, primary) => h("div", { className: "list-head" }, h("h2", {}, t), href && h("a", { className: "button" + (primary ? " primary" : ""), href }, label));
+  const first = !repositories.length ? "storage" : !jobs.length ? "job" : null;
+  return [
+    ...title("Setup", first === "storage" ? "Start with a place to keep the backups. Then choose what to back up." : first === "job" ? "Storage is ready. Now choose what to back up." : null),
+    head("Storage", "#setup/storage", "Add storage", first === "storage"),
+    h("div", { className: "panel set-list" }, repositories.length ? repositories.map((r) => {
+      const used = usedBy(r);
+      return row(r.name, [BACKENDS[r.backend] || r.backend, used.length ? `used by ${used.join(", ")}` : "not used yet"].join(" · "),
+        h("button", { type: "button", "aria-label": `Remove ${r.name}`, disabled: used.length > 0, title: used.length ? "Used by a job" : "", onclick: () => removeStorage(r.name) }, "Remove"));
+    }) : empty("No storage yet", "A disk, a server, or a bucket in the cloud.")),
+    head("Backup jobs", repositories.length > 0 && "#setup/job", "Add job", first === "job"),
+    h("div", { className: "panel set-list" }, jobs.length ? jobs.map((j) => row(j.name, `${describeSchedule(j.schedule)} to ${[j.repository, ...j.copy_to].join(" and ")}`,
+      link("#setup/job/" + part(j.name), "Change", j.name), h("button", { type: "button", "aria-label": `Delete ${j.name}`, onclick: () => removeJob(j.name) }, "Delete")))
+      : empty("No jobs yet", repositories.length ? "A job says what to back up, when, and where to." : "Add storage first.")),
+    head("Alerts"),
+    h("div", { className: "panel set-list" }, row("E-mail and chat", alertsText, link("#setup/alerts", "Change", "alerts"))),
+  ];
+}
+
+async function removeStorage(name) {
+  if (!await confirmBox(`Remove ${name}?`, "cbr forgets this place. The backups in it are not deleted, and you can add it again with its password.", "Remove")) return;
+  try { await send("DELETE", "storage/" + part(name)); toast(`${name} removed`); } catch (e) { toast(e.message); }
+  refresh();
+}
+async function removeJob(name) {
+  if (!await confirmBox(`Delete the job ${name}?`, "It will not run any more. The backups it made stay and can still be restored.", "Delete")) return;
+  try { await send("DELETE", "jobs/" + part(name)); toast(`${name} deleted`); location.hash = "setup"; } catch (e) { toast(e.message); }
+  refresh();
+}
+
+// ---- storage -------------------------------------------------------------
+
+function storageKinds() {
+  const groups = [...new Set(providers.map((p) => p.group))];
+  return [...title("Add storage", "Where should the backups go? Everything is encrypted on this computer first, so the provider cannot read it."),
+    ...groups.map((g) => [h("h3", { className: "group" }, g), h("div", { className: "kinds" }, providers.filter((p) => p.group === g).map((p) =>
+      h("a", { className: "panel kind", href: "#setup/storage/" + p.id }, p.name, p.lockable && h("small", {}, "Ransomware protection possible"))))]).flat()];
+}
+
+function storageForm(id) {
+  const p = providers.find((x) => x.id === id);
+  if (!p) return [empty("Unknown kind of storage", "Go back and choose one from the list.")];
+  const taken = overview.repositories.map((r) => r.name);
+  let suggestion = p.id === "fs" ? "disk" : p.id;
+  for (let i = 2; taken.includes(suggestion); i++) suggestion = `${p.id}-${i}`;
+  const name = text(suggestion);
+  const inputs = {};
+  const fields = p.fields.map((f) => {
+    const input = f.secret ? secret() : p.id === "fs" ? null : text(f.key === "root" ? f.example : "", { placeholder: f.example });
+    if (input) {
+      inputs[f.key] = input;
+      return field(f.required ? f.label : `${f.label} (optional)`, input, f.help);
+    }
+    const [box, browse] = folderInput("", { placeholder: f.example });
+    inputs[f.key] = box;
+    return field(f.label, box, f.help, browse);
+  });
+  const locked = p.lockable && tick("Object lock is on for this bucket", false, "The bucket then refuses to delete or change backups for a time, even with these keys. It has to be enabled at the provider first, with a default retention period.");
+  const password = secret();
+  const form = () => ({ name: name.value.trim(), provider: p.id, locked: !!locked && locked.box.checked, password: password.value || null,
+    values: Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value]).filter(([, v]) => v.trim())) });
+  const el = formOf([
+    group("How to get it", null, h("ol", { className: "steps" }, p.steps.map((s) => h("li", {}, withCode(s))))),
+    group("Connection", null, ...fields, locked),
+    group("Name and password", null, field("Name", name, "How this storage is called in cbr."),
+      field("Password for the backups (optional)", password, "Leave it empty and cbr makes a strong one and shows it to you. If this place already has cbr backups, enter their password.")),
+  ], [mainButton("Add storage"), h("button", { type: "button", onclick: () => el.busy("Testing…", async () => {
+    const r = await send("POST", "storage/test", form());
+    toast(r.existing ? "It works, and there are cbr backups in it already" : "It works: writing, reading and deleting are possible");
+  }) }, "Test connection"), cancel("#setup/storage")],
+  (f) => f.busy("Connecting…", async () => {
+    const wanted = form();
+    const r = await send("POST", "storage", wanted);
+    await refresh();
+    storageAdded(wanted.name, r);
+  }));
+  return [...title(p.name), el];
+}
+
+/** The password is shown once: this page must not go away by itself. */
+function storageAdded(name, r) {
+  const next = overview.jobs.length ? h("a", { className: "button primary", href: "#setup" }, "Done") : h("a", { className: "button primary", href: "#setup/job" }, "Choose what to back up");
+  if (!r.new_password) {
+    toast(r.existing ? `${name} added, with ${plural(r.snapshots, "backup")}` : `${name} added`);
+    location.hash = overview.jobs.length ? "setup" : "setup/job";
+    return;
+  }
+  const code = h("code", { className: "password" }, r.new_password);
+  const seen = tick("I saved the password somewhere else than on this computer", false, null, () => { next.hidden = !seen.box.checked; });
+  next.hidden = true;
+  $("setup").replaceChildren(...title(`${name} is ready`), h("div", { className: "panel form-part" }, h("h3", {}, "Save this password now"),
+    h("p", {}, "It opens the backups. If this computer is lost and you do not have it, nobody can restore them. It is not shown again."),
+    h("div", { className: "row" }, code, h("button", { type: "button", onclick: () => copy(r.new_password, code, "Password copied") }, "Copy")), seen, h("div", { className: "row" }, next)));
+  scrollTo(0, 0);
+}
+
+// ---- jobs ----------------------------------------------------------------
+
+const DATABASES = {
+  postgresql: ["PostgreSQL", ["host", "port", "user", "password", "database"]], mysql: ["MySQL", ["host", "port", "user", "password", "database"]],
+  mariadb: ["MariaDB", ["host", "port", "user", "password", "database"]], mongodb: ["MongoDB", ["host", "port", "user", "password", "database"]],
+  redis: ["Redis", ["host", "port", "user", "password"]], sqlite: ["SQLite", ["path"]],
+  mssql: ["SQL Server", ["host", "port", "user", "password", "database", "staging_dir"]], hana: ["SAP HANA", ["host", "port", "user_key", "user", "password", "database", "staging_dir"]],
+};
+const DB_FIELDS = { host: ["Host", "localhost"], port: ["Port", "Default"], user: ["User", ""], password: ["Password", ""], database: ["Database", "All"],
+  path: ["Database file", "/srv/app/data.db"], user_key: ["hdbuserstore key", ""], staging_dir: ["Folder for backup files", "/hana/backup/cbr"] };
+
+function databaseRow(remove) {
+  const kind = select(Object.entries(DATABASES).map(([k, [name]]) => [k, name]), "postgresql");
+  const inputs = Object.fromEntries(Object.entries(DB_FIELDS).map(([k, [, example]]) => [k, k === "password" ? secret() : text("", { placeholder: example, inputMode: k === "port" ? "numeric" : null })]));
+  const boxes = Object.fromEntries(Object.entries(DB_FIELDS).map(([k, [label]]) => [k, field(label, inputs[k])]));
+  const show = () => { for (const k in boxes) boxes[k].hidden = !DATABASES[kind.value][1].includes(k); };
+  kind.addEventListener("change", show);
+  show();
+  const el = h("div", { className: "db" }, field("Database server", kind), Object.values(boxes), h("button", { type: "button", onclick: () => remove(el) }, "Remove"));
+  el.value = () => {
+    const out = { type: kind.value };
+    for (const k of DATABASES[kind.value][1]) {
+      const v = k === "password" ? inputs[k].value : inputs[k].value.trim();
+      if (v) out[k] = k === "port" ? Number(v) : v;
+    }
+    if (Number.isNaN(out.port)) throw new Error("The port of a database must be a number.");
+    return out;
+  };
+  return el;
+}
+
+async function jobForm(existing) {
+  const repos = overview.repositories.map((r) => r.name);
+  if (!repos.length) return [empty("Add storage first", "A job needs a place for its backups.")];
+  const job = existing ? await api("setup/jobs/" + part(existing)) : {
+    repository: repos[0], copy_to: [], sources: [], databases: [], exclude: [], schedule: "0 2 * * *", drill_schedule: "0 14 1 * *",
+    retention: { keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, catch_up: true, others: 0 };
+  const name = text(existing || "", { placeholder: "documents", autofocus: !existing });
+
+  const folders = h("div", { className: "stack" });
+  const addFolder = (value = "") => {
+    const [box, browse] = folderInput(value, { placeholder: overview.windows ? "C:\\Users\\me\\Documents" : "/home/me/Documents", "aria-label": "Folder to back up" });
+    const row = h("div", { className: "row" }, box, browse, h("button", { type: "button", "aria-label": "Remove this folder", onclick: () => row.remove() }, "Remove"));
+    row.box = box;
+    folders.append(row);
+  };
+  (job.sources.length ? job.sources : existing ? [] : [""]).forEach((s) => addFolder(s));
+
+  const databases = h("div", { className: "stack" });
+  const removeRow = (el) => el.remove();
+  for (const d of job.databases) {
+    const row = h("div", { className: "row kept" }, h("b", {}, d.label), h("button", { type: "button", onclick: () => row.remove() }, "Remove"));
+    row.value = () => ({ keep: d.keep });
+    databases.append(row);
+  }
+  const exclude = h("textarea", { rows: 3, value: job.exclude.join("\n"), spellcheck: false, placeholder: "**/node_modules\n**/*.tmp" });
+
+  const copies = h("div", { className: "stack" });
+  const main = select(repos.map((r) => [r, r]), job.repository, { onchange: () => showCopies() });
+  const picked = new Set(job.copy_to);
+  const showCopies = () => copies.replaceChildren(...repos.filter((r) => r !== main.value).map((r) => tick(r, picked.has(r), null, (e) => { if (e.target.checked) picked.add(r); else picked.delete(r); })));
+  showCopies();
+
+  const schedule = scheduleInput("Back up", job.schedule, "Only by hand");
+  const drill = scheduleInput("Test a restore", job.drill_schedule, "Never");
+  const catchUp = tick("Catch up after downtime", job.catch_up, "If the computer was off at the time of a backup, it runs as soon as cbr starts.");
+  const keep = Object.fromEntries([["keep_last", "Newest"], ["keep_daily", "Daily"], ["keep_weekly", "Weekly"], ["keep_monthly", "Monthly"], ["keep_yearly", "Yearly"]]
+    .map(([k, label]) => [k, [label, h("input", { type: "number", min: 0, max: 9999, value: job.retention[k] ?? 0 })]]));
+
+  const read = () => {
+    const retention = Object.fromEntries(Object.entries(keep).map(([k, [label, el]]) => {
+      if (!/^\d+$/.test(el.value || "0")) throw new Error(`${label} backups to keep must be a number.`);
+      return [k, Number(el.value || 0)];
+    }));
+    if (job.retention.keep_hourly) retention.keep_hourly = job.retention.keep_hourly;
+    const out = {
+      repository: main.value, copy_to: [...picked].filter((r) => r !== main.value && repos.includes(r)),
+      sources: [...folders.children].map((r) => r.box.value.trim()).filter(Boolean),
+      databases: [...databases.children].map((r) => r.value()), exclude: exclude.value.split("\n").map((s) => s.trim()).filter(Boolean),
+      schedule: schedule.value(), drill_schedule: drill.value(), retention, catch_up: catchUp.box.checked };
+    if (!out.sources.length && !out.databases.length && !job.others) throw new Error("Choose a folder or a database to back up.");
+    return out;
+  };
+  const save = (f, run) => f.busy("Saving…", async () => {
+    const body = read();
+    const called = name.value.trim();
+    if (!called) throw new Error("Give the job a name.");
+    await send(existing ? "PUT" : "POST", "jobs/" + part(called), body);
+    if (run) await api(`jobs/${part(called)}/run`, { method: "POST" });
+    toast(run ? `${called} saved, first backup started` : `${called} saved`);
+    await refresh();
+    location.hash = "job/" + part(called);
+  });
+  const el = formOf([
+    existing ? null : group("Name", null, field("Name of the job", name)),
+    group("What to back up", null, h("h4", {}, "Folders"), folders, h("button", { type: "button", onclick: () => addFolder() }, "Add folder"),
+      h("h4", {}, "Databases"), h("p", { className: "help" }, "Copying the files of a running database gives a broken backup. Add it here instead. Its backup tool, such as pg_dump, must be installed on this computer."),
+      databases, h("button", { type: "button", onclick: () => databases.append(databaseRow(removeRow)) }, "Add database"),
+      h("details", { open: job.exclude.length > 0 }, h("summary", {}, "Leave something out"), field("Patterns, one per line", exclude, "** stands for any folders, * for part of a name.")),
+      job.others > 0 && h("p", { className: "help" }, `This job also has ${plural(job.others, "disk image or virtual machine", "disk images or virtual machines")}. Change those in the config file.`)),
+    group("Where to", null, field("Main storage", main), repos.length > 1 ? h("fieldset", {}, h("legend", {}, "Also copy to"), copies)
+      : h("p", { className: "help" }, "Add a second storage to keep a copy somewhere else. One of them should be away from this computer.")),
+    group("When", null, schedule, drill, h("p", { className: "help" }, "The test restores the newest backup to a scratch folder, checks every file, and deletes it again."), catchUp),
+    group("How long to keep", "Old backups are removed when none of these rules keeps them. All at 0 keeps everything.",
+      h("div", { className: "numbers" }, Object.values(keep).map(([label, input]) => field(label, input)))),
+  ].filter(Boolean), [mainButton(existing ? "Save changes" : "Save and back up now"), !existing && h("button", { type: "button", onclick: () => save(el, false) }, "Save only"), cancel(existing ? "#job/" + part(existing) : "#setup")].filter(Boolean),
+  (f) => save(f, !existing));
+  return [...title(existing ? `Change ${existing}` : "Add a backup job"), el];
+}
+
+// ---- alerts --------------------------------------------------------------
+
+async function alertForm() {
+  const a = await api("setup/alerts");
+  const m = a.email || { server: "", port: null, security: "starttls", username: "", from: "", to: [], on: "problems", report_schedule: "0 8 * * MON" };
+  const ON = [["problems", "Only warnings and failures"], ["always", "Every result"]];
+  const useMail = tick("Send e-mail", !!a.email, null, () => { mail.hidden = !useMail.box.checked; });
+  const f = {
+    server: text(m.server, { placeholder: "smtp.gmail.com" }), port: text(m.port ?? "", { placeholder: "Default", inputMode: "numeric" }),
+    security: select([["starttls", "STARTTLS (port 587)"], ["tls", "TLS (port 465)"], ["none", "None: only for a server on this network"]], m.security),
+    username: text(m.username), password: secret({ placeholder: m.has_password ? "Unchanged" : "" }),
+    from: text(m.from, { placeholder: "backup@example.com" }), to: text(m.to.join(", "), { placeholder: "me@example.com, team@example.com" }), on: select(ON, m.on) };
+  const report = scheduleInput("Send a summary", m.report_schedule, "Never");
+  const mail = h("div", { className: "stack" }, field("Mail server", f.server), field("Encryption", f.security), field("Port (optional)", f.port), field("User (optional)", f.username),
+    field("Password (optional)", f.password, "For Gmail and similar, make an app password in the account's security settings."), field("From", f.from), field("To", f.to, "Separate several addresses with commas."),
+    field("Which results", f.on), report);
+  mail.hidden = !a.email;
+  const url = secret({ placeholder: a.webhook ? "Unchanged" : "https://hooks.slack.com/services/…" });
+  const hookOn = select(ON, a.webhook_on);
+  const noHook = a.webhook && tick("Switch the webhook off", false);
+  const save = async () => {
+    const port = f.port.value.trim();
+    if (port && !/^\d+$/.test(port)) throw new Error("The port must be a number.");
+    await send("PUT", "alerts", {
+      webhook_url: noHook && noHook.box.checked ? "" : url.value.trim() || null, webhook_on: hookOn.value,
+      email: useMail.box.checked ? { server: f.server.value, port: port ? Number(port) : null, security: f.security.value, username: f.username.value || null, password: f.password.value || null,
+        from: f.from.value, to: f.to.value.split(",").map((s) => s.trim()).filter(Boolean), on: f.on.value, report_schedule: report.value() } : null });
+    await loadAlertsText();
+  };
+  const el = formOf([
+    group("E-mail", null, useMail, mail),
+    group("Chat or webhook", "Works with incoming webhooks of Slack, Microsoft Teams, Discord and Google Chat. Any other address gets the result as JSON.", field("Address", url), field("Which results", hookOn), noHook),
+  ], [mainButton("Save"), h("button", { type: "button", onclick: () => el.busy("Sending…", async () => { await save(); await send("POST", "alerts/test"); toast("Test sent. Look for it in your inbox or chat."); }) }, "Save and send a test"), cancel()],
+  (form) => form.busy("Saving…", async () => { await save(); toast("Alerts saved"); location.hash = "setup"; }));
+  return [...title("Alerts", "Hear about a failed backup before you need it."), el];
+}
+
+// ---- restore and download ------------------------------------------------
+
+async function restoreHere(button) {
+  button.disabled = true;
+  try {
+    const body = { repository: restore.repo, snapshot: restore.snap.id, paths: [...restore.picked].sort(), target: restore.target };
+    await api("restore", { method: "POST", body: JSON.stringify(body) });
+    toast("Restore started");
+    refresh();
+  } catch (e) {
+    toast(e.message);
+  }
+  button.disabled = false;
+}
+
+/** The token goes in a header, so a plain link would not work. */
+async function downloadFile(entry, button) {
+  button.disabled = true;
+  try {
+    const res = await fetch(`api/repositories/${part(restore.repo)}/snapshots/${restore.snap.id}/download?path=${part(entry.path)}`,
+      { headers: { "X-CBR": "1", Authorization: "Bearer " + localStorage.getItem(TOKEN) } });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `the server answered ${res.status}`);
+    const link = h("a", { href: URL.createObjectURL(await res.blob()), download: entry.name.split("/").at(-1) });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  } catch (e) {
+    toast(`Could not download ${entry.name}: ${e.message}`);
+  }
+  button.disabled = false;
+}

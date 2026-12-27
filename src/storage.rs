@@ -99,6 +99,16 @@ pub async fn put(op: &Operator, path: &str, data: Vec<u8>) -> opendal::Result<()
 
 /// Build a storage operator from a repository configuration.
 pub fn build_operator(cfg: &RepoConfig) -> Result<Operator> {
+    // Patient: a backup in the night should survive a short outage.
+    build_with_retries(cfg, 6)
+}
+
+/// For someone who is waiting: a wrong address should fail within seconds.
+pub fn build_impatient(cfg: &RepoConfig) -> Result<Operator> {
+    build_with_retries(cfg, 1)
+}
+
+fn build_with_retries(cfg: &RepoConfig, retries: usize) -> Result<Operator> {
     let lower = cfg.backend.to_lowercase();
     let name = canonical_scheme(&lower);
     let scheme =
@@ -138,5 +148,5 @@ pub fn build_operator(cfg: &RepoConfig) -> Result<Operator> {
                 .with_timeout(Duration::from_secs(300))
                 .with_io_timeout(Duration::from_secs(120)),
         )
-        .layer(RetryLayer::new().with_max_times(6).with_jitter()))
+        .layer(RetryLayer::new().with_max_times(retries).with_jitter()))
 }

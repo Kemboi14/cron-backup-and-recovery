@@ -7,6 +7,7 @@
 <title>Cron Backup and Recovery</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230f6e6e'/%3E%3Cpath d='M7 12a5 5 0 1 0 1.6-3.7M8 5v3.6h3.6' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
+<script src="setup.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -22,6 +23,7 @@
       <a href="#activity">Activity</a>
       <a href="#restore">Restore</a>
       <a href="#emergency">Emergency</a>
+      <a href="#setup">Setup</a>
     </nav>
     <div class="tools">
       <span id="live" class="live">Loading</span>
@@ -86,6 +88,7 @@
       <div id="snaps" class="panel snaps"></div>
       <div id="browser" class="panel browser"></div>
     </div>
+    <div id="restores"></div>
   </section>
 
   <section id="view-emergency" aria-label="Emergency" hidden>
@@ -93,6 +96,10 @@
     <div id="ready-list" class="jobs"></div>
     <div id="drills"></div>
     <div id="lost"></div>
+  </section>
+
+  <section id="view-setup" aria-label="Setup" hidden>
+    <div id="setup"></div>
   </section>
 </main>
 

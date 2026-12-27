@@ -7,6 +7,7 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/cbr --config /etc/cbr/cbr.toml daemon
+ExecReload=/bin/kill -HUP $MAINPID
 # Repository passwords and cloud credentials, e.g. CBR_LOCAL_PASSWORD=...
 EnvironmentFile=-/etc/cbr/cbr.env
 Restart=on-failure

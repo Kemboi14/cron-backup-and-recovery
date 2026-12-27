@@ -1,20 +1,25 @@
-//! Web dashboard: job status, history, snapshot browser and "run now", served by `cbr daemon`.
+//! Web dashboard, served by `cbr daemon`: job status, history, snapshot browser and "run now".
+//! With `manage = true` also settings, restores and downloads.
 
 use crate::browse;
 use crate::config::Retention;
 use crate::drill::DRILL_PREFIX;
-use crate::model::Tree;
+use crate::model::{NodeKind, Tree};
 use crate::readiness;
+use crate::restore::{self, RestoreOptions};
+use crate::setup::{self, AlertForm, JobForm, StorageForm};
+use crate::{notify, providers};
 use crate::repo::Repo;
-use crate::scheduler::{self, JobRun, JobRunner, Status};
+use crate::scheduler::{self, JobRun, JobRunner, Status, RESTORE_PREFIX};
 use anyhow::{bail, Context, Result};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Local, Utc};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -30,6 +35,7 @@ use tracing::{info, warn};
 const INDEX_HTML: &str = include_str!("web/index.html");
 const STYLE_CSS: &str = include_str!("web/style.css");
 const APP_JS: &str = include_str!("web/app.js");
+const SETUP_JS: &str = include_str!("web/setup.js");
 
 /// Everything the page needs comes from this server; it can never be framed.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
@@ -100,6 +106,18 @@ pub async fn serve(
         history: Default::default(),
         stopping: stop.clone(),
     };
+    let manage = Router::new()
+        .route("/api/repositories/{name}/snapshots/{id}/download", get(download))
+        .route("/api/restore", post(restore_now))
+        .route("/api/setup/providers", get(|| async { Json(providers::all()) }))
+        .route("/api/setup/folders", get(folders))
+        .route("/api/setup/storage", post(add_storage))
+        .route("/api/setup/storage/test", post(test_storage))
+        .route("/api/setup/storage/{name}", delete(remove_storage))
+        .route("/api/setup/jobs/{name}", get(job_form).post(add_job).put(change_job).delete(remove_job))
+        .route("/api/setup/alerts", get(alerts).put(save_alerts))
+        .route("/api/setup/alerts/test", post(test_alerts))
+        .route_layer(middleware::from_fn_with_state(state.clone(), managers_only));
     let protected = Router::new()
         .route("/api/overview", get(overview))
         .route("/api/history", get(history))
@@ -109,11 +127,13 @@ pub async fn serve(
         .route("/api/repositories/{name}/snapshots", get(snapshots))
         .route("/api/repositories/{name}/snapshots/{id}/files", get(files))
         .route("/metrics", get(metrics))
+        .merge(manage)
         .route_layer(middleware::from_fn_with_state(state.clone(), guard));
     let app = Router::new()
         .route("/", get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
+        .route("/setup.js", get(|| async { asset("text/javascript; charset=utf-8", SETUP_JS) }))
         .route("/healthz", get(|| async { Json(json!({ "status": "ok" })) }))
         .merge(protected)
         .layer(middleware::map_response(security_headers))
@@ -187,7 +207,7 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
     }
     // A custom header cannot be sent cross-site without a CORS preflight,
     // which this server never approves: blocks drive-by "run job" requests.
-    if req.method() == axum::http::Method::POST && !headers.contains_key("x-cbr") {
+    if !req.method().is_safe() && !headers.contains_key("x-cbr") {
         return error(StatusCode::FORBIDDEN, "missing X-CBR header");
     }
     next.run(req).await
@@ -196,9 +216,9 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
 impl AppState {
     /// The whole job history, parsed again only when the file has changed.
     async fn load_history(&self) -> Result<Arc<Vec<JobRun>>> {
-        let (cache, runner) = (self.history.clone(), self.runner.clone());
+        let (cache, config) = (self.history.clone(), self.runner.config());
         tokio::task::spawn_blocking(move || {
-            let Ok(md) = std::fs::metadata(scheduler::history_path(&runner.config)) else {
+            let Ok(md) = std::fs::metadata(scheduler::history_path(&config)) else {
                 return Ok(Default::default());
             };
             let (modified, len) = (md.modified()?, md.len());
@@ -206,7 +226,7 @@ impl AppState {
             if let Some(c) = cache.as_ref().filter(|c| c.modified == modified && c.len == len) {
                 return Ok(c.runs.clone());
             }
-            let runs = Arc::new(scheduler::read_history(&runner.config, usize::MAX)?);
+            let runs = Arc::new(scheduler::read_history(&config, usize::MAX)?);
             *cache = Some(CachedHistory { modified, len, runs: runs.clone() });
             Ok(runs)
         })
@@ -218,7 +238,7 @@ impl AppState {
         if let Some(r) = repos.get(name) {
             return Ok(r.clone());
         }
-        let repo = Arc::new(crate::open_repo(&self.runner.config, name, false).await?);
+        let repo = Arc::new(crate::open_repo(&self.runner.config(), name, false).await?);
         repos.insert(name.to_string(), repo.clone());
         Ok(repo)
     }
@@ -236,7 +256,7 @@ impl AppState {
 
     /// Only configured repositories: never let a URL point at an arbitrary local path.
     fn check_repo(&self, name: &str) -> std::result::Result<(), Response> {
-        if self.runner.config.repositories.contains_key(name) {
+        if self.runner.config().repositories.contains_key(name) {
             return Ok(());
         }
         Err(error(StatusCode::NOT_FOUND, format!("unknown repository '{name}'")))
@@ -319,7 +339,7 @@ struct SettingsView<'a> {
 }
 
 async fn overview(State(st): State<AppState>) -> Response {
-    let cfg = &st.runner.config;
+    let cfg = &*st.runner.config();
     let running = st.runner.running();
     let runs = match st.load_history().await {
         Ok(r) => r,
@@ -405,6 +425,12 @@ async fn overview(State(st): State<AppState>) -> Response {
             })
         })
         .collect();
+    let mut restores: Vec<_> = running
+        .iter()
+        .filter(|(name, _)| name.starts_with(RESTORE_PREFIX))
+        .map(|(name, r)| json!({ "name": name, "running_since": r.since }))
+        .collect();
+    restores.extend(runs.iter().rev().filter(|r| r.job.starts_with(RESTORE_PREFIX)).take(5).map(|r| json!({ "name": r.job, "last": r })));
     Json(json!({
         "hostname": crate::repo::hostname(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -412,6 +438,8 @@ async fn overview(State(st): State<AppState>) -> Response {
         "now": Utc::now().to_rfc3339(),
         "jobs": jobs,
         "repositories": repositories,
+        "manage": cfg.web.manage,
+        "restores": restores,
         "readiness": readiness::assess(cfg, &runs, Utc::now()),
     }))
     .into_response()
@@ -441,14 +469,14 @@ async fn history(State(st): State<AppState>, Query(q): Query<HistoryQuery>) -> R
 }
 
 async fn run_now(State(st): State<AppState>, Path(name): Path<String>) -> Response {
-    if !st.runner.config.jobs.contains_key(&name) {
+    if !st.runner.config().jobs.contains_key(&name) {
         return error(StatusCode::NOT_FOUND, format!("unknown job '{name}'"));
     }
     start(&st, name)
 }
 
 async fn drill_now(State(st): State<AppState>, Path(name): Path<String>) -> Response {
-    if !st.runner.config.jobs.contains_key(&name) {
+    if !st.runner.config().jobs.contains_key(&name) {
         return error(StatusCode::NOT_FOUND, format!("unknown job '{name}'"));
     }
     start(&st, format!("{DRILL_PREFIX}{name}"))
@@ -531,13 +559,224 @@ async fn files(
     }
 }
 
+// ---- managing ------------------------------------------------------------
+
+/// Settings, restores and downloads are only there when the config allows it.
+async fn managers_only(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    // `serve` was given a token if there is one; without it anyone on this computer could come in.
+    if !st.runner.config().web.manage || st.token.is_none() {
+        return error(StatusCode::FORBIDDEN, "managing from the dashboard is off; run `cbr setup` on the server to switch it on");
+    }
+    next.run(req).await
+}
+
+/// The answer to a change: what the person filled in can be wrong, so say why.
+fn answer<T: Serialize>(result: Result<T>) -> Response {
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    }
+}
+
+async fn test_storage(Json(form): Json<StorageForm>) -> Response {
+    answer(setup::test_storage(&form).await)
+}
+
+async fn add_storage(State(st): State<AppState>, Json(form): Json<StorageForm>) -> Response {
+    // In its own task: closing the page must not stop it halfway.
+    let runner = st.runner.clone();
+    answer(tokio::spawn(async move { setup::add_storage(&runner, form).await }).await.unwrap_or_else(|e| Err(e.into())))
+}
+
+async fn remove_storage(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    let result = setup::remove_storage(&st.runner, &name).await;
+    st.repos.lock().await.remove(&name);
+    *st.tree.lock().await = None;
+    answer(result)
+}
+
+async fn job_form(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    match st.runner.config().jobs.get(&name) {
+        Some(job) => Json(setup::job_values(job)).into_response(),
+        None => error(StatusCode::NOT_FOUND, format!("unknown job '{name}'")),
+    }
+}
+
+async fn add_job(State(st): State<AppState>, Path(name): Path<String>, Json(form): Json<JobForm>) -> Response {
+    answer(setup::save_job(&st.runner, &name, form, true).await)
+}
+
+async fn change_job(State(st): State<AppState>, Path(name): Path<String>, Json(form): Json<JobForm>) -> Response {
+    answer(setup::save_job(&st.runner, &name, form, false).await)
+}
+
+async fn remove_job(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    answer(setup::remove_job(&st.runner, &name).await)
+}
+
+async fn alerts(State(st): State<AppState>) -> Response {
+    Json(setup::alert_values(&st.runner.config())).into_response()
+}
+
+async fn save_alerts(State(st): State<AppState>, Json(form): Json<AlertForm>) -> Response {
+    answer(setup::save_alerts(&st.runner, form).await)
+}
+
+/// Send a test message everywhere that is configured.
+async fn test_alerts(State(st): State<AppState>) -> Response {
+    let config = st.runner.config();
+    let mut run = JobRun::new(&config, "test");
+    run.messages.push("This is a test from the cbr dashboard. Nothing is wrong.".into());
+    let result = async {
+        if config.email.is_none() && config.general.webhook_url.is_none() {
+            bail!("nothing is set up yet");
+        }
+        if let Some(url) = &config.general.webhook_url {
+            notify::webhook(url, &run).await.context("the webhook did not work")?;
+        }
+        if config.email.is_some() {
+            notify::send_report(&config).await?;
+        }
+        Ok(())
+    };
+    answer(result.await)
+}
+
+#[derive(Deserialize)]
+struct PathQuery {
+    #[serde(default)]
+    path: String,
+}
+
+async fn folders(Query(q): Query<PathQuery>) -> Response {
+    answer(tokio::task::spawn_blocking(move || setup::folders(&q.path)).await.unwrap_or_else(|e| Err(e.into())))
+}
+
+#[derive(Deserialize)]
+struct RestoreForm {
+    repository: String,
+    snapshot: String,
+    /// Paths in the snapshot. Empty = all.
+    #[serde(default)]
+    paths: Vec<String>,
+    target: std::path::PathBuf,
+}
+
+/// Restore into a new or empty folder, so that nothing can be overwritten.
+async fn restore_now(State(st): State<AppState>, Json(form): Json<RestoreForm>) -> Response {
+    if let Err(res) = st.check_repo(&form.repository) {
+        return res;
+    }
+    if *st.stopping.borrow() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "cbr is shutting down");
+    }
+    let prepared = async {
+        if !form.target.is_absolute() {
+            bail!("give the full path of the folder to restore into");
+        }
+        match std::fs::read_dir(&form.target) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    bail!("{} is not empty. Choose a new folder, so that nothing is overwritten", form.target.display());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("cannot use {}", form.target.display())),
+        }
+        let repo = st.repo(&form.repository).await?;
+        let id = repo.resolve_snapshot_id(&form.snapshot).await?;
+        let snap = repo.find_snapshot(&id, None).await?;
+        let include: Vec<String> = form.paths.iter().map(|p| globset::escape(p)).collect();
+        let (files, size) = restore::selection(&*st.tree(&form.repository, &id).await?, &include)?;
+        if let Some(free) = form.target.ancestors().find(|p| p.is_dir()).and_then(crate::drill::free_space) {
+            if free < size {
+                bail!("not enough space there: {files} files need {}, free is {}", human(size), human(free));
+            }
+        }
+        Ok((repo, id, snap, include))
+    };
+    let (repo, id, snap, include) = match prepared.await {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    };
+    let name = format!("{RESTORE_PREFIX}{} from {}", if snap.job.is_empty() { &id[..8] } else { &snap.job }, snap.time.with_timezone(&Local).format("%Y-%m-%d %H:%M"));
+    if st.runner.running().contains_key(&name) {
+        return error(StatusCode::CONFLICT, "this backup is being restored already");
+    }
+    info!("'{name}': started from the web dashboard into {}", form.target.display());
+    let (runner, config) = (st.runner.clone(), st.runner.config());
+    let job = name.clone();
+    tokio::spawn(async move {
+        let title = job.clone();
+        runner
+            .run_with(&job, |progress| async move {
+                progress.enter("restore");
+                let mut run = JobRun::new(&config, &title);
+                run.repository = form.repository;
+                let target = form.target.display().to_string();
+                let options = RestoreOptions { target: form.target, include, verify: true, ..Default::default() };
+                match restore::restore(&repo, &id, &options).await {
+                    Ok(s) => {
+                        run.messages.push(format!("{} files ({}) restored and verified in {target}", s.files, human(s.bytes)));
+                        if s.errors > 0 {
+                            run.warn(format!("{} items could not be restored", s.errors));
+                        }
+                    }
+                    Err(e) => {
+                        run.status = Status::Failed;
+                        run.messages.push(format!("{e:#}"));
+                    }
+                }
+                run.finished = Utc::now();
+                scheduler::finish_run(&config, &run).await;
+                Some(run)
+            })
+            .await;
+    });
+    (StatusCode::ACCEPTED, Json(json!({ "started": name }))).into_response()
+}
+
+fn human(n: u64) -> String {
+    humansize::format_size(n, humansize::BINARY)
+}
+
+/// One file of a snapshot.
+async fn download(State(st): State<AppState>, Path((name, id)): Path<(String, String)>, Query(q): Query<PathQuery>) -> Response {
+    if let Err(res) = st.check_repo(&name) {
+        return res;
+    }
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error(StatusCode::BAD_REQUEST, "invalid snapshot id");
+    }
+    let opened = async { Ok::<_, anyhow::Error>((st.repo(&name).await?, st.tree(&name, &id).await?)) };
+    let (repo, tree) = match opened.await {
+        Ok(o) => o,
+        Err(e) => return internal(e),
+    };
+    let Some(node) = tree.nodes.iter().find(|n| n.path == q.path && n.kind == NodeKind::File) else {
+        return error(StatusCode::NOT_FOUND, "there is no such file in this snapshot");
+    };
+    let size = node.size;
+    let chunks = futures::stream::iter(node.chunks.clone()).map(move |id| {
+        let repo = repo.clone();
+        async move { repo.get_chunk(&id).await }
+    });
+    let body = axum::body::Body::from_stream(chunks.buffered(4));
+    let headers = [
+        (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+        (header::CONTENT_LENGTH, size.to_string()),
+        (header::CONTENT_DISPOSITION, "attachment".to_string()),
+    ];
+    (headers, body).into_response()
+}
+
 /// Prometheus text format.
 async fn metrics(State(st): State<AppState>) -> Response {
     let runs = match st.load_history().await {
         Ok(r) => r,
         Err(e) => return internal(e),
     };
-    let cfg = &st.runner.config;
+    let cfg = &*st.runner.config();
     let mut names: Vec<String> = cfg.jobs.keys().cloned().collect();
     names.extend(cfg.jobs.keys().map(|j| format!("{DRILL_PREFIX}{j}")));
     names.extend(cfg.repositories.keys().map(|r| format!("{}{r}", scheduler::CHECK_PREFIX)));

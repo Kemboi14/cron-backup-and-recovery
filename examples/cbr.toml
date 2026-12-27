@@ -1,6 +1,6 @@
 # Cron Backup and Recovery (cbr) example configuration.
 # Copy to ~/.config/cbr/cbr.toml (or /etc/cbr/cbr.toml for system-wide backups).
-# Option values may use ${ENV_VAR} to keep secrets out of this file.
+# Option values may use ${ENV_VAR} or ${file:PATH} to keep secrets out of this file.
 
 [general]
 state_dir = "/var/lib/cbr"          # job history lives here
@@ -14,6 +14,15 @@ concurrency = 8                     # parallel uploads/downloads
 [web]
 listen = "127.0.0.1:8484"
 # token = "${CBR_WEB_TOKEN}"        # required to listen on a non-loopback address
+# manage = true                     # change settings and restore from the browser; see `cbr setup`
+
+# [email]
+# server = "smtp.example.com"
+# username = "backup@example.com"
+# password = "${file:/etc/cbr/secrets/email.password}"
+# from = "backup@example.com"
+# to = ["admin@example.com"]
+# report_schedule = "0 8 * * MON"   # weekly summary; problems are always mailed
 
 # --------------------------------------------------------------------------
 # Repositories: where backups are stored

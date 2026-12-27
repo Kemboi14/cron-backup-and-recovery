@@ -49,6 +49,11 @@ to. `cbr` cannot prevent this; the storage must. Use at least one of: object ver
 object lock at the cloud provider, snapshots on the NAS, or a disk that is unplugged. With object
 lock, retention and `prune` can only free space after the lock ends.
 
+**The backups in a bucket were deleted or encrypted too.** If the bucket has object lock or
+versioning, the old versions are still there. With new keys, run `cbr undelete -r NAME --before TIME`
+with a time before the attack, then `cbr check -r NAME --read-data`. See
+[Protection against ransomware](../README.md#protection-against-ransomware).
+
 **A repository is damaged.** Use the copy (`-r OFFSITE`). Then see
 [When something is damaged](../README.md#when-something-is-damaged).
 

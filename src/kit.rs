@@ -81,9 +81,23 @@ fn variables(value: &toml::Value, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Files used as `${file:PATH}` anywhere in the config.
+fn referenced_files(value: &toml::Value, out: &mut BTreeSet<PathBuf>) {
+    match value {
+        toml::Value::String(s) => {
+            let start = format!("${{{}", crate::config::FILE_REF);
+            out.extend(s.split(start.as_str()).skip(1).filter_map(|r| r.split_once('}')).map(|(p, _)| PathBuf::from(p)));
+        }
+        toml::Value::Array(a) => a.iter().for_each(|v| referenced_files(v, out)),
+        toml::Value::Table(t) => t.values().for_each(|v| referenced_files(v, out)),
+        _ => {}
+    }
+}
+
 /// Files outside the config that hold secrets: password files, SSH keys, cloud credentials.
-fn secret_files(config: &Config) -> BTreeSet<PathBuf> {
+fn secret_files(config: &Config, value: &toml::Value) -> BTreeSet<PathBuf> {
     let mut out = BTreeSet::new();
+    referenced_files(value, &mut out);
     for repo in config.repositories.values() {
         out.extend(repo.password_file.clone());
         if !storage::is_local(&repo.backend) {
@@ -174,7 +188,7 @@ pub async fn create(config: &Config, dir: &Path, with_passwords: bool) -> Result
     if config.repositories.iter().any(|(n, r)| uses_default(r) && seen.get(n.as_str()).is_none_or(|s| s.encrypted)) {
         names.insert("CBR_PASSWORD".into());
     }
-    let files = secret_files(config);
+    let files = secret_files(config, &value);
     if with_passwords {
         // The byte order mark makes Windows PowerShell read the file as UTF-8.
         let mut out = String::from(if cfg!(windows) { "\u{feff}" } else { "" });
@@ -421,5 +435,9 @@ mod tests {
         let mut out = BTreeSet::new();
         variables(&v, &mut out);
         assert_eq!(out.into_iter().collect::<Vec<_>>(), ["ONE", "THREE", "TWO"]);
+        let v: toml::Value = toml::from_str("[a]\nb = '${file:/x/y z}'\nc = ['${ONE}']").unwrap();
+        let mut out = BTreeSet::new();
+        referenced_files(&v, &mut out);
+        assert_eq!(out.into_iter().collect::<Vec<_>>(), [PathBuf::from("/x/y z")]);
     }
 }

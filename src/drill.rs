@@ -127,7 +127,7 @@ pub fn remove_leftovers(config: &Config) {
 }
 
 /// Free space for the current user, or `None` if the system does not say.
-fn free_space(dir: &Path) -> Option<u64> {
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
