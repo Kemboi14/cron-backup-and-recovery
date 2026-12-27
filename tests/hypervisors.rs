@@ -26,6 +26,9 @@ struct Inner {
     /// Machine that cannot be quiesced.
     restless: Option<String>,
     uploaded: Vec<u8>,
+    /// Machines that were created: id, name, notes, running.
+    made: Vec<(String, String, String, bool)>,
+    count: usize,
     signed_in: bool,
 }
 
@@ -119,7 +122,10 @@ async fn sdk(State(v): State<Vcenter>, body: String) -> Response {
         "ContinueRetrievePropertiesEx" => {
             let vm = |id: &str, name: &str, template: bool| format!("<objects><obj type=\"VirtualMachine\">{id}</obj>{}{}{}</objects>",
                 prop("name", &format!("<val>{name}</val>")), prop("runtime.powerState", "<val>poweredOff</val>"), prop("config.template", &format!("<val>{template}</val>")));
-            format!("<returnval>{}{}</returnval>", vm("vm-2", "db", false), vm("vm-3", "a template", true))
+            let made: String = v.made.iter().map(|(id, name, note, running)| format!("<objects><obj type=\"VirtualMachine\">{id}</obj>{}{}{}</objects>",
+                prop("name", &format!("<val>{name}</val>")), prop("config.annotation", &format!("<val>{note}</val>")),
+                prop("runtime.powerState", &format!("<val>{}</val>", if *running { "poweredOn" } else { "poweredOff" })))).collect();
+            format!("<returnval>{}{}{made}</returnval>", vm("vm-2", "db", false), vm("vm-3", "a template", true))
         }
         "CreateSnapshot_Task" => {
             if v.restless.as_deref() == Some(&this) && body.contains("<quiesce>true") {
@@ -141,11 +147,24 @@ async fn sdk(State(v): State<Vcenter>, body: String) -> Response {
         "CreateDescriptor" => format!("<returnval><ovfDescriptor>{}</ovfDescriptor></returnval>", OVF.replace('<', "&lt;")),
         "CreateImportSpec" => {
             assert!(body.contains("<networkMapping><name>LAN</name><network type=\"Network\">net-1</network></networkMapping>"), "{body}");
+            v.count += 1;
+            let id = format!("new-{}", v.count);
+            v.disks.insert(id.clone(), vec![5; 1000]);
+            v.made.push((id, between(&body, "<entityName>", "</entityName>").into(), String::new(), false));
             "<returnval><importSpec xsi:type=\"VirtualMachineImportSpec\" xmlns:xsi=\"i\"><configSpec/></importSpec><fileItem><deviceId>dev-1</deviceId><path>disk-0.vmdk</path><create>false</create></fileItem></returnval>".into()
         }
         "ImportVApp" => {
             assert!(this == "pool-1" && body.contains("<spec xsi:type=\"VirtualMachineImportSpec\"") && body.contains("</spec><folder type=\"Folder\">folder-1</folder>"), "{body}");
             "<returnval type=\"HttpNfcLease\">lease-new</returnval>".into()
+        }
+        "ReconfigVM_Task" | "Rename_Task" | "Destroy_Task" => {
+            let at = v.made.iter().position(|m| m.0 == this).expect("only machines made by cbr are changed");
+            match method.as_str() {
+                "ReconfigVM_Task" => v.made[at].2 = between(&body, "<annotation>", "</annotation>").into(),
+                "Rename_Task" => v.made[at].1 = between(&body, "<newName>", "</newName>").into(),
+                _ => drop(v.made.remove(at)),
+            }
+            "<returnval type=\"Task\">task-gone</returnval>".into()
         }
         "DestroyView" | "Logout" | "HttpNfcLeaseComplete" | "HttpNfcLeaseAbort" | "HttpNfcLeaseProgress" => String::new(),
         other => panic!("unexpected call {other}"),
@@ -318,6 +337,8 @@ async fn vsphere_machines_survive_a_round_trip() {
     // One machine fails and one is not quiet: the rest is saved, and the good backup stays.
     {
         let mut s = server.lock().unwrap();
+        assert_eq!(s.made.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["db-new", "web-made"]);
+        s.made.clear();
         s.broken = Some("vm-2".into());
         s.restless = Some("vm-1".into());
     }
@@ -360,6 +381,57 @@ async fn vsphere_machines_survive_a_round_trip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn standby_copies_follow_the_backups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (server, port) = vcenter(&dir.join("ca.pem")).await;
+    let login = format!("server = '127.0.0.1:{port}'\nuser = 'me'\npassword = 'p&<w'\nca_file = '{}/ca.pem'\n", dir.display());
+    config(dir, &format!("[[jobs.vms.vsphere]]\n{login}[[jobs.vms.replicate]]\n{login}machines = ['db']\npool = 'cluster'\n"));
+    assert_eq!(cbr(dir, &["init", "-r", "r"]).await.code, 0);
+    let made = || server.lock().unwrap().made.clone();
+
+    let out = cbr(dir, &["run", "vms"]).await;
+    assert_eq!(out.code, 0, "{}", out.text);
+    let first = made();
+    assert!(first.len() == 1 && first[0].1 == "db-replica" && first[0].2.contains("cbr-replica:"), "{first:?}");
+    {
+        let s = server.lock().unwrap();
+        assert!(s.uploaded == s.disks["vm-2"]);
+    }
+
+    // Nothing changed: the copy stays, and it is not backed up itself.
+    let out = cbr(dir, &["run", "vms"]).await;
+    assert!(out.code == 0 && out.text.contains("is up to date"), "{}", out.text);
+    assert_eq!(made(), first);
+    assert!(!cbr(dir, &["ls", "-r", "r", "latest"]).await.text.contains("db-replica"));
+
+    // The machine changed, and an earlier copy was interrupted.
+    {
+        let mut s = server.lock().unwrap();
+        s.disks.get_mut("vm-2").unwrap()[..1000].fill(7);
+        s.made.push(("rest".into(), "db-replica (cbr 261227-010203, not finished)".into(), String::new(), false));
+    }
+    let out = cbr(dir, &["run", "vms"]).await;
+    assert_eq!(out.code, 0, "{}", out.text);
+    let second = made();
+    assert!(second.len() == 1 && second[0].1 == "db-replica" && second[0].0 != first[0].0 && second[0].2 != first[0].2, "{second:?}");
+
+    // In use, or made by someone else: never touched.
+    for (note, running, why) in [(second[0].2.clone(), true, "is switched on"), ("my own".into(), false, "did not make")] {
+        {
+            let mut s = server.lock().unwrap();
+            let b = s.disks["vm-2"][0].wrapping_add(1);
+            s.disks.get_mut("vm-2").unwrap()[0] = b;
+            (s.made[0].2, s.made[0].3) = (note, running);
+        }
+        let before = made();
+        let out = cbr(dir, &["run", "vms"]).await;
+        assert!(out.code == 3 && out.text.contains(why), "{}", out.text);
+        assert_eq!(made(), before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn hyperv_machines_are_exported() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -379,6 +451,26 @@ esac"#);
     assert!(out.code == 3 && out.text.contains("bad one was not backed up") && out.text.contains("no space"), "{}", out.text);
     assert_eq!(cbr(dir, &["cat", "-r", "r", "latest", "hyperv/web/Virtual Hard Disks/web.vhdx"]).await.text, "disk\n");
     assert_eq!(std::fs::read_dir(dir.join("stage")).unwrap().count(), 0, "the exports are deleted");
+
+    // And created again.
+    program(dir, "powershell", r#"
+case "$*" in
+  *Import-VM*)
+    [ "$(cat "$(dirname "$CBR_FROM")/../Virtual Hard Disks/web.vhdx")" = disk ] || exit 7
+    case "$CBR_FROM" in *.vmcx) ;; *) exit 8 ;; esac
+    mkdir -p "$CBR_HOME"; echo "$CBR_NAME" > "$CBR_HOME/made"; echo "a network adapter is not connected" ;;
+  *Get-VM*) [ "$CBR_NAME" = web ] && { echo "there is already a machine" >&2; exit 1; }; exit 0 ;;
+esac"#);
+    let folder = dir.join("vms");
+    let folder = folder.to_str().unwrap();
+    let out = cbr(dir, &["restore-vm", "-r", "r", "latest", "web", "--folder", folder]).await;
+    assert!(out.code == 1 && out.text.contains("already a machine"), "{}", out.text);
+    let out = cbr(dir, &["restore-vm", "-r", "r", "latest", "web", "--name", "web 2", "--folder", folder]).await;
+    assert!(out.code == 0 && out.text.contains("not connected"), "{}", out.text);
+    assert_eq!(std::fs::read_to_string(dir.join("vms/web 2/made")).unwrap(), "web 2\n");
+    assert_eq!(std::fs::read_dir(dir.join("vms")).unwrap().count(), 1, "the temporary copy is deleted");
+    let out = cbr(dir, &["restore-vm", "-r", "r", "latest", "bad one", "--name", "x", "--folder", folder]).await;
+    assert!(out.code == 1 && out.text.contains("not complete"), "{}", out.text);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -403,4 +495,22 @@ exit 0"#);
     assert_eq!(cbr(dir, &["cat", "-r", "r", "latest", "proxmox/ct/vzdump-lxc-101.tar"]).await.text, "image of 101");
     let list = cbr(dir, &["ls", "-r", "r", "latest"]).await.text;
     assert!(!list.contains("far") && !list.contains("qemu-102") && list.contains("bad/INCOMPLETE.txt"), "{list}");
+
+    // And created again.
+    program(dir, "pvesh", r#"
+[ "$3 $4" = "--vmid 100" ] && { echo "VM 100 already exists" >&2; exit 2; }
+echo '"205"'"#);
+    program(dir, "qmrestore", "echo \"$*\" > made; cat >> made; [ ! -e full ]");
+    program(dir, "qm", "echo \"$*\" >> made");
+    let made = || std::fs::read_to_string(dir.join("made")).unwrap();
+    let out = cbr(dir, &["restore-vm", "-r", "r", "latest", "web", "--name", "web-2", "--storage", "fast"]).await;
+    assert!(out.code == 0 && out.text.contains("virtual machine 205"), "{}", out.text);
+    assert_eq!(made(), "- 205 --unique 1 --storage fast\nimage of 100set 205 --name web-2\n");
+    let out = cbr(dir, &["restore-vm", "-r", "r", "latest", "web", "--id", "100"]).await;
+    assert!(out.code == 1 && out.text.contains("already exists"), "{}", out.text);
+    std::fs::write(dir.join("full"), "").unwrap();
+    let out = cbr(dir, &["restore-vm", "-r", "r", "latest", "web", "--keep-mac"]).await;
+    assert!(out.code == 1 && out.text.contains("205 is not usable") && made().starts_with("- 205\n"), "{}", out.text);
+    let out = cbr(dir, &["restore-vm", "-r", "r", "latest", "ct"]).await;
+    assert!(out.code == 1 && out.text.contains("--storage"), "{}", out.text);
 }

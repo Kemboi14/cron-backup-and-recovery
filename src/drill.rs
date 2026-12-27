@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{Local, Utc};
 use humansize::{format_size, BINARY};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{error, warn};
 
@@ -186,7 +187,7 @@ async fn drill(config: &Config, name: &str, opts: &DrillOptions, run: &mut JobRu
     let job = config.job(name)?;
     let source = opts.from.as_ref().or(job.drill_repository.as_ref()).unwrap_or(&job.repository);
     run.repository = source.clone();
-    let repo = crate::open_repo(config, source, false).await?;
+    let repo = Arc::new(crate::open_repo(config, source, false).await?);
     // Keeps a prune from deleting the data while it is being restored.
     let guard = repo.lock(false, "restore drill").await?;
     let result = drill_locked(config, name, job, opts, &repo, run).await;
@@ -201,11 +202,74 @@ async fn drill_locked(
     name: &str,
     job: &JobConfig,
     opts: &DrillOptions,
-    repo: &Repo,
+    repo: &Arc<Repo>,
     run: &mut JobRun,
 ) -> Result<()> {
     let snap = newest(repo, name).await?;
     run.snapshot = Some(snap.id.clone());
+    if job.boot_test.iter().any(|t| t.only) {
+        return boot_tests(config, name, job, repo, &snap, run).await;
+    }
+    restore_test(config, name, job, opts, repo, &snap, run).await?;
+    boot_tests(config, name, job, repo, &snap, run).await
+}
+
+/// Where the pictures of the last boot tests of a job are.
+pub fn pictures(config: &Config, job: &str) -> PathBuf {
+    config.general.state_dir.join("boot-tests").join(crate::scheduler::file_safe(job))
+}
+
+/// Start the machines in the backup and see whether they come up, one after the other.
+async fn boot_tests(config: &Config, name: &str, job: &JobConfig, repo: &Arc<Repo>, snap: &Snapshot, run: &mut JobRun) -> Result<()> {
+    if job.boot_test.is_empty() {
+        return Ok(());
+    }
+    let tree = repo.load_tree(&snap.id).await?;
+    let machines: Vec<_> = crate::guest::saved(&tree).into_iter().filter(|m| m.readable).collect();
+    let dir = pictures(config, name);
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut tested, mut failed) = (0, Vec::new());
+    for m in &machines {
+        let Some(test) = job.boot_test.iter().find(|t| t.covers(&m.name)).cloned() else { continue };
+        tested += 1;
+        let disks = match crate::guest::open_disks(repo, &tree, m).await {
+            Ok(d) => d,
+            Err(e) => {
+                failed.push(format!("{}: {e:#}", m.name));
+                continue;
+            }
+        };
+        let title = m.name.clone();
+        let (result, picture) = tokio::task::spawn_blocking(move || crate::boot::test(&title, disks, &test)).await?;
+        if let Some(picture) = picture {
+            let file = dir.join(format!("{}.png", crate::scheduler::file_safe(&m.name)));
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, picture)) {
+                run.warn(format!("cannot save {}: {e}", file.display()));
+            }
+        }
+        match result {
+            Ok(seen) => run.messages.push(format!("{}: {seen}", m.name)),
+            Err(e) => failed.push(format!("{}: {e:#}", m.name)),
+        }
+    }
+    if !failed.is_empty() {
+        bail!("a machine did not start from its backup: {}", failed.join("; "));
+    }
+    if tested == 0 {
+        bail!("boot_test fits none of the machines in the backup that can be started");
+    }
+    Ok(())
+}
+
+async fn restore_test(
+    config: &Config,
+    name: &str,
+    job: &JobConfig,
+    opts: &DrillOptions,
+    repo: &Repo,
+    snap: &Snapshot,
+    run: &mut JobRun,
+) -> Result<()> {
     let (files, size) = selection(&repo.load_tree(&snap.id).await?, &job.drill_include)?;
     if files == 0 {
         bail!("the newest backup ({}) contains no files to restore", snap.short_id());

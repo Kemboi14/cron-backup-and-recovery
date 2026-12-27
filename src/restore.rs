@@ -83,7 +83,7 @@ fn safe_join(target: &Path, node: &Node) -> Result<PathBuf> {
 
 /// Reverse of the repository path of a Windows path: "C/x" is `C:\x`, "nas/share/x" is `\\nas\share\x`.
 #[cfg(windows)]
-fn original_location(path: &str) -> PathBuf {
+pub(crate) fn original_location(path: &str) -> PathBuf {
     let (first, rest) = path.split_once('/').unwrap_or((path, ""));
     let rest = rest.replace('/', "\\");
     if first.len() == 1 {

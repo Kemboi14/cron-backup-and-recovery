@@ -43,7 +43,7 @@ function icon(name) {
 }
 
 const LABELS = { success: "Success", warning: "Warning", failed: "Failed", running: "Running", never: "Never run" };
-const PHASES = { "pre-command": "Running pre-command", backup: "Backing up", retention: "Removing old snapshots",
+const PHASES = { "pre-command": "Running pre-command", backup: "Backing up", retention: "Removing old snapshots", replicate: "Updating standby copies",
   check: "Verifying the repository", drill: "Testing a restore", restore: "Restoring", copy: "Copying to other repositories", "post-command": "Running post-command" };
 const status = (s) => h("span", { className: "status " + s }, icon(s), LABELS[s]);
 
@@ -517,6 +517,8 @@ function settingsList(j) {
     (s.pre_command || s.post_command) && ["Commands", [[s.pre_command && "One before", s.post_command && (s.pre_command ? "one after" : "One after")].filter(Boolean).join(" and ") + " the backup"]],
     ["If a run is missed", [s.catch_up ? "It runs when cbr starts again" : "It waits for the next scheduled time"]],
     ["Restore drills", [j.drill.next ? `Next ${relative(j.drill.next)}` : "Not scheduled"]],
+    s.boot_test && ["Boot test", ["Starts virtual machines from the backup in each restore drill"]],
+    s.replicas.length && ["Standby copies", [s.replicas.join(", ")]],
     s.one_file_system && ["File systems", ["Stays on the file system of each folder"]],
   ].filter(Boolean);
   return h("dl", { className: "panel settings" }, rows.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v.filter(Boolean)))));
@@ -549,15 +551,41 @@ function renderJobHead(j) {
   });
 }
 
+let screensOf = null;
+/** What the machines showed on their screens in the last boot test. */
+async function loadScreens(j) {
+  const box = $("job-screens");
+  const key = j.name + (j.drill.last?.finished || "");
+  if (!overview.manage || !j.settings.boot_test) {
+    screensOf = null;
+    return render(box, "none", () => null);
+  }
+  if (screensOf === key) return;
+  screensOf = key;
+  const at = `jobs/${encodeURIComponent(j.name)}/pictures`;
+  const list = await api(at).catch(() => []);
+  const all = await Promise.all(list.map(async (p) => {
+    const res = await fetch(`api/${at}/${encodeURIComponent(p.file)}`, { headers: { "X-CBR": "1", Authorization: "Bearer " + localStorage.getItem(TOKEN) } });
+    if (!res.ok) return null;
+    const src = await new Promise(async (done) => { const r = new FileReader(); r.onload = () => done(r.result); r.readAsDataURL(await res.blob()); });
+    const name = decodeURIComponent(p.file);
+    return h("figure", {}, h("img", { src, alt: `Screen of ${name} in the boot test` }), h("figcaption", {}, h("b", {}, name), ` ${relative(p.time)}`));
+  }));
+  if (jobName !== j.name) return;
+  render(box, key + list.length, () => all.some(Boolean) ? [h("h3", {}, "Screens in the last boot test"), h("div", { className: "screens" }, all.filter(Boolean))] : null);
+}
+
 async function loadJob() {
   const name = jobName;
   const j = overview.jobs.find((x) => x.name === name);
   if (!j) {
-    for (const id of ["job-charts", "job-runs", "job-settings"]) render($(id), "none", () => null);
+    screensOf = null;
+    for (const id of ["job-charts", "job-screens", "job-runs", "job-settings"]) render($(id), "none", () => null);
     return render($("job-head"), "gone" + name, () => h("h2", { id: "job-title" }, `There is no job called ${name}`));
   }
   renderJobHead(j);
   render($("job-settings"), JSON.stringify([name, j.sources, j.schedule, j.copy_to, j.settings, j.drill.next && relative(j.drill.next)]), () => settingsList(j));
+  loadScreens(j);
   const runs = await api("history?" + new URLSearchParams({ job: name, limit: 30 }));
   if (jobName !== name || view !== "job") return;
   const key = name + JSON.stringify(runs);
@@ -706,7 +734,7 @@ function renderSnaps() {
   $("snaps").replaceChildren(...(list.length ? list.flatMap((s) => [...heading(s), h("button", {
     type: "button", className: "snap", "aria-pressed": String(restore.snap?.id === s.id), "data-id": s.id,
     onclick: () => openSnap(s) },
-    h("b", {}, clock(s.time), !job && ` ${s.job}`, s === list[0] && h("em", {}, "Newest")),
+    h("b", {}, clock(s.time), !job && ` ${s.job}`, s === list[0] && h("em", {}, "Newest"), s.alarm && h("em", { className: "alarm" }, "Suspicious")),
     h("span", {}, [hosts && s.hostname, plural(s.stats.files, "file"), bytes(s.stats.total_bytes)].filter(Boolean).join(" · ")))])
     : [empty("No snapshots", "This repository has no restore points yet.")]));
 }
@@ -733,6 +761,7 @@ function openSnap(s, quiet = false) {
           clearTimeout(timer);
           timer = setTimeout(() => { restore.query = e.target.value.trim(); loadFiles(); }, 250);
         } })),
+    s.alarm && alarmNote(s),
     h("div", { className: "machines-in", id: "machines", hidden: true }),
     h("div", { className: "files", id: "files" }),
     h("div", { className: "command", id: "command" }));
@@ -744,6 +773,27 @@ function openSnap(s, quiet = false) {
   buildCommand();
   loadFiles();
   if (!quiet && matchMedia("(max-width: 860px)").matches) $("browser").scrollIntoView();
+}
+
+/** Why a snapshot looks like the work of ransomware, and the way to say that it is not. */
+function alarmNote(s) {
+  const clear = async (e) => {
+    const button = e.currentTarget;
+    if (!confirm("Are these files really fine? Old backups from before are then deleted again as your settings say.")) return;
+    button.disabled = true;
+    try {
+      await api(`repositories/${encodeURIComponent(restore.repo)}/snapshots/${s.id}/trust`, { method: "POST" });
+      toast("Alarm cleared");
+      restore.wanted = s.id;
+      loadSnaps();
+    } catch (err) {
+      button.disabled = false;
+      toast(`Could not clear the alarm: ${err.message}`);
+    }
+  };
+  return h("div", { className: "notice bad alarm-note", role: "alert" }, h("strong", {}, "This backup looks like the work of ransomware, or a serious mistake"),
+    h("p", {}, s.alarm + "."), h("p", {}, "Look at the computer before you restore. Every older backup is kept until this is cleared: restore from one of those."),
+    overview.manage ? h("button", { type: "button", onclick: clear }, "The files are fine") : h("p", {}, `If the files are fine, run: cbr trust ${s.id.slice(0, 8)}`));
 }
 
 function go(path) {

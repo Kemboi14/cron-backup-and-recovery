@@ -378,3 +378,9 @@ dialog.wide { width: min(760px, calc(100vw - 24px)); }
   .machine-row > :nth-child(3) { grid-area: 1 / 2; }
   .machine-row > :nth-child(4) { grid-area: 2 / 2; justify-self: end; }
 }
+.snap em.alarm { margin-left: 8px; padding: 0 8px; border-radius: 6px; background: var(--bad-soft); color: var(--bad-text); }
+.snap em.alarm:first-of-type { margin-left: 0; } .snap em + em.alarm { margin: 0 8px 0 0; }
+.alarm-note { margin: 12px 16px; overflow-wrap: anywhere; } .alarm-note p { margin: 6px 0; }
+.screens { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 16px; margin: 8px 0 24px; }
+.screens figure { margin: 0; } .screens img { width: 100%; display: block; border: 1px solid var(--line); border-radius: 8px; background: #000; }
+.screens figcaption { margin-top: 6px; font-size: 14px; color: var(--muted); }

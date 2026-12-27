@@ -204,7 +204,8 @@ impl VsphereConfig {
         let handle = tokio::runtime::Handle::current();
         let mut work = || {
             let client = Arc::new(handle.block_on(Client::login(&self.login()))?);
-            let result = handle.block_on(client.machines()).and_then(|machines| {
+            let result = handle.block_on(client.machines()).and_then(|mut machines| {
+                machines.retain(|m| !m.is_replica());
                 let guests: Vec<Guest> = machines.iter().map(guest).collect();
                 each(&self.repo_path(), &guests, (&self.machines, &self.exclude), store, report, |i, dir, store| {
                     client.backup(&machines[i], self.quiesce, dir, store)
@@ -437,7 +438,11 @@ impl ProxmoxConfig {
             });
             // qmrestore and pct look at the file name.
             let name = if list[i].container { format!("vzdump-lxc-{id}.tar") } else { format!("vzdump-qemu-{id}.vma") };
-            let size = store(&format!("{dir}/{name}"), &mut Output { child, errors: Some(errors), done: false })?;
+            let mut output = crate::vma::Indexer::new(Output { child, errors: Some(errors), done: false });
+            let size = store(&format!("{dir}/{name}"), &mut output)?;
+            if let Some(table) = output.table() {
+                store(&format!("{dir}/{name}.table"), &mut &table[..])?;
+            }
             if size == 0 {
                 bail!("vzdump sent nothing");
             }
@@ -445,6 +450,157 @@ impl ProxmoxConfig {
         })
         .context("backing up Proxmox")
     }
+}
+
+// ---- creating machines again ---------------------------------------------
+
+/// Where a Proxmox machine goes. Unset: where it was before.
+#[derive(Debug, Default)]
+pub struct ProxmoxPlace {
+    /// Default: the next free number.
+    pub id: Option<u32>,
+    pub storage: Option<String>,
+    /// Keep the network addresses (MAC) of the old machine.
+    pub keep_mac: bool,
+}
+
+fn command(program: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new(program).args(args).stdin(Stdio::null()).output().with_context(|| format!("cannot start {program}. Run this on the Proxmox node, as root"))?;
+    if !out.status.success() {
+        bail!("{program}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().trim_matches('"').to_string())
+}
+
+/// Size of the main disk of a container in GiB, from the settings near the beginning of its archive.
+fn container_size(archive: &mut dyn Read) -> Option<u64> {
+    let mut seen = 0;
+    while seen < 16 << 20 {
+        let mut h = [0; 512];
+        archive.read_exact(&mut h).ok()?;
+        let field = |r: std::ops::Range<usize>| String::from_utf8_lossy(&h[r]).trim_matches(['\0', ' ']).to_string();
+        let size = u64::from_str_radix(&field(124..136), 8).ok()?;
+        let padded = size.checked_next_multiple_of(512)?;
+        if field(0..100).trim_start_matches("./") == "etc/vzdump/pct.conf" {
+            let mut text = String::new();
+            archive.take(size.min(1 << 20)).read_to_string(&mut text).ok()?;
+            let root = text.lines().take_while(|l| !l.starts_with('[')).find_map(|l| l.strip_prefix("rootfs:"))?.to_string();
+            let size = root.split(',').find_map(|p| p.trim().strip_prefix("size="))?.to_string();
+            let (number, unit) = size.split_at(size.find(|c: char| !c.is_ascii_digit())?);
+            let number: u64 = number.parse().ok()?;
+            return Some(match unit {
+                "T" => number * 1024,
+                "G" => number,
+                "M" => number.div_ceil(1024),
+                _ => return None,
+            });
+        }
+        std::io::copy(&mut archive.take(padded), &mut std::io::sink()).ok()?;
+        seen += 512 + padded;
+    }
+    None
+}
+
+/// Create a Proxmox machine or container from its backup. Returns its number. Blocks.
+pub fn restore_proxmox(archive: crate::disk::Shared, container: bool, name: Option<&str>, place: &ProxmoxPlace) -> Result<String> {
+    if let Some(n) = name {
+        if n.is_empty() || n.len() > 63 || n.starts_with('-') || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+            bail!("a name on Proxmox can have letters, digits, '-' and '.'");
+        }
+    }
+    let wanted = place.id.map(|id| id.to_string());
+    let mut ask = vec!["get", "/cluster/nextid"];
+    if let Some(id) = &wanted {
+        ask.extend(["--vmid", id]); // fails if it is taken
+    }
+    let id = command("pvesh", &ask).context("choosing a number for the new machine")?;
+    let mut args: Vec<String> = if container { vec!["restore".into(), id.clone(), "-".into()] } else { vec!["-".into(), id.clone()] };
+    if !place.keep_mac {
+        args.extend(["--unique".into(), "1".into()]);
+    }
+    if container {
+        let storage = place.storage.as_deref().context("name the storage for the container with --storage, e.g. local-lvm")?;
+        // Proxmox cannot look into a stream for this.
+        let size = container_size(&mut std::io::BufReader::new(crate::disk::Cursor::new(archive.clone())))
+            .context("the backup does not say how big the disk of the container is; restore the .tar file and use pct restore")?;
+        args.extend(["--rootfs".into(), format!("{storage}:{size}")]);
+        if let Some(n) = name {
+            args.extend(["--hostname".into(), n.into()]);
+        }
+    } else if let Some(s) = &place.storage {
+        args.extend(["--storage".into(), s.clone()]);
+    }
+    let program = if container { "pct" } else { "qmrestore" };
+    let mut child = Command::new(program).args(&args).stdin(Stdio::piped()).spawn().with_context(|| format!("cannot start {program}. Run this on the Proxmox node, as root"))?;
+    let mut input = child.stdin.take().expect("piped");
+    let mut from = crate::disk::Cursor::new(archive);
+    let mut buffer = vec![0; 1 << 20];
+    let sent = loop {
+        match from.read(&mut buffer) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                if let Err(e) = std::io::Write::write_all(&mut input, &buffer[..n]) {
+                    break Err(anyhow!("{program} stopped reading: {e}"));
+                }
+            }
+            Err(e) => break Err(anyhow!("reading the backup: {e}")),
+        }
+    };
+    drop(input);
+    let status = child.wait()?;
+    sent.and_then(|()| if status.success() { Ok(()) } else { Err(anyhow!("{program} failed ({status}); its messages are above")) })
+        .with_context(|| format!("machine {id} is not usable; delete it if it exists"))?;
+    if let (Some(n), false) = (name, container) {
+        command("qm", &["set", &id, "--name", n]).with_context(|| format!("machine {id} was created, but not renamed"))?;
+    }
+    Ok(id)
+}
+
+/// Create a Hyper-V machine from its backup, with a new identity, in `folder`. Returns what
+/// Hyper-V had to change. For a thread that may block.
+pub fn restore_hyperv(repo: &Arc<crate::repo::Repo>, tree: &crate::model::Tree, saved: &crate::guest::Saved, name: &str, folder: &Path) -> Result<String> {
+    if !folder.is_absolute() {
+        bail!("--folder must be a full path");
+    }
+    if name.trim().is_empty() || name.len() > 100 {
+        bail!("the name of the new machine must have 1 to 100 characters");
+    }
+    powershell("if (Get-VM | Where-Object Name -eq $env:CBR_NAME) { throw 'there is already a machine with this name. Choose another one with --name' }", &[("CBR_NAME", name)])
+        .context("asking Hyper-V for its machines (this needs an administrator)")?;
+    let below = format!("{}/", saved.path);
+    let files: Vec<_> = tree.nodes.iter().filter(|n| n.kind == crate::model::NodeKind::File && n.path.starts_with(&below)).collect();
+    let size: u64 = files.iter().map(|n| n.size).sum();
+    let home = folder.join(safe_name(name));
+    if home.exists() {
+        bail!("{} exists already", home.display());
+    }
+    std::fs::create_dir_all(folder)?;
+    if crate::drill::free_space(folder).is_some_and(|free| free / 2 < size) {
+        bail!("{} has too little space: Hyper-V copies the files once more, so twice {} is needed", folder.display(), humansize::format_size(size, humansize::BINARY));
+    }
+    let staging = Staging::create(folder)?;
+    let handle = tokio::runtime::Handle::current();
+    for n in files {
+        let rest = &n.path[below.len()..];
+        if rest.split('/').any(|p| p.is_empty() || p == "." || p == ".." || p.contains(['\\', ':'])) {
+            bail!("the backup has a file with an impossible name: {rest}");
+        }
+        let to = staging.0.join(rest);
+        std::fs::create_dir_all(to.parent().expect("below the folder"))?;
+        info!("restoring {rest}");
+        let mut from = crate::disk::Cursor::new(handle.block_on(crate::disk::open_file(repo.clone(), n))?);
+        std::io::copy(&mut std::io::BufReader::with_capacity(1 << 20, &mut from), &mut std::fs::File::create_new(&to)?).with_context(|| format!("writing {}", to.display()))?;
+    }
+    let settings = walkdir::WalkDir::new(&staging.0).into_iter().flatten().find(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("vmcx")) && !e.path().components().any(|c| c.as_os_str() == "Snapshots"));
+    let settings = settings.context("the backup has no settings of the machine (.vmcx)")?;
+    let said = powershell(
+        "$r = Compare-VM -Path $env:CBR_FROM -Copy -GenerateNewId -VirtualMachinePath $env:CBR_HOME -SnapshotFilePath $env:CBR_HOME -SmartPagingFilePath $env:CBR_HOME -VhdDestinationPath (Join-Path $env:CBR_HOME 'Virtual Hard Disks'); \
+         foreach ($i in $r.Incompatibilities) { if ($i.MessageId -eq 33012) { $i.Source | Disconnect-VMNetworkAdapter; 'a network adapter is not connected: its switch does not exist here' } }; \
+         $v = Import-VM -CompatibilityReport $r; Rename-VM -VM $v -NewName $env:CBR_NAME",
+        &[("CBR_FROM", settings.path().to_str().context("unusable path")?), ("CBR_HOME", home.to_str().context("unusable path")?), ("CBR_NAME", name)],
+    )
+    .context("Import-VM")?;
+    Ok(said.trim().to_string())
 }
 
 #[cfg(test)]
@@ -484,6 +640,25 @@ mod tests {
         assert!(run(&[0, 1]).is_err());
         assert_eq!(stored, ["x/a/INCOMPLETE.txt", "x/b/disk", "x/a/INCOMPLETE.txt", "x/b/INCOMPLETE.txt"]);
         assert_eq!(problems, [true, false, true, true]);
+    }
+
+    #[test]
+    fn finds_the_size_of_a_container() {
+        let entry = |name: &str, data: &str| {
+            let mut h = vec![0; 512];
+            h[..name.len()].copy_from_slice(name.as_bytes());
+            let size = format!("{:011o}", data.len());
+            h[124..135].copy_from_slice(size.as_bytes());
+            h.extend(data.as_bytes());
+            h.resize(h.len().next_multiple_of(512), 0);
+            h
+        };
+        let conf = |s: &str| [entry("./", ""), entry("./etc/vzdump/pct.fw", &"x".repeat(700)), entry("./etc/vzdump/pct.conf", s)].concat();
+        let size = |s: &str| container_size(&mut &conf(s)[..]);
+        assert_eq!(size("arch: amd64\nrootfs: local-lvm:vm-1-disk-0,size=8G\n"), Some(8));
+        assert_eq!(size("rootfs: a:b,size=1500M,acl=1\n"), Some(2));
+        assert_eq!(size("arch: amd64\n[old]\nrootfs: a:b,size=9G\n"), None);
+        assert_eq!(container_size(&mut &b"no archive"[..]), None);
     }
 
     #[test]

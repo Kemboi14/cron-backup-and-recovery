@@ -16,6 +16,9 @@ pub struct Snapshot {
     pub tags: Vec<String>,
     pub parent: Option<String>,
     pub stats: SnapshotStats,
+    /// Why this looks like the work of ransomware. Older snapshots are kept while it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm: Option<String>,
 }
 
 impl Snapshot {

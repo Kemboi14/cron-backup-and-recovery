@@ -72,6 +72,8 @@ pub struct Machine {
     object: Object,
     pub name: String,
     pub running: bool,
+    /// Notes that people see in vSphere.
+    note: String,
     /// Bytes on the datastores.
     pub size: u64,
 }
@@ -239,7 +241,7 @@ impl Client {
         let body = format!("{}<type>VirtualMachine</type><recursive>true</recursive>", self.part(&self.content.root)?.xml("container"));
         let answer = self.call("CreateContainerView", self.part(&self.content.views)?, &body).await?;
         let view = find(&Document::parse(&answer)?, "returnval").and_then(Object::of).context("unexpected answer to CreateContainerView")?;
-        let paths: String = ["name", "config.template", "runtime.powerState", "summary.storage.committed"].iter().map(|p| format!("<pathSet>{p}</pathSet>")).collect();
+        let paths: String = ["name", "config.template", "runtime.powerState", "summary.storage.committed", "config.annotation"].iter().map(|p| format!("<pathSet>{p}</pathSet>")).collect();
         let body = format!(
             "<specSet><propSet><type>VirtualMachine</type>{paths}</propSet><objectSet>{}<skip>true</skip>\
              <selectSet xsi:type=\"TraversalSpec\"><name>view</name><type>ContainerView</type><path>view</path><skip>false</skip></selectSet></objectSet></specSet><options></options>",
@@ -265,6 +267,7 @@ impl Client {
                         // vSphere writes / \ and % in names as %2f, %5c and %25.
                         name: value("name").unwrap_or_default().replace("%2f", "/").replace("%5c", "\\").replace("%25", "%"),
                         running: value("runtime.powerState") == Some("poweredOn"),
+                        note: value("config.annotation").unwrap_or_default().into(),
                         size: value("summary.storage.committed").and_then(|v| v.parse().ok()).unwrap_or(0),
                     });
                 }
@@ -724,22 +727,18 @@ impl Read for Reader {
     }
 }
 
-/// Create a machine again from its backup, under a new name.
-pub async fn restore(repo: &Arc<crate::repo::Repo>, tree: &crate::model::Tree, saved: &crate::guest::Saved, login: &Login, name: &str, place: &Place) -> Result<()> {
+/// The description and the disks of a machine in a backup, ready to be sent.
+async fn parts_of(repo: &Arc<crate::repo::Repo>, tree: &crate::model::Tree, saved: &crate::guest::Saved) -> Result<(String, Vec<Upload>)> {
     if !saved.complete {
         bail!("the backup of {} is not complete; use an older one", saved.name);
     }
-    if !saved.restorable {
+    if saved.kind != "vsphere" || !saved.restorable {
         bail!("this backup has no machine.ovf. Restore the .vmdk files and create the machine by hand");
-    }
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 80 {
-        bail!("the name of the new machine must have 1 to 80 characters");
     }
     let mut ovf = Vec::new();
     let mut disks = Vec::new();
-    for n in tree.nodes.iter().filter(|n| n.kind == crate::model::NodeKind::File) {
-        let Some(file) = n.path.strip_prefix(&format!("{}/", saved.path)) else { continue };
+    for n in files_of(tree, saved) {
+        let file = &n.path[saved.path.len() + 1..];
         if file == "machine.ovf" {
             for id in &n.chunks {
                 ovf.extend(repo.get_chunk(id).await?);
@@ -753,8 +752,175 @@ pub async fn restore(repo: &Arc<crate::repo::Repo>, tree: &crate::model::Tree, s
             disks.push(Upload { name: file.into(), size: n.size, body: reqwest::Body::wrap_stream(chunks.buffered(4)) });
         }
     }
+    Ok((String::from_utf8(ovf)?, disks))
+}
+
+fn files_of<'a>(tree: &'a crate::model::Tree, saved: &crate::guest::Saved) -> impl Iterator<Item = &'a crate::model::Node> {
+    let below = format!("{}/", saved.path);
+    tree.nodes.iter().filter(move |n| n.kind == crate::model::NodeKind::File && n.path.starts_with(&below))
+}
+
+// ---- standby copies ------------------------------------------------------
+
+/// In the notes of a machine: it is a copy that cbr may replace.
+const REPLICA: &str = "cbr-replica:";
+const UNFINISHED: &str = ", not finished)";
+
+/// One `[[jobs.NAME.replicate]]` entry: switched-off copies of the machines on another server.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicateConfig {
+    pub server: String,
+    pub user: String,
+    pub password: String,
+    pub ca_file: Option<PathBuf>,
+    #[serde(default)]
+    pub insecure: bool,
+    /// Names or patterns. Default: every VMware machine of the job.
+    #[serde(default)]
+    pub machines: Vec<String>,
+    /// Added to the name of the machine. Default: "-replica".
+    pub suffix: Option<String>,
+    pub datacenter: Option<String>,
+    pub datastore: Option<String>,
+    pub pool: Option<String>,
+    pub network: Option<String>,
+}
+
+impl ReplicateConfig {
+    fn login(&self) -> Login {
+        Login { server: self.server.clone(), user: self.user.clone(), password: self.password.clone(), ca_file: self.ca_file.clone(), insecure: self.insecure, ..Default::default() }
+    }
+
+    fn place(&self) -> Place {
+        Place { datacenter: self.datacenter.clone(), datastore: self.datastore.clone(), pool: self.pool.clone(), network: self.network.clone() }
+    }
+
+    fn suffix(&self) -> &str {
+        self.suffix.as_deref().unwrap_or("-replica")
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.login().validate()?;
+        crate::backup::build_globset(&self.machines).context("replicate: machines")?;
+        if self.suffix().trim().is_empty() || self.suffix().len() > 30 || self.suffix().contains(['/', '\\', '%']) {
+            bail!("replicate: the suffix must have 1 to 30 characters, without / \\ and %");
+        }
+        Ok(())
+    }
+}
+
+/// What a copy was made from: it is made again only if this changed.
+fn state_of(tree: &crate::model::Tree, saved: &crate::guest::Saved) -> String {
+    let mut h = blake3::Hasher::new();
+    for n in files_of(tree, saved).filter(|n| n.path.ends_with(".vmdk")) {
+        h.update(n.path.as_bytes());
+        n.chunks.iter().for_each(|c| { h.update(c.as_bytes()); });
+    }
+    h.finalize().to_hex()[..32].to_string()
+}
+
+/// Bring the standby copies up to date with a backup. Returns what was done and what went wrong.
+pub async fn replicate(repo: &Arc<crate::repo::Repo>, tree: &crate::model::Tree, to: &ReplicateConfig) -> Result<(Vec<String>, Vec<String>)> {
+    let wanted = crate::backup::build_globset(&to.machines)?;
+    let machines: Vec<_> = crate::guest::saved(tree)
+        .into_iter()
+        .filter(|s| s.kind == "vsphere" && (to.machines.is_empty() || wanted.is_match(&s.name)))
+        .collect();
+    if machines.is_empty() {
+        bail!("no VMware machine in the backup matches");
+    }
+    let client = Arc::new(Client::login(&to.login()).await?);
+    let (mut done, mut wrong) = (Vec::new(), Vec::new());
+    for m in &machines {
+        match client.replicate(repo, tree, m, to).await {
+            Ok(text) => done.push(format!("{}: {text}", m.name)),
+            Err(e) => wrong.push(format!("the standby copy of {} was not updated: {e:#}", m.name)),
+        }
+    }
+    client.logout().await;
+    Ok((done, wrong))
+}
+
+impl Machine {
+    /// Whether cbr made it as a standby copy, finished or not.
+    pub fn is_replica(&self) -> bool {
+        self.name.ends_with(UNFINISHED) || self.is_finished_replica()
+    }
+
+    fn is_finished_replica(&self) -> bool {
+        self.note.lines().any(|l| l.starts_with(REPLICA))
+    }
+}
+
+impl Client {
+    async fn find_machine(&self, name: &str) -> Result<Option<Machine>> {
+        Ok(self.machines().await?.into_iter().find(|m| m.name == name))
+    }
+
+    async fn destroy(&self, m: &Machine) -> Result<()> {
+        info!("deleting {}", m.name);
+        let answer = self.call("Destroy_Task", &m.object, "").await?;
+        self.finish(&answer).await.map(|_| ())
+    }
+
+    async fn replicate(self: &Arc<Self>, repo: &Arc<crate::repo::Repo>, tree: &crate::model::Tree, saved: &crate::guest::Saved, to: &ReplicateConfig) -> Result<String> {
+        let name = format!("{}{}", saved.name, to.suffix());
+        let mark = format!("{REPLICA}{}:{}", state_of(tree, saved), saved.path);
+        // A machine that someone uses, or that is not ours, is never touched.
+        let ours = |m: &Machine| -> Result<()> {
+            if !m.is_finished_replica() {
+                bail!("there is a machine called '{}' that cbr did not make", m.name);
+            }
+            if m.running {
+                bail!("'{}' is switched on. It is left as it is", m.name);
+            }
+            Ok(())
+        };
+        if let Some(old) = self.find_machine(&name).await? {
+            ours(&old)?;
+            if old.note.lines().any(|l| l == mark) {
+                return Ok(format!("{name} is up to date"));
+            }
+        }
+        // The folder on the datastore keeps this first name, so it must be a new one each time.
+        let begin = format!("{name} (cbr ");
+        let new = format!("{begin}{}{UNFINISHED}", Utc::now().format("%y%m%d-%H%M%S"));
+        if new.chars().count() > 80 {
+            bail!("the name '{name}' is too long");
+        }
+        for rest in self.machines().await?.iter().filter(|m| m.name.starts_with(&begin) && m.name.ends_with(UNFINISHED)) {
+            if rest.running {
+                bail!("'{}' is switched on", rest.name);
+            }
+            self.destroy(rest).await.context("deleting the rest of an interrupted copy")?;
+        }
+        let (ovf, disks) = parts_of(repo, tree, saved).await?;
+        self.deploy(&ovf, &new, &to.place(), disks).await?;
+        let made = self.find_machine(&new).await?.context("the server does not show the new machine")?;
+        let note = format!("Standby copy of {}, made by cbr. It is replaced after backups while it is switched off.\nTo keep this machine for good, delete this text.\n{mark}", saved.name);
+        let answer = self.call("ReconfigVM_Task", &made.object, &format!("<spec><annotation>{}</annotation></spec>", escape(&note))).await?;
+        self.finish(&answer).await.context("marking the copy")?;
+        // The old copy goes only now that the new one is complete. It may be in use by now.
+        if let Some(old) = self.find_machine(&name).await? {
+            ours(&old)?;
+            self.destroy(&old).await.context("deleting the old copy")?;
+        }
+        let answer = self.call("Rename_Task", &made.object, &format!("<newName>{}</newName>", escape(&name))).await?;
+        self.finish(&answer).await.context("naming the copy")?;
+        Ok(format!("{name} is up to date on {}", self.server))
+    }
+}
+
+/// Create a machine again from its backup, under a new name.
+pub async fn restore(repo: &Arc<crate::repo::Repo>, tree: &crate::model::Tree, saved: &crate::guest::Saved, login: &Login, name: &str, place: &Place) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        bail!("the name of the new machine must have 1 to 80 characters");
+    }
+    let (ovf, disks) = parts_of(repo, tree, saved).await?;
     let client = Arc::new(Client::login(login).await?);
-    let result = client.deploy(&String::from_utf8(ovf)?, name, place, disks).await;
+    let result = client.deploy(&ovf, name, place, disks).await;
     client.logout().await;
     result
 }

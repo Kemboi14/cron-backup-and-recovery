@@ -1,6 +1,7 @@
 //! Cron Backup and Recovery (cbr): scheduled, deduplicated, compressed and encrypted
 //! backups to S3 and many other storage backends.
 
+pub mod alarm;
 pub mod backint;
 pub mod backup;
 pub mod boot;
@@ -31,6 +32,8 @@ pub mod storage;
 pub mod undelete;
 pub mod vsphere;
 pub mod web;
+mod vma;
+mod xfs;
 #[cfg(windows)]
 mod windows;
 

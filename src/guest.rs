@@ -31,7 +31,7 @@ pub struct Saved {
 
 pub(crate) fn is_image(path: &str) -> bool {
     let p = path.to_lowercase();
-    [".vmdk", ".vhdx", ".img"].iter().any(|e| p.ends_with(e))
+    [".vmdk", ".vhdx", ".img", ".vma"].iter().any(|e| p.ends_with(e))
 }
 
 /// All machines and disk images in a snapshot.
@@ -54,7 +54,13 @@ pub fn saved(tree: &Tree) -> Vec<Saved> {
         });
         s.readable |= is_image(&n.path);
         s.complete &= parts.last() != Some(&"INCOMPLETE.txt");
-        s.restorable |= parts[0] == "vsphere" && parts.last() == Some(&"machine.ovf");
+        let last = parts.last().unwrap_or(&"");
+        s.restorable |= match parts[0] {
+            "vsphere" => *last == "machine.ovf",
+            "hyperv" => last.to_lowercase().ends_with(".vmcx"),
+            "proxmox" => last.ends_with(".vma") || last.ends_with(".tar"),
+            _ => false,
+        };
     }
     out.into_values().collect()
 }
@@ -77,6 +83,14 @@ pub async fn open_disks(repo: &Arc<Repo>, tree: &Tree, machine: &Saved) -> Resul
     let mut out = Vec::new();
     for n in tree.nodes.iter().filter(|n| n.kind == NodeKind::File && is_image(&n.path) && (n.path == machine.path || n.path.starts_with(&below))) {
         let file = disk::open_file(repo.clone(), n).await?;
+        if n.path.ends_with(".vma") {
+            let table = match tree.nodes.iter().find(|t| t.path == format!("{}.table", n.path)) {
+                Some(t) => Some(disk::open_file(repo.clone(), t).await?),
+                None => None,
+            };
+            out.extend(tokio::task::spawn_blocking(move || crate::vma::open(file, table)).await?.with_context(|| n.path.clone())?);
+            continue;
+        }
         let disk = tokio::task::spawn_blocking(move || disk::open_image(file)).await?.with_context(|| n.path.clone())?;
         out.push((n.path.rsplit('/').next().unwrap_or_default().to_string(), disk));
     }
@@ -93,6 +107,7 @@ enum Format {
     Ext,
     Ntfs,
     Fat,
+    Xfs,
 }
 
 #[derive(Clone)]
@@ -177,7 +192,7 @@ fn identify(disk: &Shared) -> Option<(Option<Format>, &'static str)> {
     } else if has(54, b"FAT") || has(82, b"FAT32") {
         (Some(Format::Fat), "FAT")
     } else if has(0, b"XFSB") {
-        (None, "Linux (XFS), not supported yet")
+        (Some(Format::Xfs), "Linux (XFS)")
     } else if has(0x10040, b"_BHRfS_M") {
         (None, "Linux (Btrfs), not supported yet")
     } else if has(0, b"LUKS\xba\xbe") {
@@ -427,6 +442,7 @@ enum Fs {
     Ext(ext4_view::Ext4),
     Ntfs(Box<ntfs::Ntfs>, Cursor),
     Fat(Box<fatfs::FileSystem<Cursor>>),
+    Xfs(crate::xfs::Xfs),
 }
 
 fn parts(path: &str) -> impl Iterator<Item = &str> {
@@ -447,6 +463,7 @@ impl Fs {
                 n.read_upcase_table(&mut cursor)?;
                 Fs::Ntfs(Box::new(n), cursor)
             }
+            Format::Xfs => Fs::Xfs(crate::xfs::Xfs::open(v.disk.clone())?),
             Format::Fat => Fs::Fat(Box::new(fatfs::FileSystem::new(cursor, fatfs::FsOptions::new().update_accessed_date(false))?)),
         })
     }
@@ -490,6 +507,13 @@ impl Fs {
                     let link = key.file_attributes().contains(NtfsFileAttributeFlags::REPARSE_POINT) && key.is_directory();
                     let kind = if link { NodeKind::Symlink } else if key.is_directory() { NodeKind::Dir } else { NodeKind::File };
                     out.push(Entry { name: key.name().to_string_lossy(), kind, size: key.data_size(), mtime: Some(ntfs_time(key.modification_time())) });
+                }
+            }
+            Fs::Xfs(fs) => {
+                for (name, i) in fs.list(&fs.find(parts(path))?)? {
+                    if let Some(kind) = i.kind() {
+                        out.push(Entry { name, kind, size: i.size, mtime: Some(i.mtime) });
+                    }
                 }
             }
             Fs::Fat(fs) => {
@@ -540,6 +564,7 @@ impl Fs {
                 let size = copy(&mut NtfsReader { value, cursor: c }, to)?;
                 Ok(size)
             }
+            Fs::Xfs(fs) => fs.copy(&fs.find(parts(path))?, to),
             Fs::Fat(fs) => copy(&mut fs.root_dir().open_file(path)?, to),
         }
     }
@@ -622,7 +647,7 @@ pub fn extract(volumes: &[Volume], path: &str, target: &Path) -> Result<Extracte
         return Ok(done);
     }
     let list = fs.list(parent)?;
-    let same = |e: &&Entry| e.name == name || (v.format != Some(Format::Ext) && e.name.to_lowercase() == name.to_lowercase());
+    let same = |e: &&Entry| e.name == name || (!matches!(v.format, Some(Format::Ext | Format::Xfs)) && e.name.to_lowercase() == name.to_lowercase());
     let entry = list.iter().find(same).with_context(|| format!("there is no /{path} in {}", v.name))?;
     one(&mut fs, parent, entry, target, &mut done, 0)?;
     Ok(done)

@@ -436,7 +436,7 @@ async fn run_steps(
             .context("pre_command failed")?;
     }
     progress.enter("backup");
-    let repo = open_repo(config, &job.repository, false).await?;
+    let repo = Arc::new(open_repo(config, &job.repository, false).await?);
     info!("job '{name}': backing up to '{}'", job.repository);
     let snap = backup(
         &repo,
@@ -448,6 +448,7 @@ async fn run_steps(
             one_file_system: job.one_file_system,
             extras: job.extras(),
             vss: job.vss,
+            watch: job.ransomware_check.unwrap_or(true),
             progress: Some(progress.backup.clone()),
         },
     )
@@ -470,6 +471,23 @@ async fn run_steps(
         // Already in the log since it happened.
         run.status = Status::Warning;
         run.messages.push(p.text);
+    }
+
+    let mut suspicious = snap.alarm.is_some();
+    if let Some(alarm) = &snap.alarm {
+        run.warn(format!(
+            "THIS LOOKS LIKE RANSOMWARE OR A SERIOUS MISTAKE: {alarm}. Look at the computer now. All older backups are kept; \
+             if everything is fine, run `cbr trust {}`",
+            snap.short_id()
+        ));
+    } else if let Some(old) = open_alarm(&repo, &snap).await? {
+        suspicious = true;
+        run.warn(format!(
+            "the backup {} of {} looked like the work of ransomware or a mistake. Backups from before are kept until you run `cbr trust {}`",
+            old.short_id(),
+            old.time.with_timezone(&Local).format("%Y-%m-%d %H:%M"),
+            old.short_id()
+        ));
     }
 
     // An unmounted disk looks like an empty folder. Do not let such snapshots push the
@@ -513,7 +531,29 @@ async fn run_steps(
             run.warn(format!("copy to '{target}' failed: {e:#}"));
         }
     }
+
+    if !job.replicate.is_empty() && suspicious {
+        run.warn("the standby copies were left as they are, because of the alarm".into());
+    } else if !job.replicate.is_empty() {
+        progress.enter("replicate");
+        let tree = repo.load_tree(&snap.id).await?;
+        for to in &job.replicate {
+            match crate::vsphere::replicate(&repo, &tree, to).await {
+                Ok((done, wrong)) => {
+                    run.messages.extend(done);
+                    wrong.into_iter().for_each(|w| run.warn(w));
+                }
+                Err(e) => run.warn(format!("replication to {} failed: {e:#}", to.server)),
+            }
+        }
+    }
     Ok(())
+}
+
+/// The newest snapshot of the series whose alarm nobody has cleared.
+async fn open_alarm(repo: &crate::repo::Repo, snap: &Snapshot) -> Result<Option<Snapshot>> {
+    let series = repo.list_snapshots().await?.into_iter().filter(|s| s.job == snap.job && s.hostname == snap.hostname);
+    Ok(series.filter(|s| s.alarm.is_some()).max_by_key(|s| s.time))
 }
 
 /// Whether any earlier snapshot in the same series contained files.

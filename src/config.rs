@@ -262,6 +262,14 @@ pub struct JobConfig {
     pub drill_repository: Option<String>,
     /// Shell command that tests the restored files in CBR_DRILL_DIR; a failure fails the drill.
     pub drill_command: Option<String>,
+    /// Keep switched-off copies of the VMware machines on another server.
+    #[serde(default)]
+    pub replicate: Vec<crate::vsphere::ReplicateConfig>,
+    /// Start machines from their backup in a drill and see whether they come up.
+    #[serde(default)]
+    pub boot_test: Vec<crate::boot::BootTest>,
+    /// Warn when a backup looks like the work of ransomware, and keep older ones. Default: yes.
+    pub ransomware_check: Option<bool>,
 }
 
 /// Grandfather-father-son retention policy.
@@ -365,6 +373,15 @@ impl Config {
             }
             crate::backup::build_globset(&job.drill_include)
                 .with_context(|| format!("job '{name}' has an invalid drill_include"))?;
+            for r in &job.replicate {
+                r.validate().with_context(|| format!("job '{name}'"))?;
+                if job.vsphere.is_empty() {
+                    bail!("job '{name}': `replicate` needs VMware machines in the job");
+                }
+            }
+            for t in &job.boot_test {
+                t.validate().with_context(|| format!("job '{name}'"))?;
+            }
             if let Some(r) = &job.drill_repository {
                 if *r != job.repository && !job.copy_to.contains(r) {
                     bail!("job '{name}': drill_repository '{r}' must be its repository or one of its copies");

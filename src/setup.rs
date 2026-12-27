@@ -350,9 +350,18 @@ pub struct JobForm {
     exclude: Vec<String>,
     schedule: Option<String>,
     drill_schedule: Option<String>,
+    /// Unset: leave it as it is, because it is more than this form can show.
+    boot_test: Option<BootForm>,
     retention: Retention,
     #[serde(default)]
     catch_up: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootForm {
+    on: bool,
+    port: Option<u16>,
 }
 
 /// Custom commands are left out on purpose: those are only set in the config file.
@@ -489,6 +498,11 @@ pub fn job_values(job: &JobConfig) -> Value {
         "repository": job.repository, "copy_to": job.copy_to,
         "sources": job.sources, "databases": databases, "guests": guests, "exclude": job.exclude,
         "schedule": job.schedule, "drill_schedule": job.drill_schedule,
+        "boot_test": match job.boot_test.as_slice() {
+            [] => json!({ "on": false }),
+            [t] if t.machines.is_empty() => json!({ "on": true, "port": t.port }),
+            _ => Value::Null,
+        },
         "retention": job.retention.clone().unwrap_or_default(), "catch_up": job.catch_up,
         "others": job.disks.len() + job.machines.len(),
     })
@@ -524,6 +538,17 @@ pub async fn save_job(runner: &JobRunner, name: &str, form: JobForm, new: bool) 
         set(t, "exclude", texts(&form.exclude));
         set(t, "schedule", filled(&form.schedule));
         set(t, "drill_schedule", filled(&form.drill_schedule));
+        if let Some(b) = &form.boot_test {
+            let old = take_tables(t, "boot_test");
+            if b.on {
+                // Memory and the like, if someone wrote it into the file, stay.
+                let mut one = old.into_iter().next().unwrap_or_default();
+                set(&mut one, "port", b.port.map(i64::from));
+                let mut list = ArrayOfTables::new();
+                list.push(one);
+                t.insert("boot_test", Item::ArrayOfTables(list));
+            }
+        }
         set(t, "catch_up", form.catch_up.then_some(true));
         let old = take_tables(t, "databases");
         let mut databases = ArrayOfTables::new();

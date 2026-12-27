@@ -160,8 +160,8 @@ enum Command {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Create a new VMware virtual machine from a backup. It stays switched off, and no
-    /// existing machine is changed
+    /// Create a new virtual machine from a backup, on VMware, Hyper-V or Proxmox. It stays
+    /// switched off, and no existing machine is changed
     RestoreVm {
         #[command(flatten)]
         repo: RepoArg,
@@ -178,7 +178,19 @@ enum Command {
         /// With `latest`: only backups of this computer, if several share the repository
         #[arg(long)]
         host: Option<String>,
-        /// Restore to this vCenter or ESXi host [default: the one it came from]
+        /// Proxmox: number of the new machine [default: the next free one]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(100..))]
+        id: Option<u32>,
+        /// Proxmox: storage for the disks [default: as before; needed for containers]
+        #[arg(long)]
+        storage: Option<String>,
+        /// Proxmox: keep the network addresses (MAC). Only when the old machine is gone
+        #[arg(long)]
+        keep_mac: bool,
+        /// Hyper-V: folder for the new machine, e.g. D:\VMs
+        #[arg(long)]
+        folder: Option<PathBuf>,
+        /// VMware: restore to this vCenter or ESXi host [default: the one it came from]
         #[arg(long)]
         server: Option<String>,
         /// Account on that server. The password is asked for, or taken from CBR_VSPHERE_PASSWORD
@@ -244,6 +256,12 @@ enum Command {
         /// Seconds until the picture is taken
         #[arg(long, default_value_t = 60)]
         after: u64,
+        /// Keep what the machine writes in this folder, and go on from there the next time
+        #[arg(long, value_name = "FOLDER", conflicts_with = "screenshot")]
+        keep: Option<PathBuf>,
+        /// Do not start it: join the backup and the changes in --keep into complete disks there
+        #[arg(long, requires = "keep")]
+        merge: bool,
     },
     /// Offer the disks of a machine in a backup to other programs, read-only, over NBD
     ServeDisk {
@@ -261,6 +279,15 @@ enum Command {
         repo: RepoArg,
         from: String,
         to: String,
+    },
+    /// Clear a ransomware alarm: the files of this backup are fine. Older backups were kept because
+    /// of it, and retention may delete them again
+    Trust {
+        /// Snapshot id (prefix)
+        snapshot: String,
+        /// Only in this repository [default: in all that have it]
+        #[arg(short, long)]
+        repo: Option<String>,
     },
     /// Apply a retention policy (delete old snapshots)
     Forget {
@@ -783,7 +810,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             let r = open_repo(&config, &repo.repo, true).await?;
             let snap = backup(
                 &r,
-                &BackupOptions { job, sources: paths, exclude, tags: tag, one_file_system, vss, extras: Vec::new(), progress: None },
+                &BackupOptions { job, sources: paths, exclude, tags: tag, one_file_system, vss, extras: Vec::new(), watch: true, progress: None },
             )
             .await?;
             let st = &snap.stats;
@@ -837,6 +864,9 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                     bytes(s.stats.stored_bytes),
                     s.paths.join(", ")
                 );
+                if let Some(alarm) = &s.alarm {
+                    println!("           ALARM: {alarm}");
+                }
             }
             println!("{} snapshots", snaps.len());
         }
@@ -924,17 +954,41 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             out.flush().await?;
         }
 
-        Command::RestoreVm { repo, snapshot, machine, name, job, host, server, user, ca_file, insecure, datacenter, datastore, pool, network } => {
+        Command::RestoreVm { repo, snapshot, machine, name, job, host, id, storage, keep_mac, folder, server, user, ca_file, insecure, datacenter, datastore, pool, network } => {
             let r = Arc::new(open_repo(&config, &repo.repo, true).await?);
             let snap = r.find_snapshot_of(&snapshot, job.as_deref(), host.as_deref()).await?;
             let tree = r.load_tree(&snap.id).await?;
-            let saved: Vec<_> = guest::saved(&tree).into_iter().filter(|s| s.kind == "vsphere").collect();
+            let saved: Vec<_> = guest::saved(&tree).into_iter().filter(|s| ["vsphere", "hyperv", "proxmox"].contains(&s.kind.as_str())).collect();
             let Some(machine) = machine else {
-                println!("VMware machines in snapshot {} of {}:", snap.short_id(), local(snap.time));
+                println!("machines in snapshot {} of {}:", snap.short_id(), local(snap.time));
                 print_saved(&saved);
                 return Ok(0);
             };
             let saved = guest::find(&saved, &machine)?;
+            if !saved.complete {
+                bail!("the backup of {} is not complete; use an older one", saved.name);
+            }
+            if saved.kind == "proxmox" {
+                let below = format!("{}/", saved.path);
+                let archive = tree.nodes.iter().find(|n| n.path.starts_with(&below) && (n.path.ends_with(".vma") || n.path.ends_with(".tar"))).context("the backup has no archive of this machine")?;
+                let container = archive.path.ends_with(".tar");
+                let file = cron_backup_recovery::disk::open_file(r.clone(), archive).await?;
+                let place = cron_backup_recovery::hypervisor::ProxmoxPlace { id, storage, keep_mac };
+                let id = tokio::task::spawn_blocking(move || cron_backup_recovery::hypervisor::restore_proxmox(file, container, name.as_deref(), &place)).await??;
+                println!("created {} {id} on this Proxmox node. It is switched off.", if container { "container" } else { "virtual machine" });
+                return Ok(0);
+            }
+            if saved.kind == "hyperv" {
+                let folder = folder.context("name the folder for the new machine with --folder, e.g. D:\\VMs")?;
+                let (saved, title) = (saved.clone(), name.unwrap_or_else(|| saved.name.clone()));
+                let shown = title.clone();
+                let said = tokio::task::spawn_blocking(move || cron_backup_recovery::hypervisor::restore_hyperv(&r, &tree, &saved, &title, &folder)).await??;
+                println!("created virtual machine '{shown}'. It is switched off.");
+                if !said.is_empty() {
+                    println!("{said}");
+                }
+                return Ok(0);
+            }
             let known = match &server {
                 Some(s) => config.jobs.values().flat_map(|j| &j.vsphere).find(|v| v.server == *s),
                 None => config.vsphere_of(saved),
@@ -1018,14 +1072,39 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             return Ok(if skipped > 0 { 3 } else { 0 });
         }
 
-        Command::StartVm { from, machine, memory, cpus, bus, uefi, network, vnc_port, screenshot, after } => {
-            let (_, saved, tree, r) = open_snapshot(&config, &from).await?;
+        Command::StartVm { from, machine, memory, cpus, bus, uefi, network, vnc_port, screenshot, after, keep, merge } => {
+            let (snap, saved, tree, r) = open_snapshot(&config, &from).await?;
             let found = guest::find(&saved, &machine)?;
             let disks = guest::open_disks(&r, &tree, found).await?;
+            // Keeps a prune from deleting the data while the machine uses it.
+            let guard = match r.lock(false, "instant recovery").await {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    tracing::warn!("a prune could delete the data of this machine meanwhile: {e:#}");
+                    None
+                }
+            };
+            let keep = keep.map(|dir| boot::Changes { dir, of: format!("{} {}", snap.id, found.path) });
             let picture = screenshot.clone();
-            let options = BootOptions { memory_mb: memory, cpus, bus, uefi, network, vnc_port, screenshot: screenshot.map(|f| (f, std::time::Duration::from_secs(after))) };
+            let options = BootOptions { memory_mb: memory, cpus, bus, uefi, network, vnc_port, screenshot: screenshot.map(|f| (f, std::time::Duration::from_secs(after))), keep: keep.clone() };
             let name = found.name.clone();
-            tokio::task::spawn_blocking(move || boot::start(&name, disks, &options)).await??;
+            let work = tokio::task::spawn_blocking(move || match (&options.keep, merge) {
+                (Some(changes), true) => boot::merge(disks, changes),
+                _ => boot::start(&name, disks, &options).map(|_| Vec::new()),
+            });
+            let result = work.await?;
+            if let Some(g) = guard {
+                let _ = r.unlock(g).await;
+            }
+            for disk in result? {
+                println!("{}", disk.display());
+            }
+            if let (Some(k), false) = (&keep, merge) {
+                println!(
+                    "the changes are in {}. They need this backup: keep it, or join both with --merge",
+                    k.dir.display()
+                );
+            }
             if let Some(p) = picture {
                 println!("look at {} to see whether it started", p.display());
             }
@@ -1073,6 +1152,14 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                 println!("{l}");
             }
             println!("{} changes between {} and {}", lines.len(), a.short_id(), b.short_id());
+        }
+
+        Command::Trust { snapshot, repo } => {
+            let cleared = cron_backup_recovery::alarm::trust(&config, &snapshot, repo.as_deref()).await?;
+            match cleared.is_empty() {
+                true => println!("this backup has no alarm"),
+                false => println!("alarm cleared in {}. Retention may delete old backups again", cleared.join(", ")),
+            }
         }
 
         Command::Forget {

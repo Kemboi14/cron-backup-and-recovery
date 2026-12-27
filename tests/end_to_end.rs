@@ -233,3 +233,40 @@ fn assert_same_tree_rel(copy: &Path, restored: &Path) {
         );
     }
 }
+
+#[tokio::test]
+async fn ransomware_is_noticed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let repo = Repo::init("r", fs_op(&tmp.path().join("repo")), Some("pw"), 4).await.unwrap();
+    let o = BackupOptions { watch: true, exclude: vec![], ..opts("j", &src) };
+    for i in 0..40 {
+        write(&src.join(format!("a/{i}.docx")), format!("text number {i} ").repeat(200).as_bytes());
+        write(&src.join(format!("vault/{i}.bin")), &noise(3000, i + 1));
+    }
+    assert_eq!(backup(&repo, &o).await.unwrap().alarm, None);
+
+    // Always unreadable: no reason to worry when they change.
+    for i in 0..40 {
+        write(&src.join(format!("vault/{i}.bin")), &noise(3000, i + 1000));
+    }
+    write(&src.join("a/1.docx"), b"changed");
+    assert_eq!(backup(&repo, &o).await.unwrap().alarm, None);
+
+    for i in 0..30 {
+        std::fs::remove_file(src.join(format!("a/{i}.docx"))).unwrap();
+        write(&src.join(format!("a/{i}.docx.locked")), &noise(3000, i + 5000));
+    }
+    let snap = backup(&repo, &o).await.unwrap();
+    let alarm = snap.alarm.clone().unwrap();
+    assert!(alarm.contains("of 80 files were replaced"), "{alarm}");
+
+    // Later backups look normal, but nothing from before is deleted until someone says so.
+    assert_eq!(backup(&repo, &o).await.unwrap().alarm, None);
+    let policy = Retention { keep_last: Some(1), ..Default::default() };
+    maintenance::forget(&repo, &policy, None, false).await.unwrap();
+    assert_eq!(repo.list_snapshots().await.unwrap().len(), 4);
+    assert!(repo.clear_alarm(&snap).await.unwrap());
+    maintenance::forget(&repo, &policy, None, false).await.unwrap();
+    assert_eq!(repo.list_snapshots().await.unwrap().len(), 1);
+}

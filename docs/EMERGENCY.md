@@ -40,7 +40,8 @@ service before everything is back.
 2. Stop `cbr` everywhere, so that encrypted files are not backed up and old backups are not removed.
 3. From a clean computer, change the passwords and keys of the storage where the backups are.
 4. Install a clean system. Restore a snapshot from **before** the attack: `cbr snapshots`
-   lists them, and `cbr diff` between two shows when many files changed.
+   lists them and marks the first suspicious one with ALARM, and `cbr diff` between two shows what
+   changed. Do not run `cbr trust` until you have what you need: it lets old backups be deleted.
 5. If the attacker could have read the backup password, start a new repository. Changing the
    password does not lock out someone who copied the key.
 

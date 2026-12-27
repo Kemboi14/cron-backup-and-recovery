@@ -205,6 +205,12 @@ pub struct Cursor {
     pub at: u64,
 }
 
+impl Cursor {
+    pub fn new(disk: Shared) -> Cursor {
+        Cursor { disk, at: 0 }
+    }
+}
+
 impl Read for Cursor {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let n = (out.len() as u64).min(self.disk.size().saturating_sub(self.at)) as usize;

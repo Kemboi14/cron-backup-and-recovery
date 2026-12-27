@@ -26,7 +26,7 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 | **Emergencies** | Scheduled restore drills that really restore and check the newest backup, a recovery kit for a new computer, and `cbr ready`, which says what is still missing. See the [emergency plan](docs/EMERGENCY.md). |
 | **Verification** | `cbr check` finds missing data. `--read-data` downloads and verifies every chunk, so corruption or tampering is reported. `--repair` lets the next backup replace damaged chunks. The daemon can do this on a schedule and show the result in the dashboard. |
 | **Databases and disks** | SAP HANA, PostgreSQL, MySQL, MariaDB, SQL Server, MongoDB, Redis, SQLite, and whole disks. |
-| **Virtual machines** | All or some machines of VMware vSphere/ESXi, Hyper-V, Proxmox VE and KVM, while they run and with nothing installed in them. A VMware machine is created again from the dashboard or with `cbr restore-vm`. Open a machine's backup and take out single files, or start it straight from the backup. |
+| **Virtual machines** | All or some machines of VMware vSphere/ESXi, Hyper-V, Proxmox VE and KVM, while they run and with nothing installed in them. `cbr restore-vm` creates a machine again. Open a machine's backup and take out single files, or start it straight from the backup. Restore drills can start machines as a test, and VMware machines can have a standby copy on a second server. |
 | **Job pipeline** | Pre/post hooks, job history, e-mail reports, alerts to Slack, Teams, Discord, Google Chat or any webhook, Prometheus metrics, exit codes for monitoring. |
 
 ## Install
@@ -146,6 +146,9 @@ A run that was due while the daemon was off is skipped, and the dashboard says s
 | `drill_repository` | Test the restore from this copy instead of `repository` |
 | `drill_include` | Restore only these paths in a drill, for jobs too big for a full one |
 | `drill_command` | Your own test of the restored files in `$CBR_DRILL_DIR`, e.g. loading a dump into a scratch database |
+| `[[jobs.NAME.boot_test]]` | Start machines from the backup in each drill, see [Boot tests](#boot-tests) |
+| `[[jobs.NAME.replicate]]` | Switched-off copies of VMware machines, see [Standby copies](#standby-copies) |
+| `ransomware_check` | `false` turns the [ransomware alarm](#protection-against-ransomware) off for this job |
 | `webhook_url`, `webhook_on` | Where to report results, and when: `"always"` (default) or `"problems"`. Also in `[general]`. |
 
 ### Repository options
@@ -204,7 +207,22 @@ Slack, Microsoft Teams, Discord and Google Chat get readable text, all others th
 
 ### Protection against ransomware
 
-Someone who controls this computer can use its keys to delete the backups. A bucket with object
+**The alarm.** Every backup is compared with the one before. It raises an alarm if
+
+* many files were replaced by data that looks encrypted, and could be read before,
+* half of the files, and at least 50, are gone from the disk,
+* the same new ransom note is in several folders, or
+* at least 80 % of a virtual disk changed at once, although it normally changes little.
+
+The job then ends with a warning, the dashboard marks the backup as *Suspicious*, and **retention
+deletes no backup of that job from before the alarm**, however many normal-looking backups follow.
+Standby copies are not updated either. If the files are fine, press *The files are fine* on the
+Restore page or run `cbr trust SNAPSHOT`. Until then the backups need more space.
+
+This is a warning, not a virus scanner. It misses an attack that changes few files at a time, and
+encryption inside a virtual machine unless nearly the whole disk changes.
+
+**Backups that cannot be deleted.** Someone who controls this computer can use its keys to delete the backups. A bucket with object
 lock refuses that. At the provider, create the bucket with object lock and a default retention,
 for example 30 days. Then tick *Object lock* on the Setup page, or set:
 
@@ -392,13 +410,46 @@ machines = ["*"]                        # its machines and containers
   `--pool`, `--datastore`, `--datacenter` and `--network` choose the place if there are several,
   and `--server` with `--user` restores to another vCenter. Without `cbr`: restore the folder and
   use *Deploy OVF Template* in the vSphere client.
-* **Restore to Hyper-V:** restore the folder of the machine, then
-  `Import-VM -Path (the .vmcx file) -Copy -GenerateNewId`.
-* **Restore to Proxmox:**
-  `cbr cat -r nas latest proxmox/web01/vzdump-qemu-100.vma --job vms | qmrestore - 200 --unique`
+* **Restore to Hyper-V,** on the Hyper-V host as administrator. The new machine gets a new
+  identity. The folder needs twice the space of the machine for a moment. An adapter whose switch
+  does not exist there stays disconnected, and `cbr` says so:
+
+  ```powershell
+  cbr restore-vm -r nas latest web01 --job vms --name web01-restored --folder D:\VMs
+  ```
+* **Restore to Proxmox,** on a node as root. It gets the next free number and new network
+  addresses, unless you give `--id` or `--keep-mac`. Containers need `--storage`:
+
+  ```sh
+  cbr restore-vm -r nas latest web01 --job vms --storage local-lvm
+  ```
 * **How far this is tested:** VMware with VMware's own API simulator and a stand-in server,
   Hyper-V and Proxmox only with stand-in programs. None of them has run against a real system
   yet. Restore one machine as a test before you depend on it.
+
+### Standby copies
+
+A switched-off copy of a VMware machine on a second server is ready in the time it takes to press
+*Power on*. After each backup, `cbr` brings the copies up to date from the repository:
+
+```toml
+[[jobs.vms.replicate]]
+server = "esxi2.example.com"            # better not the server that could fail
+user = "root"
+password = "${file:/etc/cbr/esxi2.password}"
+insecure = true
+machines = ["db01"]                     # default: all VMware machines of the job
+suffix = "-replica"                     # default
+datastore = "local2"                    # also pool, datacenter, network; if there are several
+```
+
+* A copy is a complete new machine, made only if a disk changed. The old one is deleted after the
+  new one is finished, so the datastore needs room for both. This sends the whole machine each
+  time: it suits a daily backup, not a copy every few minutes.
+* `cbr` replaces only machines it made itself, which it knows by a line in their notes, and never
+  one that is switched on. To keep a copy for good, delete that line.
+* **After a failure,** switch the copy on in vSphere. It has the state of the last backup. Make
+  sure that the old machine cannot come back at the same time: both have the same address.
 
 ### Files from a machine, and instant recovery
 
@@ -413,10 +464,10 @@ cbr vm-files -r nas latest web01 disk0-part2/etc --job vms          # a folder
 cbr vm-files -r nas latest web01 disk0-part2/etc --target out --job vms   # copy it out
 ```
 
-* Reads VMware (VMDK), Hyper-V (VHDX) and raw disks with MBR or GPT partitions and LVM, also over
-  several disks. File systems: ext2/3/4, NTFS and FAT. It needs no root rights.
-* Not possible yet: XFS, Btrfs, BitLocker, LUKS, thin or striped LVM volumes, Windows dynamic
-  disks, Hyper-V machines with checkpoints, and Proxmox backups. Restore the machine for those.
+* Reads VMware (VMDK), Hyper-V (VHDX), Proxmox (VMA) and raw disks with MBR or GPT partitions and
+  LVM, also over several disks. File systems: ext2/3/4, XFS, NTFS and FAT. It needs no root rights.
+* Not possible yet: Btrfs, BitLocker, LUKS, thin or striped LVM volumes, Windows dynamic disks,
+  Hyper-V machines with checkpoints, and Proxmox containers. Restore the machine for those.
 * Links, and files that Windows has compressed, encrypted or moved, are left out and named. Owners
   and permissions are not kept.
 
@@ -425,10 +476,14 @@ cbr vm-files -r nas latest web01 disk0-part2/etc --target out --job vms   # copy
 ```sh
 cbr start-vm -r nas latest web01 --job vms --memory 4096            # screen: VNC on port 5930
 cbr start-vm -r nas latest web01 --job vms --screenshot boot.png    # does it start? then stop
+cbr start-vm -r nas latest web01 --job vms --keep web01             # keep the changes in a folder
+cbr start-vm -r nas latest web01 --job vms --keep web01 --merge     # then make complete disks there
 ```
 
-* The backup is never changed. **What the machine writes is lost when it stops**, so this is for
-  looking, testing and bridging a short time, not a place to work for days.
+* The backup is never changed. **What the machine writes is lost when it stops**, unless you add
+  `--keep FOLDER`. The same command starts it again with its changes. They need exactly that backup:
+  name it by its id instead of `latest`, and do not let it be deleted. `--merge` joins both into
+  complete QCOW2 disks for any QEMU or KVM host.
 * It has no network unless you add `--network`. The VNC screen has no password, but only this
   computer can reach it. UEFI machines need the package `ovmf`.
 * It is fast with KVM on Linux and slow without. Try `--bus scsi` or `virtio` if it finds no disk.
@@ -437,7 +492,31 @@ cbr start-vm -r nas latest web01 --job vms --screenshot boot.png    # does it st
 * Tested with Linux disks made by a real kernel, NTFS, and by starting a small Linux. Starting a
   Windows machine has not been tried.
 
-Backups made before 0.10 can be opened too, but each disk is then read once in full first.
+Backups made before 0.10, and Proxmox backups made before 0.11, can be opened too, but each disk is
+then read once in full first.
+
+### Boot tests
+
+A restore drill can also start the machines and check that they come up:
+
+```toml
+[jobs.vms]
+drill_schedule = "@monthly"
+[[jobs.vms.boot_test]]
+machines = ["web*"]                     # default: all that can be started
+port = 22                               # must answer; e.g. 80, 443 or 3389 for Remote Desktop
+memory = 4096                           # MiB; also cpus, bus = "scsi" and uefi, as for start-vm
+wait_secs = 600                         # default 300
+only = true                             # do not restore the files of the job as well
+```
+
+* Machines start one after the other with QEMU on the computer where `cbr` runs, **cut off from
+  every network**, so they cannot disturb the real ones. The backup is not changed.
+* With a `port`, the test passes only if the service in the machine answers. Without one, it only
+  fails if the machine finds no system or switches itself off: look at the picture of its screen in
+  the dashboard, or in `boot-tests` in `state_dir`.
+* A machine with a fixed address needs `address = "192.168.1.10/24"`. Many systems give the network
+  card of QEMU another name, and then do not use their fixed address: test without a port there.
 
 ### Disks and KVM machines
 
@@ -563,6 +642,7 @@ A useful alert is a job without a recent backup, whatever the reason:
 | `ready [--json]` | What is missing for an emergency |
 | `recovery-kit [-o DIR] [--with-passwords]`, `restore-key -r REPO FILE` | Prepare for, and recover from, a lost computer |
 | `diff -r REPO SNAP1 SNAP2` | Changes between snapshots |
+| `trust SNAPSHOT [-r REPO]` | Clear a ransomware alarm: retention may delete older backups again |
 | `forget -r REPO --keep-daily 7 ... [--job N] [--prune] [--dry-run]` | Apply retention |
 | `prune -r REPO [--dry-run]` | Delete unreferenced data |
 | `check -r REPO [--read-data \| --sample PERCENT] [--repair]` | Verify integrity; `--repair` deletes damaged chunks so they are uploaded again |

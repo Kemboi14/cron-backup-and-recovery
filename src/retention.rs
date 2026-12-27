@@ -35,6 +35,8 @@ pub fn apply(snapshots: &[Snapshot], policy: &Retention) -> Vec<Decision> {
             continue;
         }
 
+        // Everything up to the newest suspicious snapshot stays.
+        let alarm = group.iter().filter(|s| s.alarm.is_some()).map(|s| s.time).max();
         let mut last = policy.keep_last.unwrap_or(0);
         let mut buckets: Vec<(&'static str, &'static str, usize, Option<String>)> = vec![
             ("hourly", "%Y-%m-%d %H", policy.keep_hourly.unwrap_or(0), None),
@@ -61,6 +63,9 @@ pub fn apply(snapshots: &[Snapshot], policy: &Retention) -> Vec<Decision> {
                     *remaining -= 1;
                     reasons.push(name);
                 }
+            }
+            if alarm.is_some_and(|t| s.time <= t) {
+                reasons.push("alarm");
             }
             out.push(Decision {
                 snapshot: s.clone(),
@@ -90,6 +95,7 @@ mod tests {
             tags: vec![],
             parent: None,
             stats: SnapshotStats::default(),
+            alarm: None,
         }
     }
 
@@ -115,6 +121,15 @@ mod tests {
             .collect();
         days.dedup();
         assert_eq!(days.len(), 5);
+    }
+
+    #[test]
+    fn an_alarm_keeps_everything_before_it() {
+        let mut snaps: Vec<_> = (0..6).map(|i| snap(i, i as i64)).collect();
+        snaps[2].alarm = Some("encrypted".into());
+        let policy = Retention { keep_last: Some(1), ..Default::default() };
+        let gone: Vec<_> = apply(&snaps, &policy).into_iter().filter(|d| !d.keep).map(|d| d.snapshot.id).collect();
+        assert_eq!(gone, [snaps[1].id.clone()], "only the newer one that the policy drops");
     }
 
     #[test]

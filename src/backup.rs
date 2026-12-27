@@ -37,6 +37,8 @@ pub struct BackupOptions {
     pub extras: Vec<Extra>,
     /// Windows: read from a shadow copy.
     pub vss: bool,
+    /// Look for signs of ransomware.
+    pub watch: bool,
     /// Updated while the backup runs, for live display.
     pub progress: Option<Arc<Progress>>,
 }
@@ -140,6 +142,8 @@ enum Msg {
     Node {
         node: Node,
         unchanged: bool,
+        /// It was read and looks encrypted.
+        scrambled: bool,
     },
     Error(String),
     Problem(Problem),
@@ -235,13 +239,13 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
     let host = hostname();
 
     // Parent snapshot = latest snapshot of the same job on this host. Only files need it.
-    let snapshots = if sources.is_empty() { Vec::new() } else { repo.list_snapshots().await? };
+    let snapshots = if sources.is_empty() && !opts.watch { Vec::new() } else { repo.list_snapshots().await? };
     let parent = snapshots
         .iter()
         .rev()
         .find(|s| s.job == opts.job && s.hostname == host)
         .cloned();
-    let parent_files: HashMap<String, Node> = match &parent {
+    let parent_files: Arc<HashMap<String, Node>> = Arc::new(match &parent {
         Some(p) => match repo.load_tree(&p.id).await {
             Ok(tree) => tree
                 .nodes
@@ -255,7 +259,7 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
             }
         },
         None => HashMap::new(),
-    };
+    });
     if let Some(p) = &parent {
         info!("incremental backup, parent snapshot {}", p.short_id());
     } else if !sources.is_empty() {
@@ -283,16 +287,18 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
     let scan_sources = sources.clone();
     let extras = opts.extras.clone();
     let vss = opts.vss;
+    let previous = parent_files.clone();
     let producer = tokio::task::spawn_blocking(move || {
         // First, so that a database that cannot be backed up fails the job early.
         let dumps = dump_extras(&extras, &shared)?;
         let (sources, _shadow) = read_from(scan_sources, vss)?;
-        scan(sources, dumps, excludes, one_fs, parent_files, shared, workers)
+        scan(sources, dumps, excludes, one_fs, previous, shared, workers)
     });
 
     let progress = opts.progress.clone().unwrap_or_default();
     let mut stats = SnapshotStats::default();
     let mut nodes = Vec::new();
+    let mut random = HashSet::new();
     progress.problems.lock().unwrap().clear();
     let mut uploads = FuturesUnordered::new();
     let received: Result<()> = async {
@@ -308,7 +314,10 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
                     progress.uploaded_bytes.store(stats.stored_bytes, Ordering::Relaxed);
                     uploads.push(async move { repo.put_chunk(&id, sealed).await });
                 }
-                Some(Msg::Node { node, unchanged }) => {
+                Some(Msg::Node { node, unchanged, scrambled }) => {
+                    if scrambled {
+                        random.insert(node.path.clone());
+                    }
                     match node.kind {
                         NodeKind::File => {
                             stats.files += 1;
@@ -346,6 +355,12 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
     produced?;
 
     nodes.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut signs = Vec::new();
+    if let (true, Some(p)) = (opts.watch, &parent) {
+        let earlier = snapshots.iter().rev().filter(|s| s.job == p.job && s.hostname == p.hostname).nth(1);
+        signs = crate::alarm::check_files(repo, &parent_files, &nodes, &random).await;
+        signs.extend(crate::alarm::check_disks(repo, &parent_files, &nodes, earlier).await);
+    }
     stats.duration_secs = started.elapsed().as_secs_f64();
     let snapshot = Snapshot {
         id: Repo::new_snapshot_id(),
@@ -360,6 +375,7 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
         tags: opts.tags.clone(),
         parent: parent.map(|p| p.id),
         stats,
+        alarm: (!signs.is_empty()).then(|| signs.join("; ")),
     };
     repo.ensure_locked(lock).await?;
     repo.save_snapshot(&snapshot, &Tree { nodes }).await?;
@@ -426,7 +442,7 @@ fn dump_extras(extras: &[Extra], shared: &Shared) -> Result<HashSet<String>> {
     let mut paths = HashSet::new();
     for extra in extras {
         extra.dump(&mut |path, reader| {
-            let Chunks { ids: chunks, sizes: chunk_sizes, size } = chunk_reader(reader, shared)?;
+            let Chunks { ids: chunks, sizes: chunk_sizes, size, .. } = chunk_reader(reader, shared)?;
             let now = Utc::now();
             paths.insert(path.to_string());
             shared.send(Msg::Node {
@@ -448,6 +464,7 @@ fn dump_extras(extras: &[Extra], shared: &Shared) -> Result<HashSet<String>> {
                     xattrs: Default::default(),
                 },
                 unchanged: false,
+                scrambled: false,
             })?;
             Ok(size)
         }, &mut |problem| shared.send(Msg::Problem(problem)))?;
@@ -463,7 +480,7 @@ fn scan(
     dumps: HashSet<String>,
     excludes: GlobSet,
     one_file_system: bool,
-    parent: HashMap<String, Node>,
+    parent: Arc<HashMap<String, Node>>,
     shared: Arc<Shared>,
     workers: usize,
 ) -> Result<()> {
@@ -494,11 +511,11 @@ fn chunk_worker(queue: WorkQueue, shared: Arc<Shared>) -> Result<()> {
         let next = queue.lock().unwrap().recv();
         let Ok((path, mut node)) = next else { return Ok(()) };
         match chunk_file(&path, &shared) {
-            Ok(Chunks { ids, size, .. }) => {
+            Ok(Chunks { ids, size, scrambled, .. }) => {
                 node.chunks = ids;
                 // The file may have grown or shrunk since it was scanned.
                 node.size = size;
-                shared.send(Msg::Node { node, unchanged: false })?;
+                shared.send(Msg::Node { node, unchanged: false, scrambled })?;
             }
             Err(err) => shared.send(Msg::Error(format!("{}: {err:#}", path.display())))?,
         }
@@ -532,7 +549,7 @@ fn walk(
     dumps: HashSet<String>,
     excludes: GlobSet,
     one_file_system: bool,
-    parent: HashMap<String, Node>,
+    parent: Arc<HashMap<String, Node>>,
     shared: &Shared,
     work: &std_mpsc::SyncSender<(PathBuf, Node)>,
 ) -> Result<()> {
@@ -589,7 +606,7 @@ fn walk(
             let ft = md.file_type();
             if ft.is_dir() {
                 node.kind = NodeKind::Dir;
-                shared.send(Msg::Node { node, unchanged: false })?;
+                shared.send(Msg::Node { node, unchanged: false, scrambled: false })?;
             } else if ft.is_symlink() {
                 node.kind = NodeKind::Symlink;
                 match std::fs::read_link(path) {
@@ -603,14 +620,14 @@ fn walk(
                         continue;
                     }
                 }
-                shared.send(Msg::Node { node, unchanged: false })?;
+                shared.send(Msg::Node { node, unchanged: false, scrambled: false })?;
             } else if ft.is_file() {
                 node.size = md.len();
                 node.ctime_ns = ctime_of(&md);
                 if let Some(prev) = parent.get(&node.path) {
                     if prev.same_metadata(&node) && prev.chunks.iter().all(|c| shared.have_chunk(c)) {
                         node.chunks = prev.chunks.clone();
-                        shared.send(Msg::Node { node, unchanged: true })?;
+                        shared.send(Msg::Node { node, unchanged: true, scrambled: false })?;
                         continue;
                     }
                 }
@@ -633,6 +650,8 @@ struct Chunks {
     ids: Vec<String>,
     sizes: Vec<u32>,
     size: u64,
+    /// It begins like encrypted data.
+    scrambled: bool,
 }
 
 fn chunk_reader(input: impl std::io::Read, shared: &Shared) -> Result<Chunks> {
@@ -641,6 +660,9 @@ fn chunk_reader(input: impl std::io::Read, shared: &Shared) -> Result<Chunks> {
     let mut out = Chunks::default();
     for chunk in cdc {
         let chunk = chunk.map_err(|e| anyhow!("read error: {e}"))?;
+        if out.sizes.is_empty() {
+            out.scrambled = crate::alarm::looks_random(&chunk.data);
+        }
         out.size += chunk.length as u64;
         out.sizes.push(chunk.length as u32);
         let id = shared.keys.chunk_id(&chunk.data);

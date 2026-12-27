@@ -401,22 +401,29 @@ fn guide_job(t: &mut String, cbr: &str, name: &str, job: &JobConfig, seen: &BTre
         writeln!(t, "  {} and use \"Deploy OVF Template\" in the vSphere client.", at(format!("{}/NAME", v.repo_path())))?;
     }
     for v in &job.hyperv {
-        writeln!(t, "\n  {}: restore to the folder above. In PowerShell, as administrator:\n", v.label())?;
+        writeln!(t, "\n  {}: on a Hyper-V host, as administrator. D:\\VMs is a folder with enough space:\n", v.label())?;
+        writeln!(t, "      {cbr} restore-vm -r {r} latest --job {j}")?;
+        writeln!(t, "      {cbr} restore-vm -r {r} latest --job {j} NAME --name NEW_NAME --folder D:\\VMs")?;
+        writeln!(t, "\n  Without cbr: restore to the folder above. In PowerShell:\n")?;
         writeln!(t, "      $f = Get-ChildItem '{}' -Recurse -Filter *.vmcx", at(format!("{}/NAME/Virtual Machines", v.repo_path())))?;
         writeln!(t, "      Import-VM -Path $f.FullName -Copy -GenerateNewId -VhdDestinationPath D:\\VMs\\NAME -VirtualMachinePath D:\\VMs\\NAME")?;
     }
     for v in &job.proxmox {
-        writeln!(t, "\n  {}: on a Proxmox node, with a free number as NEW_ID:\n", v.label())?;
+        writeln!(t, "\n  {}: on a Proxmox node, as root:\n", v.label())?;
+        writeln!(t, "      {cbr} restore-vm -r {r} latest --job {j}")?;
+        writeln!(t, "      {cbr} restore-vm -r {r} latest --job {j} NAME --storage local-lvm")?;
+        writeln!(t, "\n  Or by hand, with a free number as NEW_ID:\n")?;
         writeln!(t, "      {cbr} ls -r {r} latest {}", v.repo_path())?;
         writeln!(t, "      {cbr} cat -r {r} latest {}/NAME/vzdump-qemu-ID.vma --job {j} | qmrestore - NEW_ID --unique", v.repo_path())?;
-        writeln!(t, "      {cbr} cat -r {r} latest {}/NAME/vzdump-lxc-ID.tar --job {j} | pct restore NEW_ID - --unique", v.repo_path())?;
+        writeln!(t, "      {cbr} cat -r {r} latest {}/NAME/vzdump-lxc-ID.tar --job {j} | pct restore NEW_ID - --unique 1 --rootfs local-lvm:8", v.repo_path())?;
     }
-    if !(job.vsphere.is_empty() && job.hyperv.is_empty() && job.machines.is_empty() && job.disks.is_empty()) {
+    if !(job.vsphere.is_empty() && job.hyperv.is_empty() && job.proxmox.is_empty() && job.machines.is_empty() && job.disks.is_empty()) {
         writeln!(t, "\n  Only some files of a machine or disk image, or no hypervisor left? Without restoring it:\n")?;
         writeln!(t, "      {cbr} vm-files -r {r} latest --job {j}")?;
         writeln!(t, "      {cbr} vm-files -r {r} latest NAME VOLUME/PATH --target {folder} --job {j}")?;
         writeln!(t, "      {cbr} start-vm -r {r} latest NAME --job {j}")?;
-        writeln!(t, "\n  start-vm runs the machine from the backup with QEMU. What it writes is lost when it stops.")?;
+        writeln!(t, "\n  start-vm runs the machine from the backup with QEMU. What it writes is lost when it stops,")?;
+        writeln!(t, "  unless you add --keep FOLDER. --merge then makes complete disks of both.")?;
     }
     if let Some(cmd) = &job.pre_command {
         writeln!(t, "\n  Before each backup this command ran, which may explain what is in it:\n\n      {cmd}")?;

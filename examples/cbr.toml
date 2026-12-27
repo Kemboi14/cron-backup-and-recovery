@@ -176,3 +176,10 @@ keep_monthly = 6
 # user = "backup@vsphere.local"
 # password = "${VCENTER_PASSWORD}"
 # machines = ["*"]
+# [[jobs.vms.replicate]]            # switched-off copies on a second server
+# server = "esxi2.example.com"
+# user = "root"
+# password = "${file:/etc/cbr/esxi2.password}"
+# insecure = true
+# [[jobs.vms.boot_test]]            # start the machines in each drill; needs QEMU here
+# port = 22                         # must answer

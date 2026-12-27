@@ -415,7 +415,7 @@ async function jobForm(existing) {
   if (!repos.length) return [empty("Add storage first", "A job needs a place for its backups.")];
   const job = existing ? await api("setup/jobs/" + part(existing)) : {
     repository: repos[0], copy_to: [], sources: [], databases: [], guests: [], exclude: [], schedule: "0 2 * * *", drill_schedule: "0 14 1 * *",
-    retention: { keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, catch_up: true, others: 0 };
+    boot_test: { on: false }, retention: { keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, catch_up: true, others: 0 };
   const name = text(existing || "", { placeholder: "documents", autofocus: !existing });
 
   const folders = h("div", { className: "stack" });
@@ -450,6 +450,10 @@ async function jobForm(existing) {
 
   const schedule = scheduleInput("Back up", job.schedule, "Only by hand");
   const drill = scheduleInput("Test a restore", job.drill_schedule, "Never");
+  const bootPort = text(job.boot_test?.port ?? "", { inputMode: "numeric", placeholder: "For example 22, 80 or 3389" });
+  const bootMore = field("Port that must answer (optional)", bootPort, "Without a port, cbr only takes a picture of the screen, and you decide whether the machine really started.");
+  const boot = tick("Also start the virtual machines", !!job.boot_test?.on, "With QEMU on this computer, cut off from every network. The backup is not changed.", () => { bootMore.hidden = !boot.box.checked; });
+  bootMore.hidden = !job.boot_test?.on;
   const catchUp = tick("Catch up after downtime", job.catch_up, "If the computer was off at the time of a backup, it runs as soon as cbr starts.");
   const keep = Object.fromEntries([["keep_last", "Newest"], ["keep_daily", "Daily"], ["keep_weekly", "Weekly"], ["keep_monthly", "Monthly"], ["keep_yearly", "Yearly"]]
     .map(([k, label]) => [k, [label, h("input", { type: "number", min: 0, max: 9999, value: job.retention[k] ?? 0 })]]));
@@ -465,6 +469,11 @@ async function jobForm(existing) {
       sources: [...folders.children].map((r) => r.box.value.trim()).filter(Boolean),
       databases: [...databases.children].map((r) => r.value()), guests: [...guests.children].map((r) => r.value()), exclude: exclude.value.split("\n").map((s) => s.trim()).filter(Boolean),
       schedule: schedule.value(), drill_schedule: drill.value(), retention, catch_up: catchUp.box.checked };
+    if (job.boot_test) {
+      const port = bootPort.value.trim();
+      if (boot.box.checked && port && !(/^\d+$/.test(port) && port > 0 && port < 65536)) throw new Error("The port that must answer is a number from 1 to 65535.");
+      out.boot_test = { on: boot.box.checked, port: boot.box.checked && port ? Number(port) : null };
+    }
     if (!out.sources.length && !out.databases.length && !out.guests.length && !job.others) throw new Error("Choose a folder, a database or virtual machines to back up.");
     return out;
   };
@@ -489,7 +498,8 @@ async function jobForm(existing) {
       job.others > 0 && h("p", { className: "help" }, `This job also has ${plural(job.others, "disk image or KVM machine", "disk images or KVM machines")}. Change those in the config file.`)),
     group("Where to", null, field("Main storage", main), repos.length > 1 ? h("fieldset", {}, h("legend", {}, "Also copy to"), copies)
       : h("p", { className: "help" }, "Add a second storage to keep a copy somewhere else. One of them should be away from this computer.")),
-    group("When", null, schedule, drill, h("p", { className: "help" }, "The test restores the newest backup to a scratch folder, checks every file, and deletes it again."), catchUp),
+    group("When", null, schedule, drill, h("p", { className: "help" }, "The test restores the newest backup to a scratch folder, checks every file, and deletes it again."),
+      job.boot_test ? [boot, bootMore] : h("p", { className: "help" }, "This job starts some of its machines as a test. Change that in the config file."), catchUp),
     group("How long to keep", "Old backups are removed when none of these rules keeps them. All at 0 keeps everything.",
       h("div", { className: "numbers" }, Object.values(keep).map(([label, input]) => field(label, input)))),
   ].filter(Boolean), [mainButton(existing ? "Save changes" : "Save and back up now"), !existing && h("button", { type: "button", onclick: () => save(el, false) }, "Save only"), cancel(existing ? "#job/" + part(existing) : "#setup")].filter(Boolean),

@@ -499,8 +499,21 @@ impl Repo {
     pub async fn save_snapshot(&self, snapshot: &Snapshot, tree: &Tree) -> Result<()> {
         self.put_object(&format!("trees/{}", snapshot.id), tree)
             .await?;
-        self.put_object(&format!("snapshots/{}", snapshot.id), snapshot)
-            .await
+        self.save_header(snapshot).await
+    }
+
+    async fn save_header(&self, snapshot: &Snapshot) -> Result<()> {
+        self.put_object(&format!("snapshots/{}", snapshot.id), snapshot).await
+    }
+
+    /// The files are fine after all: let retention delete old snapshots again. Returns whether
+    /// there was an alarm.
+    pub async fn clear_alarm(&self, snapshot: &Snapshot) -> Result<bool> {
+        if snapshot.alarm.is_none() {
+            return Ok(false);
+        }
+        self.save_header(&Snapshot { alarm: None, ..snapshot.clone() }).await?;
+        Ok(true)
     }
 
     pub async fn load_tree(&self, snapshot_id: &str) -> Result<Tree> {

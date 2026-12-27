@@ -117,6 +117,9 @@ pub async fn serve(
         .route("/api/repositories/{name}/snapshots/{id}/machines/files", get(machine_files))
         .route("/api/repositories/{name}/snapshots/{id}/machines/download", get(machine_download))
         .route("/api/repositories/{name}/snapshots/{id}/machines/places", get(machine_places))
+        .route("/api/repositories/{name}/snapshots/{id}/trust", post(trust))
+        .route("/api/jobs/{name}/pictures", get(pictures))
+        .route("/api/jobs/{name}/pictures/{file}", get(picture))
         .route("/api/restore", post(restore_now))
         .route("/api/restore-machine", post(restore_machine))
         .route("/api/setup/providers", get(|| async { Json(providers::all()) }))
@@ -347,6 +350,9 @@ struct SettingsView<'a> {
     catch_up: bool,
     pre_command: bool,
     post_command: bool,
+    boot_test: bool,
+    /// Servers with standby copies.
+    replicas: Vec<&'a str>,
 }
 
 async fn overview(State(st): State<AppState>) -> Response {
@@ -417,6 +423,8 @@ async fn overview(State(st): State<AppState>) -> Response {
                     catch_up: job.catch_up,
                     pre_command: job.pre_command.is_some(),
                     post_command: job.post_command.is_some(),
+                    boot_test: !job.boot_test.is_empty(),
+                    replicas: job.replicate.iter().map(|r| r.server.as_str()).collect(),
                 },
             }
         })
@@ -491,6 +499,50 @@ async fn drill_now(State(st): State<AppState>, Path(name): Path<String>) -> Resp
         return error(StatusCode::NOT_FOUND, format!("unknown job '{name}'"));
     }
     start(&st, format!("{DRILL_PREFIX}{name}"))
+}
+
+/// Clear the ransomware alarm of a snapshot, in every repository that has it.
+async fn trust(State(st): State<AppState>, Path((name, id)): Path<(String, String)>) -> Response {
+    if let Err(res) = st.check_snapshot(&name, &id) {
+        return res;
+    }
+    info!("the alarm of snapshot {id} is cleared from the web dashboard");
+    match crate::alarm::trust(&st.runner.config(), &id, None).await {
+        Ok(cleared) => Json(json!({ "cleared": cleared })).into_response(),
+        Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    }
+}
+
+/// Screens of the machines that the last boot test started.
+async fn pictures(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    let config = st.runner.config();
+    if !config.jobs.contains_key(&name) {
+        return error(StatusCode::NOT_FOUND, "unknown job");
+    }
+    let mut list: Vec<_> = std::fs::read_dir(crate::drill::pictures(&config, &name))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().into_string().ok()?;
+            let time: DateTime<Utc> = e.metadata().ok()?.modified().ok()?.into();
+            Some(json!({ "file": file.strip_suffix(".png")?, "time": time }))
+        })
+        .collect();
+    list.sort_by_key(|p| p["file"].to_string());
+    Json(list).into_response()
+}
+
+async fn picture(State(st): State<AppState>, Path((name, file)): Path<(String, String)>) -> Response {
+    let config = st.runner.config();
+    let plain = file.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_%".contains(&b));
+    if !config.jobs.contains_key(&name) || !plain {
+        return error(StatusCode::NOT_FOUND, "unknown picture");
+    }
+    match std::fs::read(crate::drill::pictures(&config, &name).join(format!("{file}.png"))) {
+        Ok(data) => ([(header::CONTENT_TYPE, "image/png")], data).into_response(),
+        Err(_) => error(StatusCode::NOT_FOUND, "unknown picture"),
+    }
 }
 
 async fn check_now(State(st): State<AppState>, Path(name): Path<String>) -> Response {
