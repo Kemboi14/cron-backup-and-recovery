@@ -1,16 +1,20 @@
 Backups for Linux and Windows: files, databases, disks and virtual machines, encrypted and without
-storing anything twice, to local disks, servers and cloud storage. With a dashboard in the browser.
+storing anything twice, to local disks, servers and cloud storage. With its own app, and a dashboard in the browser.
 
 ## Install
 
-* **Linux:** unpack `cbr-…-linux-x64.tar.gz`, then `sudo ./install-linux.sh`
-* **Windows:** unpack `cbr-…-windows-x64.zip`, then in PowerShell as administrator
-  `.\install-windows.ps1`
+* **Windows:** open `cbr-…-windows-x64-setup.exe`. It asks for a name and password for the app.
+* **Debian, Ubuntu:** `sudo apt install ./cbr_*.deb ./cbr-desktop_*.deb`
+* **Fedora:** `sudo dnf install ./cbr-*.rpm`
+* **Arch:** `sudo pacman -U ./cbr-*.pkg.tar.zst`
 
-`SHA256SUMS` has the checksums. The programs are not signed, so Windows may ask before it starts them.
+Then open *Backup and Recovery* from the menu. On Linux it asks for a name and password the first
+time. `SHA256SUMS` has the checksums. The programs are not signed, so Windows may warn before it
+starts the setup: *More info → Run anyway*.
 
 ## New in 0.12
 
+* **Desktop app** with its own window, and installers for Windows and Linux.
 * **People and roles** for the dashboard: viewer, operator, restorer and administrator.
 * **Two-step sign-in** with an authenticator app and spare codes.
 * **Audit log** of sign-ins and changes, which shows when a line was altered.

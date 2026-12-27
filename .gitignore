@@ -3,3 +3,4 @@
 *.env
 # recovery kits can contain passwords
 cbr-recovery-*/
+/desktop/target*

@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Backup and Recovery
+Comment=Manage backups and restore files
+Exec=cbr-desktop
+Icon=cbr-desktop
+Terminal=false
+Categories=System;Archiving;
+Keywords=backup;restore;cbr;
+StartupWMClass=cbr-desktop
+Actions=choose;
+
+[Desktop Action choose]
+Name=Choose a computer
+Exec=cbr-desktop --choose

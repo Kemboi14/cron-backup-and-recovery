@@ -32,16 +32,31 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 
 ## Install
 
-```sh
-cargo build --release
-sudo deploy/install-linux.sh             # program, systemd service and a first config file
-cbr completions bash | sudo tee /usr/share/bash-completion/completions/cbr >/dev/null   # optional
-```
+Download from the releases on GitHub. Each has the backup service, which works in the background,
+and a desktop app with its own window to manage it. The app only shows and controls: backups also
+run while it is closed.
 
-For Windows see [below](#windows). Pushing a version tag such as `v0.11.0` to GitHub builds a release
-with programs for Linux (x64, ARM) and Windows.
+| System | Files | Then |
+|---|---|---|
+| Windows 10, 11, Server | `cbr-…-windows-x64-setup.exe` | Open it. It asks for a name and password for the app. |
+| Debian, Ubuntu | `cbr_…_amd64.deb`, `cbr-desktop_…_amd64.deb` | `sudo apt install ./cbr_*.deb ./cbr-desktop_*.deb` |
+| Fedora, RHEL | `cbr-….rpm`, `cbr-desktop-….rpm` | `sudo dnf install ./cbr-*.rpm` |
+| Arch | `cbr-….pkg.tar.zst`, `cbr-desktop-….pkg.tar.zst` | `sudo pacman -U ./cbr-*.pkg.tar.zst` |
 
-## Quick start in the browser
+On Linux, open *Backup and Recovery* from the menu; the first time it asks for a name and password.
+A server without a screen needs only the `cbr` package: `sudo cbr user add NAME --role admin`.
+The app can also open other computers, under *Computers* at the top. For those use HTTPS.
+
+* The Windows program is not signed, so Windows may warn: *More info → Run anyway*. Compare
+  `SHA256SUMS` first.
+* The app shows its pages with the web component of the system (WebView2 on Windows, WebKitGTK on
+  Linux), not in your browser. Ubuntu 22.04, Debian 12 or newer have it; RHEL may not.
+* Without an installer: `cbr-…-windows-x64.zip` with `install-windows.ps1`, or
+  `cbr-…-linux-x64.tar.gz` with `install-linux.sh`.
+* From source: `cargo build --release && sudo deploy/install-linux.sh`. The app is in `desktop/`
+  and needs the development files of WebKitGTK 4.1.
+
+## Quick start
 
 ```sh
 cbr setup        # makes a config file and an access token, and prints a link
@@ -551,7 +566,8 @@ freeze = true                           # clean file systems; needs the QEMU gue
 
 ### Windows
 
-Take `cbr.exe` from the release on GitHub or build it with `cargo build --release`, then as administrator:
+The setup program does this by itself. To install only the service, take the `.zip` from the
+release or build `cbr.exe` with `cargo build --release`, then as administrator:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File deploy\install-windows.ps1 -Cbr .\cbr.exe

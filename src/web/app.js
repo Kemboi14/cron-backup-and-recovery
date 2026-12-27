@@ -1097,10 +1097,16 @@ document.addEventListener("focusout", () => showTip(null));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 addEventListener("hashchange", route);
 
+// In the desktop app: back to the list of computers.
+if (window.cbrDesktop) {
+  $("computers").hidden = false;
+  $("computers").addEventListener("click", () => window.ipc.postMessage(JSON.stringify({ do: "choose" })));
+}
+
 // The link printed by `cbr setup` signs in. The part behind # never leaves the browser.
 if (location.hash.startsWith("#token=")) {
   localStorage.setItem(TOKEN, location.hash.slice(7));
-  history.replaceState(null, "", location.pathname + "#setup");
+  history.replaceState(null, "", location.pathname + (window.cbrDesktop ? "" : "#setup"));
 }
 route();
 refresh();

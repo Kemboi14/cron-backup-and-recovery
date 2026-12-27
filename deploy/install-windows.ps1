@@ -4,10 +4,13 @@ Install cbr as a background task that starts with Windows. Run as administrator:
   powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Cbr .\cbr.exe
   powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Uninstall
 
+With a name in CBR_NEW_ADMIN and a password in CBR_NEW_PASSWORD it also creates that sign-in.
+The setup program uses this script too.
+
 Program: %ProgramFiles%\cbr. Config, log and history: %ProgramData%\cbr, which only
 administrators can open. Uninstalling keeps that folder and all backups.
 #>
-param([string]$Cbr = '.\cbr.exe', [switch]$Uninstall)
+param([string]$Cbr = '.\cbr.exe', [switch]$Uninstall, [switch]$Stop)
 $ErrorActionPreference = 'Stop'
 $task = 'Cron Backup and Recovery'
 $app = Join-Path $env:ProgramFiles 'cbr'
@@ -22,6 +25,8 @@ function Stop-Cbr {
   Get-Process cbr -ErrorAction SilentlyContinue | Where-Object Path -eq "$app\cbr.exe" | Stop-Process -Force
 }
 
+if ($Stop) { Stop-Cbr; Start-Sleep -Seconds 1; return }
+
 if ($Uninstall) {
   Stop-Cbr
   Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
@@ -35,7 +40,7 @@ $Cbr = (Resolve-Path $Cbr).ProviderPath
 Stop-Cbr
 Start-Sleep -Seconds 1
 $null = New-Item -ItemType Directory -Force $app, $data
-Copy-Item $Cbr "$app\cbr.exe" -Force
+if ($Cbr -ne "$app\cbr.exe") { Copy-Item $Cbr "$app\cbr.exe" -Force }
 # Commands in the config run as SYSTEM: only administrators and SYSTEM may change it.
 icacls $data /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
 if ($LASTEXITCODE) { throw "Cannot protect $data" }
@@ -67,6 +72,15 @@ listen = "127.0.0.1:8484"
   [IO.File]::WriteAllText("$data\cbr.toml", $sample.Replace('DATA', $data))
 }
 
+# An access token, and the right to change settings and restore in the dashboard.
+$setup = @('-c', "$data\cbr.toml", 'setup')
+if ($env:CBR_NEW_ADMIN) { $setup += '--admin', $env:CBR_NEW_ADMIN }
+$ErrorActionPreference = 'Continue'
+$said = & "$app\cbr.exe" @setup 2>&1 | Out-String
+$ErrorActionPreference = 'Stop'
+$env:CBR_NEW_PASSWORD = $null
+if ($LASTEXITCODE) { Write-Warning "The dashboard is not set up: $said" }
+
 $command = "/D /S /C `"`"$app\cbr.exe`" -c `"$data\cbr.toml`" daemon >> `"$data\cbr.log`" 2>&1`""
 $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument $command
 $trigger = New-ScheduledTaskTrigger -AtStartup
@@ -75,6 +89,6 @@ $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) 
 $user = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
 $null = Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings -Principal $user -Force
 Start-ScheduledTask -TaskName $task
-"Installed and started. Edit $data\cbr.toml, then restart it:"
-"  Stop-ScheduledTask '$task'; Get-Process cbr | Stop-Process; Start-ScheduledTask '$task'"
-"Dashboard: http://127.0.0.1:8484    Log: $data\cbr.log"
+"Installed and started. Settings: $data\cbr.toml    Log: $data\cbr.log"
+if ($env:CBR_NEW_ADMIN) { "Sign in as $env:CBR_NEW_ADMIN at http://127.0.0.1:8484" }
+else { "Create a sign-in: & '$app\cbr.exe' -c '$data\cbr.toml' user add NAME --role admin    Then open http://127.0.0.1:8484" }

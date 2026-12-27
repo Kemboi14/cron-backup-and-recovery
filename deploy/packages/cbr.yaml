@@ -1,0 +1,21 @@
+# nfpm: the service and the command. Run from the root of the project, see build-linux.sh.
+name: cbr
+arch: ${ARCH}
+version: ${VERSION}
+section: admin
+maintainer: cbr <noreply@localhost>
+description: |
+  Backups of files, databases, disks and virtual machines.
+  Encrypted, without storing anything twice, to disks, servers and cloud storage.
+license: Apache-2.0
+contents:
+  - { src: "${BIN}/cbr", dst: /usr/bin/cbr, expand: true }
+  - { src: "${WORK}/cbr.service", dst: /usr/lib/systemd/system/cbr.service, expand: true }
+  - { src: "${WORK}/cbr.bash", dst: /usr/share/bash-completion/completions/cbr, expand: true }
+  - { src: README.md, dst: /usr/share/doc/cbr/README.md }
+  - { src: docs/EMERGENCY.md, dst: /usr/share/doc/cbr/EMERGENCY.md }
+  - { src: examples/cbr.toml, dst: /usr/share/doc/cbr/cbr.toml.example }
+  - { dst: /etc/cbr, type: dir, file_info: { mode: 0700 } }
+scripts:
+  postinstall: deploy/packages/after-install.sh
+  preremove: deploy/packages/before-remove.sh

@@ -308,6 +308,11 @@ impl Config {
             .with_context(|| format!("reading config file {}", path.display()))?;
         let mut cfg: Config =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        // The service gets this from its unit; `sudo cbr user add` must find the same folder.
+        let system = path == Path::new("/etc/cbr/cbr.toml") && std::env::var_os("CBR_STATE_DIR").is_none();
+        if system && cfg.general.state_dir == default_state_dir() {
+            cfg.general.state_dir = "/var/lib/cbr".into();
+        }
         cfg.validate()?;
         cfg.file = Some(path.to_path_buf());
         Ok(cfg)

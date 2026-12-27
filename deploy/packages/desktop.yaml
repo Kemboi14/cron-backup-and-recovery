@@ -1,0 +1,23 @@
+# nfpm: the desktop app. Also useful without the service, to open other computers.
+name: cbr-desktop
+arch: ${ARCH}
+version: ${VERSION}
+section: admin
+maintainer: cbr <noreply@localhost>
+description: Desktop app for Cron Backup and Recovery (cbr)
+license: Apache-2.0
+contents:
+  - { src: "${DESKTOP}/cbr-desktop", dst: /usr/bin/cbr-desktop, expand: true }
+  - { src: deploy/packages/cbr-desktop.desktop, dst: /usr/share/applications/cbr-desktop.desktop }
+  - { src: desktop/icons/cbr.png, dst: /usr/share/icons/hicolor/256x256/apps/cbr-desktop.png }
+  - { src: desktop/icons/cbr.svg, dst: /usr/share/icons/hicolor/scalable/apps/cbr-desktop.svg }
+recommends: [cbr]
+overrides:
+  deb:
+    depends: [libwebkit2gtk-4.1-0, libgtk-3-0]
+    recommends: [cbr, pkexec | policykit-1]
+  rpm:
+    depends: [webkit2gtk4.1, gtk3]
+    recommends: [cbr, polkit]
+  archlinux:
+    depends: [webkit2gtk-4.1, gtk3]

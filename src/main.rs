@@ -435,7 +435,15 @@ enum Command {
     /// List configured jobs and their next run
     Jobs,
     /// Set up the dashboard for managing cbr: storage, jobs, alerts and restores in the browser
-    Setup,
+    Setup {
+        /// Also add an administrator with this name. The password is asked for, or read from the
+        /// input or CBR_NEW_PASSWORD
+        #[arg(long)]
+        admin: Option<String>,
+    },
+    /// The address that opens the dashboard signed in, for the desktop app of the same user
+    #[command(hide = true)]
+    AppLink,
     /// Bring back a repository that was deleted in a bucket with versioning or object lock
     Undelete {
         #[command(flatten)]
@@ -528,6 +536,9 @@ fn local(t: DateTime<Utc>) -> String {
 
 /// For a person: asked for twice, or one line of the input in a script.
 fn new_user_password(name: &str) -> Result<String> {
+    if let Ok(p) = std::env::var("CBR_NEW_PASSWORD") {
+        return Ok(p);
+    }
     if !std::io::stdin().is_terminal() {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
@@ -694,7 +705,7 @@ fn start(cli: Cli) -> Result<i32> {
         return Ok(0);
     }
     // `setup` makes the config file if there is none.
-    let config = if matches!(cli.command, Command::Setup) { Config::default() } else { load_config(cli.config.as_ref())? };
+    let config = if matches!(cli.command, Command::Setup { .. }) { Config::default() } else { load_config(cli.config.as_ref())? };
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(real_main(cli, config))
 }
@@ -1448,9 +1459,24 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             }
         }
 
-        Command::Setup => {
+        Command::AppLink => {
+            let listen = config.web.listen.as_deref().context("the dashboard is off")?;
+            let token = config.web.token.as_deref().map(cron_backup_recovery::config::expand_env).transpose()?;
+            // A server that listens everywhere is reached here on the local address.
+            let address = listen.replace("0.0.0.0:", "127.0.0.1:").replace("[::]:", "[::1]:");
+            println!("http://{address}/{}", token.map(|t| format!("#token={}", t.trim())).unwrap_or_default());
+        }
+
+        Command::Setup { admin } => {
             let path = cli.config.clone().unwrap_or_else(Config::default_path);
             let (listen, token) = cron_backup_recovery::setup::prepare(&path)?;
+            if let Some(name) = admin {
+                let config = Config::load(&path)?;
+                users::add(&config, &name, Role::Admin, &new_user_password(&name)?)?;
+                audit::note(&config, audit::Entry::new("setup", "command line", "add a user", &format!("{name} as admin"), true));
+                println!("{name} can sign in to the dashboard at http://{listen} as administrator");
+                return Ok(0);
+            }
             println!("The dashboard can now manage cbr. Settings: {}\n", path.display());
             println!("1. Start cbr, or restart it if it runs already: `cbr daemon`, or restart its service.");
             println!("2. Open this link. It signs you in, so do not share it:\n");

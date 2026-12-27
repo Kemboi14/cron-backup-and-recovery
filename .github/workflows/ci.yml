@@ -21,6 +21,14 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
+  desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
+      - run: cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+        working-directory: desktop
   backends:
     runs-on: ubuntu-latest
     steps:
@@ -66,9 +74,11 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          $env:CBR_NEW_ADMIN = 'ci'; $env:CBR_NEW_PASSWORD = 'only for this test 1'
           .\deploy\install-windows.ps1 -Cbr target\release\cbr.exe
           Start-Sleep 5
-          Invoke-RestMethod http://127.0.0.1:8484/api/overview
+          $in = Invoke-RestMethod http://127.0.0.1:8484/api/login -Method Post -Headers @{ 'X-CBR' = '1' } -ContentType application/json -Body '{"user":"ci","password":"only for this test 1"}'
+          Invoke-RestMethod http://127.0.0.1:8484/api/overview -Headers @{ Authorization = "Bearer $($in.token)" }
           .\deploy\install-windows.ps1 -Uninstall
       - uses: actions/upload-artifact@v4
         with:
