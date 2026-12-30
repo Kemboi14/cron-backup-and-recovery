@@ -73,7 +73,8 @@ Open Anyway*. Or in a terminal: `sudo installer -pkg cbr-*-macos.pkg -target /`.
   whole path in the config file, such as `program = "/opt/homebrew/bin/pg_dump"`.
 * Settings are in `/etc/cbr/cbr.toml`, messages of the service in `/var/log/cbr.log`.
 * To remove it: `sudo /Library/cbr/uninstall.sh`. Settings and backups stay.
-* Not tried on a Mac: whole disks and starting virtual machines.
+* Each version is tried on macOS 15 and 26. Older ones should work, but are not tried. Neither are whole
+  disks and starting virtual machines on a Mac.
 
 ## Quick start
 

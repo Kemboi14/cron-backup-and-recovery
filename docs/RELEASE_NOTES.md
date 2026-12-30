@@ -1,4 +1,4 @@
-**cbr 0.19 keeps your dot files,** so that a new computer can feel like the old one.
+**cbr 0.19 runs on Macs and keeps your dot files,** so that a new computer can feel like the old one.
 
 cbr backs up files, databases, disks and virtual machines on Linux, Windows and macOS. Backups are
 encrypted, nothing is stored twice, and they go to local disks, servers or cloud storage. You manage it
@@ -9,9 +9,6 @@ in its own app or in the browser.
 * **`cbr dotfiles`** adds a daily backup of the settings in your home folder, such as `.bashrc`, `.config`
   and `.ssh`, without caches. It also saves the list of programs you installed, so that you can install
   them again. Works on Linux, macOS and Windows.
-
-## New in 0.18
-
 * **macOS 11 or newer,** with Apple and Intel processors, in one file: `cbr-…-macos.pkg`. A Mac can also
   report to a central computer, or be one.
 * **Opening it the first time.** The package is not signed, so macOS refuses it at first. Try to open it
@@ -26,7 +23,8 @@ in its own app or in the browser.
 * **No falling asleep during a backup,** on Macs and on Windows. Closing a laptop still puts it to sleep.
   A backup that was due meanwhile runs after it wakes up.
 
-Not tried on a Mac yet: whole disks and starting virtual machines. Otherwise nothing changes on Linux and Windows.
+Each version is tried on macOS 15 and 26, with Apple and Intel processors. Older ones should work, but are
+not tried. Neither are whole disks and starting virtual machines on a Mac. Otherwise nothing changes on Linux and Windows.
 More is in the README under *On a Mac*.
 
 ## New in 0.17
