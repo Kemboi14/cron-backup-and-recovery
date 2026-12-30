@@ -389,6 +389,53 @@ async fn people_can_sign_up() {
     assert!(!log.contains("correct horse"));
 }
 
+/// A link makes one account, with the role that the administrator chose. Also without requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn people_can_be_invited() {
+    use cron_backup_recovery::users::{add, Role};
+    const TOKEN: &str = "sesame-sesame-sesame";
+    let s = start_with(Some(TOKEN), |c| {
+        c.web.manage = true;
+        c.web.token = Some(TOKEN.into());
+        c.web.sign_up = Some(false);
+        add(c, "ann", Role::Admin, "correct horse").unwrap();
+        add(c, "vic", Role::Restorer, "correct horse").unwrap();
+    })
+    .await;
+    let at = &s;
+    let enter = |user: &'static str| async move { Person { s: at, token: sign_in(at, json!({ "user": user, "password": "correct horse" })).await.1["token"].as_str().unwrap().into() } };
+    let (ann, vic) = (enter("ann").await, enter("vic").await);
+    let join = |user: &'static str, code: String| async move {
+        let body = json!({ "user": user, "password": "correct horse", "invite": code, "stay": true });
+        let res = at.http.post(format!("{}/api/signup", at.base)).header("X-CBR", "1").json(&body).send().await.unwrap();
+        (res.status(), res.json::<Value>().await.unwrap_or(Value::Null))
+    };
+    assert_eq!(vic.call("POST", "invites", json!({ "role": "viewer" })).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(vic.call("GET", "invites", Value::Null).await.0, StatusCode::FORBIDDEN);
+    let (status, v) = ann.call("POST", "invites", json!({ "role": "operator" })).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let code = v["code"].as_str().unwrap().to_string();
+    let list = ann.call("GET", "invites", Value::Null).await.1;
+    assert_eq!((&list[0]["role"], &list[0]["by"]), (&"operator".into(), &"ann".into()));
+    assert!(!list.to_string().contains(&code));
+
+    assert_eq!(join("bob", "WRONG".into()).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(join("ann", code.clone()).await.0, StatusCode::UNPROCESSABLE_ENTITY, "the name is taken");
+    let (status, v) = join("bob", code.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let bob = Person { s: &s, token: v["token"].as_str().unwrap().into() };
+    assert_eq!(bob.call("GET", "account", Value::Null).await.1["role"], "operator");
+    assert_eq!(join("eve", code.clone()).await.0, StatusCode::UNAUTHORIZED, "works once");
+
+    let next = ann.call("POST", "invites", json!({ "role": "admin" })).await.1["code"].as_str().unwrap().to_string();
+    let id = ann.call("GET", "invites", Value::Null).await.1[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(ann.call("DELETE", &format!("invites/{id}"), Value::Null).await.0, StatusCode::OK);
+    assert_eq!(join("eve", next.clone()).await.0, StatusCode::UNAUTHORIZED);
+    let log = ann.call("GET", "audit?limit=500", Value::Null).await.1.to_string();
+    assert!(log.contains("join by invitation") && log.contains("as operator, invited by ann") && log.contains("take an invitation back"));
+    assert!(!log.contains(&code) && !log.contains(&next));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn signing_up_can_be_switched_off() {
     let s = start_with(None, |c| {

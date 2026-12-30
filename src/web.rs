@@ -182,6 +182,8 @@ fn pages(state: AppState) -> Router {
         .route("/api/repositories/{name}/snapshots/{id}/trust", post(trust))
         .route("/api/users", get(people).post(add_person))
         .route("/api/users/{name}", axum::routing::put(change_person).delete(remove_person))
+        .route("/api/invites", get(open_invites).post(invite))
+        .route("/api/invites/{id}", delete(uninvite))
         .route("/api/requests", get(waiting))
         .route("/api/requests/{name}", post(approve).delete(decline))
         .route("/api/audit", get(audit_log))
@@ -379,6 +381,8 @@ async fn action(req: &mut Request) -> Option<(&'static str, String)> {
         ("POST", "users") => ("add a user", name),
         ("PUT", "users/{name}") => ("change a user", name),
         ("DELETE", "users/{name}") => ("delete a user", name),
+        ("POST", "invites") => ("invite someone", name),
+        ("DELETE", "invites/{id}") => ("take an invitation back", name),
         ("POST", "requests/{name}") => ("approve an account", name),
         ("DELETE", "requests/{name}") => ("decline an account", name),
         ("PUT", "account/password") => ("change the own password", name),
@@ -486,12 +490,14 @@ struct SignUp {
     password: String,
     /// The access token, for the first person.
     token: Option<String>,
+    /// The code of an invitation.
+    invite: Option<String>,
     #[serde(default)]
     stay: bool,
 }
 
-/// Make an account: at once for the first person, who shows the access token. All others wait
-/// until an administrator approves theirs.
+/// Make an account: at once with an invitation, and for the first person, who shows the access
+/// token. All others wait until an administrator approves theirs.
 async fn sign_up(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(form): Json<SignUp>) -> Response {
     if forged(&Method::POST, &headers) {
         return error(StatusCode::FORBIDDEN, "missing X-CBR header");
@@ -499,6 +505,30 @@ async fn sign_up(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
     let (name, from) = (form.user.trim().to_string(), addr.ip().to_canonical().to_string());
     let Ok(_turn) = st.checking.acquire().await else { return error(StatusCode::SERVICE_UNAVAILABLE, "cbr is shutting down") };
     let config = st.runner.config();
+    if let Some(code) = form.invite {
+        if let Some(wait) = st.guesses.1.wait(&from) {
+            return later(wait);
+        }
+        let user = name.clone();
+        let joined = st.apart(move |c| {
+            let invite = users::join(c, &user, &form.password, &code)?;
+            Ok((invite, users::load(c)?.get(&user).map(|u| u.stamp.clone()).unwrap_or_default()))
+        });
+        return match joined.await {
+            Ok((Some(invite), stamp)) => {
+                st.audit(audit::Entry::new(&name, &from, "join by invitation", &format!("as {}, invited by {}", invite.role, invite.by), true)).await;
+                let days = config.web.stay_days();
+                Json(json!({ "token": st.sessions.open(&name, &stamp, form.stay && days > 0, &device(&headers), &from, days) })).into_response()
+            }
+            Ok((None, _)) => {
+                st.guesses.1.failed(&from);
+                warn!("wrong or old invitation from {from}");
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                error(StatusCode::UNAUTHORIZED, "this invitation was used already or has ended. Ask for a new one")
+            }
+            Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+        };
+    }
     if let Some(given) = form.token {
         if let Some(wait) = st.guesses.1.wait(&from) {
             return later(wait);
@@ -548,6 +578,32 @@ async fn sign_up(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
             (StatusCode::ACCEPTED, Json(json!({ "waiting": true }))).into_response()
         }
         Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    }
+}
+
+async fn open_invites(State(st): State<AppState>) -> Response {
+    match users::invites(&st.runner.config()) {
+        Ok(all) => Json(all.iter().map(|(key, i)| json!({ "id": Sessions::id(key), "role": i.role, "by": i.by, "until": i.until() })).collect::<Vec<_>>()).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+async fn invite(State(st): State<AppState>, Extension(who): Extension<Who>, Json(form): Json<Approval>) -> Response {
+    let address = crate::https::address(&st.runner.config());
+    let made = st.apart(move |c| users::invite(c, form.role, &who.name, who.person));
+    let mut res = answer(made.await.map(|code| json!({ "code": code, "days": users::INVITE_DAYS, "address": address })));
+    res.extensions_mut().insert(Detail(format!("as {}", form.role)));
+    res
+}
+
+async fn uninvite(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    match st.apart(move |c| users::uninvite(c, &id)).await {
+        Ok(i) => {
+            let mut res = Json(json!({})).into_response();
+            res.extensions_mut().insert(Detail(format!("as {}, invited by {}", i.role, i.by)));
+            res
+        }
+        Err(e) => error(StatusCode::NOT_FOUND, format!("{e:#}")),
     }
 }
 

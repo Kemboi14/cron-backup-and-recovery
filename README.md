@@ -690,10 +690,14 @@ cbr audit                              # who did what; --verify looks for change
   the access token is not affected, so keep it locked away.
 * After five wrong passwords a name has to wait, first 30 seconds and at most 16 minutes. The access
   token still works then. A sign-in lasts 12 hours, or until `cbr` restarts.
-* **Create an account:** people can do this themselves on the sign-in page. It opens nothing until an
+* **Invite someone:** Setup → People → *Invite someone*, or `cbr user invite --role ROLE`, makes a link
+  for one person. Whoever opens it chooses a name and a password and is in at once. It works once,
+  within 7 days, and as long as the one who made it is an administrator. You can take it back.
+* **The first person** opens the link of `cbr setup`, chooses a name and a password and becomes the
+  administrator.
+* **Create an account:** people can also ask for one on the sign-in page. It opens nothing until an
   administrator approves it and picks a role, under Setup → People or with `cbr user approve NAME
-  --role ROLE`. Requests end after 14 days. While there is nobody yet, the first person becomes the
-  administrator with the access token. `sign_up = false` in `[web]` switches requests off.
+  --role ROLE`. Requests end after 14 days. `sign_up = false` in `[web]` switches requests off.
 * **Keep me signed in** makes it last 30 days, also after a restart. `stay_signed_in_days` in `[web]`
   changes that for everyone at once; `0` takes the choice away. Your account lists the devices where
   you are signed in, and signs out one of them or all others. These sign-ins are in `sessions.json`
@@ -708,7 +712,7 @@ cbr audit                              # who did what; --verify looks for change
 
 | Command | Purpose |
 |---|---|
-| `user add/approve/decline/list/role/password/reset-two-step/remove` | People who may use the dashboard, and their roles |
+| `user add/invite/approve/decline/list/role/password/reset-two-step/remove` | People who may use the dashboard, and their roles |
 | `audit` | Who signed in to the dashboard and what they changed |
 | `https [--on [ADDRESS] \| --off]` | The dashboard for other computers, encrypted, and its fingerprint |
 | `init -r REPO [--no-encryption]` | Create a repository |

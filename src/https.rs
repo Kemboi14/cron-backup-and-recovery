@@ -30,6 +30,12 @@ pub struct Identity {
     pub fingerprint: String,
 }
 
+/// Where other computers find the dashboard, if they can.
+pub fn address(config: &Config) -> Option<String> {
+    let port = config.web.https_listen.as_deref()?.rsplit(':').next()?;
+    Some(format!("https://{}:{port}/", crate::repo::hostname()))
+}
+
 /// SHA-256 in groups that people can compare.
 pub fn fingerprint(certificate: &[u8]) -> String {
     let hex = hex::encode_upper(Sha256::digest(certificate));

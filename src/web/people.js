@@ -13,16 +13,18 @@ const codeInput = (props) => h("input", { type: "text", inputMode: "text", autoc
 
 // ---- signing in ----------------------------------------------------------
 
-/** Ask for a name and password, or for the access token where there are no people. */
-async function askSignIn(message) {
+/** Ask for a name and password, or for the access token where there are no people.
+ *  `invite` is the code of an invitation, `given` the access token from the link of `cbr setup`. */
+async function askSignIn(message, { invite, given } = {}) {
   const ways = await fetch("api/login").then((r) => r.json()).catch(() => ({}));
   return new Promise((resolve) => {
-    let joining = !!ways.first; // nobody has an account yet: make the first one
+    let joining = !!(ways.first || invite); // nobody has an account yet: make the first one
     let byToken = !ways.users && !joining;
     let coded = false;
     const user = h("input", { type: "text", autocomplete: "username", autocapitalize: "none", spellcheck: false });
     const password = h("input", { type: "password", autocomplete: "current-password" });
-    const fresh = secret(), again = secret();
+    const fresh = secret();
+    const reveal = tick("Show password", false, null, () => { fresh.type = reveal.box.checked ? "text" : "password"; });
     const code = codeInput();
     const token = h("input", { type: "password", autocomplete: "off" });
     const stay = ways.stay_days > 0 && tick("Keep me signed in", false, `For ${plural(ways.stay_days, "day")}. Only on a computer that is yours.`);
@@ -30,30 +32,33 @@ async function askSignIn(message) {
     const about = h("p", {});
     const button = h("button", { className: "primary" }, "Sign in");
     const rows = { user: h("label", {}, "User", user), password: h("label", {}, "Password", password),
-      fresh: h("label", {}, "Password, at least 10 characters", fresh), again: h("label", {}, "Password again", again),
+      fresh: h("label", {}, "Password, at least 10 characters", fresh), reveal,
       code: h("label", {}, "Code from the app, or a spare code", code), token: h("label", {}, "Access token", token), ...(stay && { stay }) };
     const swap = h("button", { type: "button", className: "link", onclick: () => { byToken = !byToken; joining = !byToken && !ways.users; coded = false; problem.textContent = ""; show(); } });
-    const join = h("button", { type: "button", className: "link", onclick: () => { joining = !joining; byToken = coded = false; problem.textContent = ""; show(); } });
+    const later = h("button", { type: "button", className: "link", hidden: !given, onclick: () => done(given) }, "Not now");
+    const join = h("button", { type: "button", className: "link", onclick: () => { joining = !joining; invite = null; byToken = coded = false; problem.textContent = ""; show(); } });
     const show = () => {
       rows.user.hidden = byToken || coded;
       rows.password.hidden = byToken || coded || joining;
-      rows.fresh.hidden = rows.again.hidden = !joining;
+      rows.fresh.hidden = reveal.hidden = !joining;
       rows.code.hidden = byToken || !coded;
-      rows.token.hidden = !byToken && !(joining && ways.first);
-      if (stay) stay.hidden = byToken || coded || (joining && !ways.first);
+      rows.token.hidden = !byToken && !(joining && ways.first && !invite && !given);
+      if (stay) stay.hidden = byToken || coded || (joining && !ways.first && !invite);
       heading.textContent = joining ? "Create an account" : "Sign in";
       button.textContent = joining ? "Create account" : "Sign in";
       swap.textContent = !byToken ? "Use the access token" : ways.users ? "Sign in with a name" : "Create an account";
-      swap.hidden = !ways.users && !ways.first;
+      swap.hidden = !!(invite || given) || (!ways.users && !ways.first);
       join.textContent = joining ? "I have an account" : "Create an account";
-      join.hidden = !ways.sign_up || byToken;
+      join.hidden = byToken || !(ways.sign_up || (invite && ways.users));
       about.textContent = byToken ? "Enter the access token that `cbr setup` prints on the server.".replaceAll("`", "") : coded ? `Two-step sign-in for ${user.value.trim()}`
+        : joining && invite ? "You are invited. Choose a name and a password, and you are in."
+        : joining && given ? "Welcome. Choose a name and a password: you become the administrator."
         : joining ? (ways.first ? "You are the first one here, so you become the administrator. The access token shows that this is your server: cbr setup prints it." : "An administrator approves it before you can sign in.") : "";
       about.hidden = !about.textContent;
       (byToken ? token : coded ? code : user).focus();
     };
     const heading = h("h2", {});
-    const form = h("form", { method: "dialog", noValidate: true }, heading, about, Object.values(rows), problem, button, join, swap);
+    const form = h("form", { method: "dialog", noValidate: true }, heading, about, Object.values(rows), problem, button, join, swap, later);
     const dialog = h("dialog", { "aria-label": "Sign in" }, form);
     dialog.addEventListener("cancel", (e) => e.preventDefault()); // nothing to see without signing in
     const done = (value) => {
@@ -66,18 +71,18 @@ async function askSignIn(message) {
       e.preventDefault();
       if (byToken) return token.value.trim() ? done(token.value.trim()) : token.focus();
       if (button.disabled) return;
-      if (joining && fresh.value !== again.value) return void (problem.textContent = "The two passwords are different.");
+
       button.disabled = true;
       problem.textContent = "";
       try {
         if (joining) {
           const res = await fetch("api/signup", { method: "POST", headers: { "X-CBR": "1", "Content-Type": "application/json" },
-            body: JSON.stringify({ user: user.value.trim(), password: fresh.value, token: ways.first ? token.value.trim() : null, stay: !!stay && stay.box.checked }) });
+            body: JSON.stringify({ user: user.value.trim(), password: fresh.value, invite: invite || null, token: ways.first && !invite ? given || token.value.trim() : null, stay: !!stay && stay.box.checked }) });
           const body = await res.json().catch(() => ({}));
           if (!res.ok) return void (problem.textContent = sentence(body.error || `the server answered ${res.status}`));
           if (body.token) return done(body.token);
           joining = false;
-          fresh.value = again.value = "";
+          fresh.value = "";
           show();
           about.textContent = "Your request is sent. You can sign in here as soon as an administrator has approved it.";
           about.hidden = false;
@@ -250,9 +255,9 @@ async function renderAccount() {
 
 // ---- people --------------------------------------------------------------
 
-let people = [], waiting = [];
+let people = [], waiting = [], invites = [];
 async function loadPeople() {
-  if (overview?.manage) [people, waiting] = await Promise.all(["users", "requests"].map((p) => api(p).catch(() => [])));
+  if (overview?.manage) [people, waiting, invites] = await Promise.all(["users", "requests", "invites"].map((p) => api(p).catch(() => [])));
 }
 
 /** Decide about someone who made an account on the sign-in page. */
@@ -272,7 +277,32 @@ function requestForm(name) {
   return [...title(name, `Asked for an account ${relative(r.asked)}, from ${r.from}.`), el];
 }
 
-const peopleRows = (row, link) => [...waiting.map((r) => row(r.name, `asks for an account · ${relative(r.asked)} · from ${r.from}`, link("#setup/request/" + part(r.name), "Review", r.name))), ...(people.length ? people.map((p) => row(p.name, [roleName(p.role), p.two_step ? "two-step sign-in" : "password only", p.last_seen ? `last here ${relative(p.last_seen)}` : "never signed in"].join(" · "),
+/** Make a link with which one person can make an account. */
+function inviteForm() {
+  const role = select(ROLES, "viewer", { autofocus: true });
+  const box = h("div", {});
+  box.append(formOf([group(null, null, field("Role", role), h("p", { className: "help" }, "You get a link to send. Whoever opens it chooses a name and a password and is in at once. Restorers and administrators can read everything that is in the backups."))],
+    [mainButton("Make a link"), h("a", { className: "cancel", href: "#setup/person" }, "Add someone yourself instead"), cancel()], (f) => f.busy("Making…", async () => {
+      const r = await api("invites", { method: "POST", body: JSON.stringify({ role: role.value }) });
+      const here = /^(localhost|127\.[\d.]+|\[::1\])$/.test(location.hostname);
+      const link = (here && r.address ? r.address : location.origin + location.pathname) + "#invite=" + r.code;
+      const shown = h("p", { className: "password", tabIndex: 0 }, link);
+      box.replaceChildren(h("section", { className: "panel form-part" }, h("h3", {}, "Send this link to one person"), shown,
+        h("p", { className: "help" }, `It works once, within ${plural(r.days, "day")}, and is not shown again. Send it in a way that only this person can read.`),
+        here && !r.address && h("p", { className: "notice" }, "This link opens on this computer only. For other computers, first run on this one: cbr https --on"),
+        here && r.address && h("p", { className: "help" }, "Unless you gave cbr a certificate of your own, the browser warns about it the first time."),
+        h("div", { className: "row" }, h("button", { type: "button", className: "primary", onclick: () => copy(link, shown, "Link copied") }, "Copy link"), h("a", { className: "button", href: "#setup" }, "Done"))));
+    })));
+  return [...title("Invite someone"), box];
+}
+
+const inviteRow = (row) => (i) => row("Open invitation", `${roleName(i.role)} · by ${i.by} · ends ${relative(i.until)}`, h("button", { type: "button", "aria-label": `Take back the invitation for a ${roleName(i.role)}`, onclick: async () => {
+  try { await api("invites/" + part(i.id), { method: "DELETE" }); toast("The link does not work any more"); } catch (e) { toast(e.message); }
+  await loadPeople();
+  renderSetup();
+} }, "Take back"));
+
+const peopleRows = (row, link) => [...invites.map(inviteRow(row)), ...waiting.map((r) => row(r.name, `asks for an account · ${relative(r.asked)} · from ${r.from}`, link("#setup/request/" + part(r.name), "Review", r.name))), ...(people.length ? people.map((p) => row(p.name, [roleName(p.role), p.two_step ? "two-step sign-in" : "password only", p.last_seen ? `last here ${relative(p.last_seen)}` : "never signed in"].join(" · "),
   overview.me.person && overview.me.name === p.name ? h("a", { className: "button", href: "#account" }, "Your account") : link("#setup/person/" + part(p.name), "Change", p.name)))
   : [empty("Only the access token so far", "Give everyone a name and a role. Then the audit log shows who did what.")])];
 

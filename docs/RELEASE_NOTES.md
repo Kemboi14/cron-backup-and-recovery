@@ -1,9 +1,21 @@
-**cbr 0.14 makes signing in easier.** People can create their own account, stay signed in, and see
-every device that is signed in as them.
+**cbr 0.15 makes signing up as simple as opening a link.** Send someone an invitation: they choose a
+name and a password, and they are in.
 
 cbr backs up files, databases, disks and virtual machines on Linux and Windows. Backups are encrypted,
 nothing is stored twice, and they go to local disks, servers or cloud storage. You manage it in its own
 app or in the browser.
+
+## New in 0.15
+
+* **Invite someone with a link.** Pick a role under *Setup → People → Invite someone*, and send the
+  link. It works for one person, within 7 days, and needs no approval afterwards. You can take it back
+  at any time. In a terminal: `cbr user invite --role ROLE`.
+* **Simpler first start.** The link that `cbr setup` prints now asks for a name and a password, and you
+  are the administrator. There is no token to copy.
+* **Less typing.** You enter a new password once and can show it, instead of typing it twice.
+
+For people on other computers, switch on the encrypted address first with `cbr https --on`. Otherwise
+the link only opens on the computer that runs cbr.
 
 ## New in 0.14
 
@@ -19,9 +31,9 @@ app or in the browser.
 
 ### Before you update
 
-Your settings, people, passwords and backups stay as they are. Everyone signs in once more after the
-update. Two things are now on by default. To switch them off, change these in the `[web]` section of
-`cbr.toml`:
+Your settings, people, passwords and backups stay as they are. If you come from 0.13 or earlier,
+everyone signs in once more, and two things from 0.14 are on by default. To switch them off, change
+these in the `[web]` section of `cbr.toml`:
 
 ```toml
 sign_up = false            # nobody can ask for an account on the sign-in page

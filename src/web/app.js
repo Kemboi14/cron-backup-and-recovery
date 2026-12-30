@@ -156,8 +156,8 @@ const empty = (title, text) => h("div", { className: "empty" }, h("strong", {}, 
 const TOKEN = "cbr-token";
 let signingIn = null;
 
-function signIn(message) {
-  signingIn ??= askSignIn(message).finally(() => { signingIn = null; });
+function signIn(message, options) {
+  signingIn ??= askSignIn(message, options).finally(() => { signingIn = null; });
   return signingIn;
 }
 
@@ -1096,7 +1096,7 @@ document.addEventListener("mouseover", (e) => showTip(e.target));
 document.addEventListener("focusin", (e) => showTip(e.target.matches(":focus-visible") ? e.target : null));
 document.addEventListener("focusout", () => showTip(null));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
-addEventListener("hashchange", route);
+addEventListener("hashchange", () => (/^#(token|invite)=/.test(location.hash) ? location.reload() : route()));
 
 // In the desktop app: back to the list of computers.
 if (window.cbrDesktop) {
@@ -1104,10 +1104,20 @@ if (window.cbrDesktop) {
   $("computers").addEventListener("click", () => window.ipc.postMessage(JSON.stringify({ do: "choose" })));
 }
 
-// The link printed by `cbr setup` signs in. The part behind # never leaves the browser.
-if (location.hash.startsWith("#token=")) {
-  localStorage.setItem(TOKEN, location.hash.slice(7));
-  history.replaceState(null, "", location.pathname + (window.cbrDesktop ? "" : "#setup"));
+/** The link printed by `cbr setup` signs in, or makes the first account. One with an invitation
+ *  makes an account. The part behind # never leaves the browser. */
+async function start() {
+  const [, kind, value] = /^#(token|invite)=(.*)$/.exec(location.hash) || [];
+  if (kind === "token") {
+    history.replaceState(null, "", location.pathname + (window.cbrDesktop ? "" : "#setup"));
+    const ways = await fetch("api/login").then((r) => r.json()).catch(() => ({}));
+    if (ways.first) await signIn("", { given: value });
+    else localStorage.setItem(TOKEN, value);
+  } else if (kind) {
+    await signIn("", { invite: value });
+    history.replaceState(null, "", location.pathname);
+  }
+  route();
+  refresh();
 }
-route();
-refresh();
+start();

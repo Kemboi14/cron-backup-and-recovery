@@ -1,6 +1,6 @@
 [package]
 name = "cron-backup-recovery"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
 description = "Cron Backup and Recovery (cbr): scheduled, deduplicated, encrypted backups to S3 and many other storage backends"
 license = "Apache-2.0"

@@ -73,6 +73,11 @@ enum UserCommand {
         #[arg(long, value_enum, default_value = "viewer")]
         role: Role,
     },
+    /// Print a link with which one person can make an account, within 7 days
+    Invite {
+        #[arg(long, value_enum, default_value = "viewer")]
+        role: Role,
+    },
     /// Let someone in who made an account on the sign-in page
     Approve {
         name: String,
@@ -1263,6 +1268,21 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                     users::add(&config, &name, role, &new_user_password(&name)?)?;
                     println!("{name} can sign in to the dashboard as {role}");
                     ("add a user", format!("{name} as {role}"))
+                }
+                UserCommand::Invite { role } => {
+                    let outside = cron_backup_recovery::https::address(&config);
+                    let address = match (&outside, &config.web.listen) {
+                        (Some(a), _) => a.clone(),
+                        (None, Some(l)) => format!("http://{}/", l.replace("0.0.0.0:", "127.0.0.1:").replace("[::]:", "[::1]:")),
+                        (None, None) => bail!("the dashboard is off; run `cbr setup` first"),
+                    };
+                    let code = users::invite(&config, role, &whoami(), false)?;
+                    println!("Send this link to one person. It makes one account with the role {role} and works for {} days:\n", users::INVITE_DAYS);
+                    println!("   {address}#invite={code}\n");
+                    if outside.is_none() {
+                        println!("It opens on this computer only. For others, first run: cbr https --on");
+                    }
+                    ("invite someone", format!("as {role}"))
                 }
                 UserCommand::Approve { name, role } => {
                     users::approve(&config, &name, role)?;

@@ -195,7 +195,7 @@ async function renderSetup() {
   const key = JSON.stringify([kind, name]);
   if (!kind) {
     setupKey = key;
-    return render(box, key + JSON.stringify([overview.repositories, overview.jobs.map((j) => [j.name, j.schedule, j.repository, j.copy_to, j.sources]), alertsText, people, waiting, Math.floor(Date.now() / 60000)]), setupHome);
+    return render(box, key + JSON.stringify([overview.repositories, overview.jobs.map((j) => [j.name, j.schedule, j.repository, j.copy_to, j.sources]), alertsText, people, waiting, invites, Math.floor(Date.now() / 60000)]), setupHome);
   }
   if (setupKey === key) return;
   setupKey = key;
@@ -206,7 +206,7 @@ async function renderSetup() {
     providers ??= await api("setup/providers");
     page = kind === "storage" ? (name ? storageForm(name) : storageKinds())
       : kind === "job" ? await jobForm(name)
-        : kind === "alerts" ? await alertForm() : kind === "person" ? personForm(name) : kind === "request" ? requestForm(name) : kind === "log" ? await auditPage() : [empty("Page not found", "Go back to Setup.")];
+        : kind === "alerts" ? await alertForm() : kind === "person" ? personForm(name) : kind === "request" ? requestForm(name) : kind === "invite" ? inviteForm() : kind === "log" ? await auditPage() : [empty("Page not found", "Go back to Setup.")];
   } catch (e) {
     page = [h("p", { className: "notice bad" }, e.message)];
   }
@@ -246,7 +246,7 @@ function setupHome() {
       : empty("No jobs yet", repositories.length ? "A job says what to back up, when, and where to." : "Add storage first.")),
     head("Alerts"),
     h("div", { className: "panel set-list" }, row("E-mail and chat", alertsText, link("#setup/alerts", "Change", "alerts"))),
-    head("People", "#setup/person", "Add person"),
+    head("People", "#setup/invite", "Invite someone"),
     h("div", { className: "panel set-list" }, peopleRows(row, link), row("Audit log", "Who signed in and what was changed", link("#setup/log", "Open", "audit log"))),
   ];
 }

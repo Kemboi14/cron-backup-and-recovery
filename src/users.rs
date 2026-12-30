@@ -93,10 +93,15 @@ fn path(config: &Config) -> PathBuf {
 }
 
 pub fn load(config: &Config) -> Result<Users> {
-    match std::fs::read(path(config)) {
-        Ok(data) => serde_json::from_slice(&data).with_context(|| format!("{} is damaged", path(config).display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Users::new()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path(config).display())),
+    read(&path(config))
+}
+
+/// Empty if there is no such file.
+fn read<T: Default + serde::de::DeserializeOwned>(file: &Path) -> Result<T> {
+    match std::fs::read(file) {
+        Ok(data) => serde_json::from_slice(&data).with_context(|| format!("{} is damaged", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
     }
 }
 
@@ -200,7 +205,9 @@ pub fn add_first(config: &Config, name: &str, password: &str) -> Result<()> {
         if !users.is_empty() {
             bail!("someone has an account already. Sign in, or ask for one");
         }
-        insert(users, name, Role::Admin, password)
+        insert(users, name, Role::Admin, password)?;
+        entered(users, name);
+        Ok(())
     })
 }
 
@@ -211,6 +218,13 @@ fn insert(users: &mut Users, name: &str, role: Role, password: Password) -> Resu
     }
     users.insert(name.into(), User { role, password, two_step: None, created: Utc::now(), last_seen: None, stamp: hex::encode(random_bytes::<8>()) });
     Ok(())
+}
+
+/// Making these accounts also signs in.
+fn entered(users: &mut Users, name: &str) {
+    if let Some(u) = users.get_mut(name) {
+        u.last_seen = Some(Utc::now());
+    }
 }
 
 fn taken<T>(all: &BTreeMap<String, T>, name: &str) -> bool {
@@ -238,12 +252,7 @@ fn requests_path(config: &Config) -> PathBuf {
 }
 
 pub fn requests(config: &Config) -> Result<Requests> {
-    let file = requests_path(config);
-    let mut all: Requests = match std::fs::read(&file) {
-        Ok(data) => serde_json::from_slice(&data).with_context(|| format!("{} is damaged", file.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Requests::new()),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
-    };
+    let mut all: Requests = read(&requests_path(config))?;
     all.retain(|_, r| Utc::now() - r.asked < chrono::Duration::days(REQUEST_DAYS));
     Ok(all)
 }
@@ -283,6 +292,94 @@ pub fn decline(config: &Config, name: &str) -> Result<()> {
     let mut all = requests(config)?;
     all.remove(name).with_context(|| format!("'{name}' is not waiting for an account"))?;
     save_requests(config, &all)
+}
+
+// ---- invitations -----------------------------------------------------------
+
+/// Whoever has the link may make one account with this role. Kept in `invites.json` by the
+/// checksum of the code in the link.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Invite {
+    pub role: Role,
+    pub by: String,
+    /// `by` is one of the users. The invitation ends when that one is no administrator any more.
+    person: bool,
+    pub made: DateTime<Utc>,
+}
+
+impl Invite {
+    pub fn until(&self) -> DateTime<Utc> {
+        self.made + chrono::Duration::days(INVITE_DAYS)
+    }
+
+    fn valid(&self, users: &Users) -> bool {
+        Utc::now() < self.until() && (!self.person || users.get(&self.by).is_some_and(|u| u.role == Role::Admin))
+    }
+}
+
+pub type Invites = BTreeMap<String, Invite>;
+
+pub const INVITE_DAYS: i64 = 7;
+const MAX_INVITES: usize = 100;
+
+fn invites_path(config: &Config) -> PathBuf {
+    config.general.state_dir.join("invites.json")
+}
+
+/// The ones that still work.
+pub fn invites(config: &Config) -> Result<Invites> {
+    let users = load(config)?;
+    let mut all: Invites = read(&invites_path(config))?;
+    all.retain(|_, i| i.valid(&users));
+    Ok(all)
+}
+
+fn save_invites(config: &Config, all: &Invites) -> Result<()> {
+    replace(&invites_path(config), &serde_json::to_vec_pretty(all)?).context("saving the invitations")
+}
+
+/// Returns the code for the link.
+pub fn invite(config: &Config, role: Role, by: &str, person: bool) -> Result<String> {
+    let _lock = lock(config)?;
+    let mut all = invites(config)?;
+    if all.len() >= MAX_INVITES {
+        bail!("there are too many open invitations. Take some back first");
+    }
+    let code = base32(&random_bytes::<20>());
+    all.insert(Sessions::key(&code), Invite { role, by: by.into(), person, made: Utc::now() });
+    save_invites(config, &all)?;
+    Ok(code)
+}
+
+/// Take invitations back whose key starts with `id`. See `Sessions::id`.
+pub fn uninvite(config: &Config, id: &str) -> Result<Invite> {
+    let _lock = lock(config)?;
+    let mut all = invites(config)?;
+    let key = all.keys().find(|k| Sessions::id(k) == id).cloned().context("this invitation was used already or has ended")?;
+    let gone = all.remove(&key).context("no such invitation")?;
+    save_invites(config, &all)?;
+    Ok(gone)
+}
+
+/// Make the account of someone with an invitation. None if the code is wrong, used or too old.
+pub fn join(config: &Config, name: &str, password: &str, code: &str) -> Result<Option<Invite>> {
+    let key = Sessions::key(code.trim());
+    // First, so that strangers cannot make this computer work hard.
+    if !invites(config)?.contains_key(&key) {
+        return Ok(None);
+    }
+    check_name(name)?;
+    check_password(name, password)?;
+    let password = hash(password)?;
+    change(config, |users| {
+        let mut all = invites(config)?;
+        let Some(invite) = all.remove(&key) else { return Ok(None) };
+        insert(users, name, invite.role, password)?;
+        entered(users, name);
+        // Before the user is saved: better a lost invitation than one that works twice.
+        save_invites(config, &all)?;
+        Ok(Some(invite))
+    })
 }
 
 pub fn set_role(config: &Config, name: &str, role: Role) -> Result<()> {
@@ -749,6 +846,40 @@ mod tests {
         all.get_mut("old").unwrap().asked -= chrono::Duration::days(REQUEST_DAYS + 1);
         save_requests(&c, &all).unwrap();
         assert!(approve(&c, "old", Role::Viewer).is_err());
+    }
+
+    #[test]
+    fn invitations_work_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = config(tmp.path());
+        add(&c, "ann", Role::Admin, "long enough 1").unwrap();
+        let code = invite(&c, Role::Operator, "ann", true).unwrap();
+        assert!(!std::fs::read_to_string(invites_path(&c)).unwrap().contains(&code));
+        assert!(join(&c, "bob", "long enough 2", "WRONG").unwrap().is_none());
+        // Mistakes do not use it up.
+        assert!(join(&c, "bob", "short", &code).is_err());
+        assert!(join(&c, "Ann", "long enough 2", &code).is_err());
+        assert_eq!(join(&c, "bob", "long enough 2", &code).unwrap().unwrap().by, "ann");
+        assert_eq!(load(&c).unwrap()["bob"].role, Role::Operator);
+        assert!(load(&c).unwrap()["bob"].last_seen.is_some());
+        assert!(join(&c, "eve", "long enough 3", &code).unwrap().is_none(), "used");
+
+        let code = invite(&c, Role::Admin, "ann", true).unwrap();
+        let id = Sessions::id(&Sessions::key(&code)).to_string();
+        assert_eq!(uninvite(&c, &id).unwrap().role, Role::Admin);
+        assert!(uninvite(&c, &id).is_err());
+        assert!(join(&c, "eve", "long enough 3", &code).unwrap().is_none(), "taken back");
+
+        // Nobody keeps a way in after losing the role.
+        let code = invite(&c, Role::Admin, "ann", true).unwrap();
+        let other = invite(&c, Role::Viewer, "root", false).unwrap();
+        set_role(&c, "ann", Role::Viewer).unwrap();
+        assert!(join(&c, "eve", "long enough 3", &code).unwrap().is_none());
+
+        let mut all = invites(&c).unwrap();
+        all.values_mut().for_each(|i| i.made -= chrono::Duration::days(INVITE_DAYS));
+        save_invites(&c, &all).unwrap();
+        assert!(join(&c, "eve", "long enough 3", &other).unwrap().is_none(), "too old");
     }
 
     #[test]
