@@ -13,6 +13,7 @@ pub mod crypto;
 pub mod database;
 pub mod disk;
 pub mod drill;
+pub mod fleet;
 pub mod guest;
 pub mod https;
 pub mod hypervisor;

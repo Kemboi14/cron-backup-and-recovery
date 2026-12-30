@@ -12,7 +12,7 @@ use cron_backup_recovery::restore::{restore, RestoreOptions};
 use cron_backup_recovery::scheduler::{self, Status};
 use cron_backup_recovery::drill::{self, DrillOptions};
 use cron_backup_recovery::boot::{self, BootOptions};
-use cron_backup_recovery::guest;
+use cron_backup_recovery::{fleet, guest};
 use cron_backup_recovery::readiness::{self, Level};
 use cron_backup_recovery::vsphere::{Login, Place};
 use cron_backup_recovery::{copy, kit, maintenance, open_repo, storage};
@@ -61,6 +61,18 @@ struct SnapshotArgs {
     /// With `latest`: only backups of this computer, if several share the repository
     #[arg(long)]
     host: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum ComputersCommand {
+    /// Make a link with which other computers can join
+    Add {
+        /// So many computers can use the link
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+    },
+    /// Forget one. It cannot report any more
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -322,6 +334,21 @@ enum Command {
     /// People who may sign in to the dashboard, each with a role
     #[command(subcommand)]
     User(UserCommand),
+    /// Other computers whose backups are shown on this one: list them, or let one join
+    Computers {
+        #[command(subcommand)]
+        what: Option<ComputersCommand>,
+    },
+    /// Show the backups of this computer on a central one too. Make the link there
+    Join {
+        /// From `cbr computers add` or "Add computers" in the dashboard. In quotes
+        link: String,
+        /// Only show them: the central computer cannot start backups here
+        #[arg(long)]
+        watch_only: bool,
+    },
+    /// Stop reporting to the central computer
+    Leave,
     /// Show who signed in to the dashboard and what they changed, newest first
     Audit {
         /// Number of lines
@@ -1247,6 +1274,63 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             println!("{} changes between {} and {}", lines.len(), a.short_id(), b.short_id());
         }
 
+        Command::Computers { what: None } => {
+            if let Some(c) = fleet::central(&config)? {
+                println!("this computer reports to {} as {}\n", c.address, c.name);
+            }
+            let all = fleet::list(&config)?;
+            if all.is_empty() {
+                println!("no other computers yet; make a link for them with `cbr computers add`");
+                return Ok(0);
+            }
+            println!("{:<24} {:<9} {:<20} {:>5}  SYSTEM", "NAME", "STATE", "LAST CONTACT", "JOBS");
+            for c in &all {
+                let r = c.report.clone().unwrap_or_default();
+                println!("{:<24} {:<9} {:<20} {:>5}  {}", c.name, c.state, local(c.seen), r.jobs.len(), r.system);
+                for j in r.jobs.iter().filter(|j| j.status == Some(Status::Failed) || j.missed) {
+                    println!("    {}: {}", j.name, if j.status == Some(Status::Failed) { j.message.as_deref().unwrap_or("failed") } else { "missed a scheduled run" });
+                }
+            }
+            return Ok(i32::from(all.iter().any(|c| ["silent", "failed"].contains(&c.state))));
+        }
+
+        Command::Computers { what: Some(ComputersCommand::Add { count }) } => {
+            let Some((address, print)) = fleet::door(&config)? else {
+                bail!("other computers cannot reach this one yet. First run: cbr https --on");
+            };
+            let code = fleet::new_link(&config, count, &whoami(), false)?;
+            audit::note(&config, audit::Entry::new(&whoami(), "command line", "make a link for other computers", &format!("for {count}"), true));
+            println!("Run this on the other computer, as root or in a terminal opened as administrator:\n");
+            println!("   cbr join \"{}\"\n", fleet::link(&address, &code, print.as_deref()));
+            println!("It works for {count} computer(s) within 7 days. Keep it secret until then.");
+        }
+
+        Command::Computers { what: Some(ComputersCommand::Remove { name }) } => {
+            let name = fleet::remove(&config, &name)?;
+            audit::note(&config, audit::Entry::new(&whoami(), "command line", "remove a computer", &name, true));
+            println!("{name} is not in the list any more. Its backups go on as before.");
+        }
+
+        Command::Join { link, watch_only } => {
+            let central = fleet::join(&config, &link, !watch_only).await?;
+            audit::note(&config, audit::Entry::new(&whoami(), "command line", "join a central computer", &central.address, true));
+            let report = fleet::report(&config, &scheduler::read_history(&config, usize::MAX)?, &Default::default());
+            fleet::tell(&central, report).await?;
+            println!("{} now shows the backups of this computer, as {}.", central.address, central.name);
+            println!("cbr reports every minute while its service runs. To stop: cbr leave");
+        }
+
+        Command::Leave => {
+            let central = fleet::central(&config)?;
+            if !fleet::leave(&config)? {
+                println!("this computer does not report to another one");
+                return Ok(0);
+            }
+            let address = central.map(|c| c.address).unwrap_or_default();
+            audit::note(&config, audit::Entry::new(&whoami(), "command line", "leave the central computer", &address, true));
+            println!("This computer does not report any more. Remove it from the list at {address} too, or it is shown as silent there.");
+        }
+
         Command::User(what) => {
             let (action, target) = match what {
                 UserCommand::List => {
@@ -1640,4 +1724,12 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_options_do_not_clash() {
+        <super::Cli as clap::CommandFactory>::command().debug_assert();
+    }
 }

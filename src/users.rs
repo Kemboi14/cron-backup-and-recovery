@@ -97,7 +97,7 @@ pub fn load(config: &Config) -> Result<Users> {
 }
 
 /// Empty if there is no such file.
-fn read<T: Default + serde::de::DeserializeOwned>(file: &Path) -> Result<T> {
+pub(crate) fn read<T: Default + serde::de::DeserializeOwned>(file: &Path) -> Result<T> {
     match std::fs::read(file) {
         Ok(data) => serde_json::from_slice(&data).with_context(|| format!("{} is damaged", file.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
@@ -123,7 +123,7 @@ fn lock(config: &Config) -> Result<File> {
 }
 
 /// Write a private file so that there is always either the old or the new one.
-fn replace(file: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn replace(file: &Path, data: &[u8]) -> Result<()> {
     let new = file.with_extension("json.new");
     let _ = std::fs::remove_file(&new);
     crate::setup::private_file(&new, data)?;
@@ -419,7 +419,7 @@ pub fn confirm(config: &Config, name: &str, password: &str) -> Result<()> {
 const STEP: u64 = 30;
 const LETTERS: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
-fn base32(data: &[u8]) -> String {
+pub(crate) fn base32(data: &[u8]) -> String {
     let mut out = String::new();
     for block in data.chunks(5) {
         let mut five = [0u8; 8];
@@ -674,7 +674,7 @@ impl Sessions {
         Sessions { file, all: Mutex::new(all) }
     }
 
-    fn key(token: &str) -> String {
+    pub(crate) fn key(token: &str) -> String {
         blake3::hash(token.as_bytes()).to_hex().to_string()
     }
 

@@ -60,11 +60,11 @@ fn details(run: &JobRun) -> String {
     t
 }
 
-/// What to post. Chat services want their own format; everything else gets the whole result.
-fn payload(url: &str, run: &JobRun) -> Value {
+/// What to post. Chat services want their own format; everything else gets `whole`.
+fn payload(url: &str, title: &str, details: &str, whole: Value) -> Value {
     let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_lowercase)).unwrap_or_default();
     let is = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
-    let text = || format!("{}\n{}", title(run), details(run)).chars().take(CHAT_LIMIT).collect::<String>();
+    let text = || format!("{title}\n{details}").chars().take(CHAT_LIMIT).collect::<String>();
     if is("slack.com") || is("chat.googleapis.com") {
         json!({ "text": text() })
     } else if is("discord.com") || is("discordapp.com") {
@@ -76,7 +76,22 @@ fn payload(url: &str, run: &JobRun) -> Value {
             "content": { "type": "AdaptiveCard", "version": "1.4", "body": [{ "type": "TextBlock", "wrap": true, "text": text() }] }
         }]})
     } else {
-        json!(run)
+        whole
+    }
+}
+
+/// Say something that is not about a run of this computer, in every way that is configured.
+pub async fn tell(config: &Config, title: &str, text: &str) {
+    if let Some(url) = &config.general.webhook_url {
+        let whole = json!({ "event": "computers", "hostname": crate::repo::hostname(), "title": title, "text": text });
+        if let Err(e) = post(url, title, text, whole).await {
+            warn!("webhook notification failed: {e:#}");
+        }
+    }
+    if let Some(mail) = &config.email {
+        if let Err(e) = send(mail, title, text.into()).await {
+            warn!("e-mail notification failed: {e:#}");
+        }
     }
 }
 
@@ -99,9 +114,13 @@ pub async fn finished(config: &Config, run: &JobRun) {
 }
 
 pub async fn webhook(url: &str, run: &JobRun) -> Result<()> {
+    post(url, &title(run), &details(run), json!(run)).await
+}
+
+async fn post(url: &str, title: &str, details: &str, whole: Value) -> Result<()> {
     let url = expand_env(url)?;
     let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
-    let body = payload(&url, run);
+    let body = payload(&url, title, details, whole);
     let mut attempt = 1;
     loop {
         let res = client.post(&url).json(&body).send().await.and_then(|r| r.error_for_status());
@@ -197,6 +216,7 @@ mod tests {
         let mut run = JobRun::new(&Config::default(), "docs");
         run.status = Status::Failed;
         run.messages.push("disk full".into());
+        let payload = |url: &str, run: &JobRun| payload(url, &title(run), &details(run), json!(run));
         let slack = payload("https://hooks.slack.com/services/x", &run);
         assert!(slack["text"].as_str().unwrap().contains("Backup of docs failed"), "{slack}");
         assert!(payload("https://discord.com/api/webhooks/1/x", &run)["content"].as_str().unwrap().contains("disk full"));

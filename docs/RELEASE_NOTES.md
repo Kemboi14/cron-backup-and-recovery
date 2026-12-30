@@ -1,9 +1,27 @@
-**cbr 0.15 makes signing up as simple as opening a link.** Send someone an invitation: they choose a
-name and a password, and they are in.
+**cbr 0.16 shows the backups of all your computers on one page.** See what failed, start a backup from
+there, and be told when a computer goes silent.
 
 cbr backs up files, databases, disks and virtual machines on Linux and Windows. Backups are encrypted,
 nothing is stored twice, and they go to local disks, servers or cloud storage. You manage it in its own
 app or in the browser.
+
+## New in 0.16
+
+* **All computers on one page.** Choose one computer as the central one and add the others with one
+  command, `cbr join`. The ones with problems come first, and you can start their backups from there.
+* **Told when something is wrong elsewhere.** The central computer sends a mail or chat message when a
+  backup fails on another computer, or when one has not reported for 2 hours.
+* **Failed backups are tried again.** A scheduled backup that fails can run again by itself after
+  10 minutes, and you are told only if the last try fails too. New jobs made in the dashboard try twice
+  more; for others, set it in the job or with `retries = 2`.
+
+To add computers, run `cbr https --on` on the central one, restart cbr, and choose *Setup → Other
+computers → Add computers*. The others connect to it, so they need no open port. The central computer
+cannot read, restore or change anything on them. With `cbr join --watch-only` it cannot start backups
+either. All of them need cbr 0.16.
+
+**Before you update:** nothing changes by itself. Settings, people, passwords and backups stay as they
+are, and no computer reports to another until you add it.
 
 ## New in 0.15
 
@@ -29,10 +47,9 @@ the link only opens on the computer that runs cbr.
 * **Your devices.** Your account page shows where you are signed in and when each device was last used.
   Sign out one of them, or all others at once.
 
-### Before you update
+### If you come from 0.13 or earlier
 
-Your settings, people, passwords and backups stay as they are. If you come from 0.13 or earlier,
-everyone signs in once more, and two things from 0.14 are on by default. To switch them off, change
+Everyone signs in once more, and two things from 0.14 are on by default. To switch them off, change
 these in the `[web]` section of `cbr.toml`:
 
 ```toml
@@ -62,8 +79,10 @@ anyway*. To check your download first, compare it with `SHA256SUMS`.
   and Windows, and starting a small Linux from its backup.
 * **Only against simulators or stand-in programs:** VMware, Hyper-V, Proxmox and SAP HANA. Restore one
   machine as a test before you depend on it.
+* **All computers on one page:** joining, reports, alerts and starting backups, with two computers. Not
+  yet tried with hundreds.
 * **Not included:** changed block tracking, tape, continuous replication, single mailboxes or objects
-  from Exchange, Active Directory and Microsoft 365, and one dashboard for many computers.
+  from Exchange, Active Directory and Microsoft 365, and changing the settings of many computers at once.
 
 <details>
 <summary>Earlier versions</summary>

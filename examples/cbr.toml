@@ -21,6 +21,11 @@ listen = "127.0.0.1:8484"
 # stay_signed_in_days = 30          # how long "Keep me signed in" lasts; 0 = do not offer it
 # sign_up = false                   # no "Create an account" on the sign-in page (needs approval anyway)
 
+# Alerts about other computers that report to this one; see `cbr computers`.
+# [computers]
+# silent_hours = 2                  # tell when one has not reported for so long; 0 = never
+# failures = true                   # tell when a backup fails there
+
 # [email]
 # server = "smtp.example.com"
 # username = "backup@example.com"
@@ -127,6 +132,8 @@ tags = ["daily"]
 copy_to = ["s3"]                    # 3-2-1: replicate to offsite storage
 prune = true                        # reclaim space after retention
 catch_up = true                     # run at startup if the last run was missed
+retries = 2                         # try a scheduled run again if it fails
+retry_wait_minutes = 10             # wait before each of these tries
 drill_schedule = "0 14 1 * *"       # monthly: really restore the newest backup, check it, delete it
 drill_repository = "s3"             # from the offsite copy (downloads all of it)
 [jobs.home.retention]

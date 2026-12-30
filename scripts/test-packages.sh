@@ -79,6 +79,20 @@ cbr -c "$work/cbr.toml" restore -r r latest -t "$work/out"
 sum() { sha256sum <"$1"; }
 [ "$(sum "$work/data/file")" = "$(sum "$(find "$work/out" -type f -name file)")" ]
 
+# Versions before 0.16 cannot do this.
+if cbr computers --help >/dev/null 2>&1; then
+  echo "== report to a central computer"
+  cbr -c /etc/cbr/cbr.toml https --on
+  start
+  link=$(cbr -c /etc/cbr/cbr.toml computers add | sed -n 's/.*cbr join "\(.*\)".*/\1/p')
+  cbr -c "$work/cbr.toml" join "$link"
+  if cbr -c "$work/cbr.toml" join "$link"; then echo "FAILED: the link worked twice"; exit 1; fi
+  cbr -c /etc/cbr/cbr.toml computers | tee "$work/list"
+  grep -q "$(uname -n)" "$work/list"
+  kill $daemon
+  wait $daemon || true
+fi
+
 echo "== uninstall"
 "${remove[@]}"
 [ ! -e /usr/bin/cbr ] && [ ! -e /usr/bin/cbr-desktop ]

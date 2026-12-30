@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="style.css">
 <script src="setup.js" defer></script>
 <script src="people.js" defer></script>
+<script src="computers.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -24,6 +25,7 @@
       <a href="#activity">Activity</a>
       <a href="#restore">Restore</a>
       <a href="#emergency">Emergency</a>
+      <a href="#computers" hidden>All computers</a>
       <a href="#setup">Setup</a>
     </nav>
     <div class="tools">
@@ -100,6 +102,15 @@
     <div id="ready-list" class="jobs"></div>
     <div id="drills"></div>
     <div id="lost"></div>
+  </section>
+
+  <section id="view-computers" aria-label="All computers" hidden>
+    <div id="computers-head" class="health"></div>
+    <div class="list-head">
+      <h2>All computers</h2>
+      <input type="search" id="computer-search" placeholder="Find a computer or job" aria-label="Find a computer or job" hidden>
+    </div>
+    <div id="computers-list" class="jobs"></div>
   </section>
 
   <section id="view-account" aria-label="Account" hidden>

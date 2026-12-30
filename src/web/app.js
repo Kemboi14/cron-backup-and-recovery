@@ -504,6 +504,7 @@ function settingsList(j) {
     s.tags.length && ["Tags", [s.tags.join(", ")]],
     (s.pre_command || s.post_command) && ["Commands", [[s.pre_command && "One before", s.post_command && (s.pre_command ? "one after" : "One after")].filter(Boolean).join(" and ") + " the backup"]],
     ["If a run is missed", [s.catch_up ? "It runs when cbr starts again" : "It waits for the next scheduled time"]],
+    s.retries > 0 && ["If a run fails", [`cbr tries again ${s.retries === 1 ? "once" : `up to ${s.retries} times`}, after ${plural(s.retry_wait_minutes, "minute")}`]],
     ["Restore drills", [j.drill.next ? `Next ${relative(j.drill.next)}` : "Not scheduled"]],
     s.boot_test && ["Boot test", ["Starts virtual machines from the backup in each restore drill"]],
     s.replicas.length && ["Standby copies", [s.replicas.join(", ")]],
@@ -935,7 +936,7 @@ async function copy(value, element, done = "Command copied") {
 
 // ---- page ----------------------------------------------------------------
 
-const VIEWS = ["jobs", "job", "activity", "restore", "emergency", "setup", "account"];
+const VIEWS = ["jobs", "job", "activity", "restore", "emergency", "computers", "setup", "account"];
 let view = null;
 
 function route() {
@@ -963,7 +964,7 @@ function route() {
     next = "setup";
     if (view === "setup" && overview) {
       scrollTo(0, 0);
-      return void loadPeople().then(renderSetup);
+      return void Promise.all([loadPeople(), loadComputers()]).then(renderSetup);
     }
     setupKey = null;
   }
@@ -984,7 +985,8 @@ function enterView() {
   if (view === "job") loadJob().catch(showOffline);
   if (view === "activity") loadRuns().catch(showOffline);
   if (view === "restore") loadSnaps();
-  if (view === "setup") Promise.all([loadAlertsText(), loadPeople()]).then(renderSetup);
+  if (view === "setup") Promise.all([loadAlertsText(), loadPeople(), loadComputers()]).then(renderSetup);
+  if (view === "computers") loadComputers().then(renderComputers);
   if (view === "account") { delete $("account").dataset.open; renderAccount(); }
 }
 
@@ -1036,6 +1038,9 @@ async function refresh() {
     $("me").textContent = data.me.name;
     document.querySelector('nav a[href="#setup"]').hidden = data.me.person && data.me.role !== "admin";
     document.querySelector('nav a[href="#setup"]').textContent = data.manage && data.requests ? `Setup (${data.requests})` : "Setup";
+    const others = document.querySelector('nav a[href="#computers"]');
+    others.hidden = !data.computers?.count;
+    others.textContent = data.computers?.bad ? `All computers (${data.computers.bad})` : "All computers";
     renderHealth(data.jobs, data.repositories);
     renderJobs(data.jobs);
     renderRepos(data.repositories);
@@ -1044,6 +1049,7 @@ async function refresh() {
     renderRestores(data.restores);
     if (first) enterView();
     else if (view === "setup") renderSetup();
+    else if (view === "computers") { await loadComputers(); renderComputers(); }
     else if (view === "activity") await loadRuns();
     else if (view === "job") await loadJob();
     if (data.jobs.some((j) => j.running_since || j.drill.running_since) || data.restores.some((r) => r.running_since) || data.repositories.some((r) => r.checking_since)) delay = 1500;
@@ -1080,6 +1086,7 @@ $("r-repo").addEventListener("change", loadSnaps);
 $("r-job").addEventListener("change", () => { restore.jobChosen = true; restore.snap = null; renderSnaps(); openFirst(); });
 
 $("job-search").addEventListener("input", () => overview && renderJobs(overview.jobs));
+$("computer-search").addEventListener("input", () => overview && renderComputers());
 
 function showTip(target) {
   const el = target?.closest?.("[data-tip]");

@@ -195,7 +195,7 @@ async function renderSetup() {
   const key = JSON.stringify([kind, name]);
   if (!kind) {
     setupKey = key;
-    return render(box, key + JSON.stringify([overview.repositories, overview.jobs.map((j) => [j.name, j.schedule, j.repository, j.copy_to, j.sources]), alertsText, people, waiting, invites, Math.floor(Date.now() / 60000)]), setupHome);
+    return render(box, key + JSON.stringify([overview.repositories, overview.jobs.map((j) => [j.name, j.schedule, j.repository, j.copy_to, j.sources]), alertsText, people, waiting, invites, computers, computerLinks, Math.floor(Date.now() / 60000)]), setupHome);
   }
   if (setupKey === key) return;
   setupKey = key;
@@ -206,7 +206,7 @@ async function renderSetup() {
     providers ??= await api("setup/providers");
     page = kind === "storage" ? (name ? storageForm(name) : storageKinds())
       : kind === "job" ? await jobForm(name)
-        : kind === "alerts" ? await alertForm() : kind === "person" ? personForm(name) : kind === "request" ? requestForm(name) : kind === "invite" ? inviteForm() : kind === "log" ? await auditPage() : [empty("Page not found", "Go back to Setup.")];
+        : kind === "alerts" ? await alertForm() : kind === "person" ? personForm(name) : kind === "request" ? requestForm(name) : kind === "invite" ? inviteForm() : kind === "computers" ? computersForm() : kind === "log" ? await auditPage() : [empty("Page not found", "Go back to Setup.")];
   } catch (e) {
     page = [h("p", { className: "notice bad" }, e.message)];
   }
@@ -248,6 +248,8 @@ function setupHome() {
     h("div", { className: "panel set-list" }, row("E-mail and chat", alertsText, link("#setup/alerts", "Change", "alerts"))),
     head("People", "#setup/invite", "Invite someone"),
     h("div", { className: "panel set-list" }, peopleRows(row, link), row("Audit log", "Who signed in and what was changed", link("#setup/log", "Open", "audit log"))),
+    head("Other computers", "#setup/computers", "Add computers"),
+    h("div", { className: "panel set-list" }, computers.length || computerLinks.length ? computerRows(row) : empty("Only this computer so far", "Let others report here, and see the backups of all of them on one page.")),
   ];
 }
 
@@ -421,7 +423,7 @@ async function jobForm(existing) {
   if (!repos.length) return [empty("Add storage first", "A job needs a place for its backups.")];
   const job = existing ? await api("setup/jobs/" + part(existing)) : {
     repository: repos[0], copy_to: [], sources: [], databases: [], guests: [], exclude: [], schedule: "0 2 * * *", drill_schedule: "0 14 1 * *",
-    boot_test: { on: false }, retention: { keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, catch_up: true, others: 0 };
+    boot_test: { on: false }, retention: { keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, catch_up: true, retries: 2, others: 0 };
   const name = text(existing || "", { placeholder: "documents", autofocus: !existing });
 
   const folders = h("div", { className: "stack" });
@@ -461,6 +463,7 @@ async function jobForm(existing) {
   const boot = tick("Also start the virtual machines", !!job.boot_test?.on, "With QEMU on this computer, cut off from every network. The backup is not changed.", () => { bootMore.hidden = !boot.box.checked; });
   bootMore.hidden = !job.boot_test?.on;
   const catchUp = tick("Catch up after downtime", job.catch_up, "If the computer was off at the time of a backup, it runs as soon as cbr starts.");
+  const retries = h("input", { type: "number", min: 0, max: 99, value: job.retries });
   const keep = Object.fromEntries([["keep_last", "Newest"], ["keep_daily", "Daily"], ["keep_weekly", "Weekly"], ["keep_monthly", "Monthly"], ["keep_yearly", "Yearly"]]
     .map(([k, label]) => [k, [label, h("input", { type: "number", min: 0, max: 9999, value: job.retention[k] ?? 0 })]]));
 
@@ -470,11 +473,12 @@ async function jobForm(existing) {
       return [k, Number(el.value || 0)];
     }));
     if (job.retention.keep_hourly) retention.keep_hourly = job.retention.keep_hourly;
+    if (!/^\d+$/.test(retries.value || "0")) throw new Error("How often to try again must be a number.");
     const out = {
       repository: main.value, copy_to: [...picked].filter((r) => r !== main.value && repos.includes(r)),
       sources: [...folders.children].map((r) => r.box.value.trim()).filter(Boolean),
       databases: [...databases.children].map((r) => r.value()), guests: [...guests.children].map((r) => r.value()), exclude: exclude.value.split("\n").map((s) => s.trim()).filter(Boolean),
-      schedule: schedule.value(), drill_schedule: drill.value(), retention, catch_up: catchUp.box.checked };
+      schedule: schedule.value(), drill_schedule: drill.value(), retention, catch_up: catchUp.box.checked, retries: Number(retries.value || 0) };
     if (job.boot_test) {
       const port = bootPort.value.trim();
       if (boot.box.checked && port && !(/^\d+$/.test(port) && port > 0 && port < 65536)) throw new Error("The port that must answer is a number from 1 to 65535.");
@@ -505,7 +509,8 @@ async function jobForm(existing) {
     group("Where to", null, field("Main storage", main), repos.length > 1 ? h("fieldset", {}, h("legend", {}, "Also copy to"), copies)
       : h("p", { className: "help" }, "Add a second storage to keep a copy somewhere else. One of them should be away from this computer.")),
     group("When", null, schedule, drill, h("p", { className: "help" }, "The test restores the newest backup to a scratch folder, checks every file, and deletes it again."),
-      job.boot_test ? [boot, bootMore] : h("p", { className: "help" }, "This job starts some of its machines as a test. Change that in the config file."), catchUp),
+      job.boot_test ? [boot, bootMore] : h("p", { className: "help" }, "This job starts some of its machines as a test. Change that in the config file."), catchUp,
+      field("If a backup fails, try again this many times", retries, "cbr waits 10 minutes before each try, and tells you only if the last one fails too.")),
     group("How long to keep", "Old backups are removed when none of these rules keeps them. All at 0 keeps everything.",
       h("div", { className: "numbers" }, Object.values(keep).map(([label, input]) => field(label, input)))),
   ].filter(Boolean), [mainButton(existing ? "Save changes" : "Save and back up now"), !existing && h("button", { type: "button", onclick: () => save(el, false) }, "Save only"), cancel(existing ? "#job/" + part(existing) : "#setup")].filter(Boolean),

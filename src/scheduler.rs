@@ -147,6 +147,30 @@ pub struct JobRun {
     pub pruned_chunks: usize,
     pub copied: Vec<String>,
     pub messages: Vec<String>,
+    /// It failed, and the daemon tries again soon. Until then nobody is told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+}
+
+/// Whether and when a scheduled run that failed is tried again.
+#[derive(Clone)]
+pub struct Again {
+    schedule: Schedule,
+    wait: chrono::Duration,
+    /// Tries left after this one.
+    left: u32,
+}
+
+impl Again {
+    fn new(job: &JobConfig, schedule: &Schedule) -> Again {
+        let wait = chrono::Duration::minutes(job.retry_wait_minutes.unwrap_or(10).into());
+        Again { schedule: schedule.clone(), wait, left: job.retries }
+    }
+
+    /// Not if the next scheduled run comes first anyway.
+    fn worth_it(&self, now: DateTime<Local>) -> bool {
+        self.left > 0 && self.schedule.after(&now).next().is_none_or(|next| next > now + self.wait)
+    }
 }
 
 impl JobRun {
@@ -309,6 +333,7 @@ impl JobRun {
             pruned_chunks: 0,
             copied: Vec::new(),
             messages: Vec::new(),
+            again: false,
         }
     }
 }
@@ -321,6 +346,11 @@ fn job_of(name: &str) -> &str {
 /// Run a job end to end. Failures are part of the result; `None` means that another
 /// process is already running this job.
 pub async fn run_job(config: &Config, name: &str, progress: &JobProgress) -> Option<JobRun> {
+    try_job(config, name, progress, None).await
+}
+
+/// Like `run_job`. After a failure that `again` allows to repeat, `JobRun::again` is set.
+async fn try_job(config: &Config, name: &str, progress: &JobProgress, again: Option<&Again>) -> Option<JobRun> {
     let mut run = JobRun::new(config, name);
     if name.starts_with(CHECK_PREFIX) {
         return run_check(config, run, progress).await;
@@ -362,6 +392,10 @@ pub async fn run_job(config: &Config, name: &str, progress: &JobProgress) -> Opt
         if let Err(e) = run_hook(cmd, &envs, hook_timeout).await {
             run.warn(format!("post_command failed: {e:#}"));
         }
+    }
+    if let Some(a) = again.filter(|a| run.status == Status::Failed && a.worth_it(Local::now())) {
+        run.again = true;
+        run.messages.push(format!("cbr tries again in {} min. Tries left: {}", a.wait.num_minutes(), a.left));
     }
     run.finished = Utc::now();
     finish_run(config, &run).await;
@@ -418,7 +452,9 @@ pub(crate) async fn finish_run(config: &Config, run: &JobRun) {
     if let Err(e) = record_history(config, run) {
         warn!("could not write job history: {e:#}");
     }
-    crate::notify::finished(config, run).await;
+    if !run.again {
+        crate::notify::finished(config, run).await;
+    }
 }
 
 async fn run_steps(
@@ -694,6 +730,39 @@ impl JobRunner {
         self.run_with(name, |progress| async move { run_job(&config, &job, &progress).await }).await
     }
 
+    /// Run a job because of its schedule: if it fails, try again as often as its settings say.
+    async fn run_scheduled(&self, name: &str, schedule: &Schedule, mut stop: watch::Receiver<bool>) -> Option<JobRun> {
+        let config = self.config();
+        let mut again = config.jobs.get(name).map(|job| Again::new(job, schedule));
+        loop {
+            let (settings, job, a) = (self.config(), name.to_string(), again.clone());
+            let run = self.run_with(name, |progress| async move { try_job(&settings, &job, &progress, a.as_ref()).await }).await?;
+            let Some(a) = again.as_mut().filter(|_| run.again) else { return Some(run) };
+            info!("job '{name}': failed; trying again in {} min", a.wait.num_minutes());
+            let until = Local::now() + a.wait;
+            // In short steps: see `at_every`.
+            while Local::now() < until && !*stop.borrow() {
+                let left = (until - Local::now()).to_std().unwrap_or_default().min(Duration::from_secs(30));
+                tokio::select! {
+                    _ = tokio::time::sleep(left) => {}
+                    _ = stop.changed() => {}
+                }
+            }
+            // Someone may have started it by hand meanwhile.
+            let newer = read_history(&self.config(), 1000).unwrap_or_default().iter().rev().any(|r| r.job == name && r.started > run.started);
+            if newer {
+                return Some(run);
+            }
+            if *stop.borrow() {
+                // cbr ends or has new settings: this failure is the last word for now.
+                let last = JobRun { again: false, ..run };
+                crate::notify::finished(&self.config(), &last).await;
+                return Some(last);
+            }
+            a.left -= 1;
+        }
+    }
+
     /// Run `work` as a job called `name`, visible in the dashboard.
     pub async fn run_with<F>(&self, name: &str, work: impl FnOnce(Arc<JobProgress>) -> F) -> Option<JobRun>
     where
@@ -845,11 +914,11 @@ fn start_schedules(runner: &Arc<JobRunner>, stop: &watch::Receiver<bool>, catch_
         handles.push(tokio::spawn(async move {
             if overdue {
                 info!("job '{name}': a scheduled run was missed; catching up");
-                runner.run(&name).await;
+                runner.run_scheduled(&name, &schedule, stop.clone()).await;
             }
-            at_every(&name, &schedule, stop, || async {
+            at_every(&name, &schedule, stop.clone(), || async {
                 info!("job '{name}': starting");
-                if let Some(run) = runner.run(&name).await {
+                if let Some(run) = runner.run_scheduled(&name, &schedule, stop.clone()).await {
                     let took = (run.finished - run.started).num_milliseconds() as f64 / 1000.0;
                     info!("job '{name}': finished with status {} in {took:.1}s", run.status);
                 }
@@ -936,6 +1005,7 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
         }
     }
     drill::remove_leftovers(&config);
+    handles.push(tokio::spawn(crate::fleet::run(runner.clone(), stop_rx.clone())));
 
     let stop = shutdown_signal();
     tokio::pin!(stop);
@@ -985,6 +1055,35 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
 mod tests {
     use super::*;
     use chrono::{Datelike, TimeZone, Timelike, Weekday};
+
+    #[test]
+    fn tries_again_only_before_the_next_run() {
+        let now = Local.with_ymd_and_hms(2026, 6, 6, 12, 0, 30).unwrap();
+        let worth = |expr: &str, retries, wait| {
+            let job = JobConfig { retries, retry_wait_minutes: wait, ..Default::default() };
+            Again::new(&job, &parse_schedule(expr).unwrap()).worth_it(now)
+        };
+        assert!(worth("0 2 * * *", 1, None));
+        assert!(!worth("0 2 * * *", 0, None));
+        assert!(!worth("*/5 * * * *", 3, None), "the next run is sooner");
+        assert!(worth("*/5 * * * *", 3, Some(2)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_run_is_tried_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.general.state_dir = tmp.path().join("state");
+        // Fails each time: there is no such repository.
+        config.jobs.insert("j".into(), JobConfig { repository: "gone".into(), retries: 2, retry_wait_minutes: Some(0), ..Default::default() });
+        let runner = JobRunner::new(Arc::new(config));
+        let (_end, stop) = watch::channel(false);
+        let last = runner.run_scheduled("j", &parse_schedule("0 2 1 1 *").unwrap(), stop).await.unwrap();
+        assert!(!last.again);
+        let runs = read_history(&runner.config(), 10).unwrap();
+        assert_eq!(runs.iter().map(|r| r.again).collect::<Vec<_>>(), [true, true, false]);
+        assert!(runs[0].messages.iter().any(|m| m.contains("tries again")), "{:?}", runs[0].messages);
+    }
 
     #[test]
     fn five_field_weekdays_follow_standard_cron() {

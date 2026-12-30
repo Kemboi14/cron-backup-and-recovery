@@ -15,6 +15,7 @@ SFTP, WebDAV, FTP and more. A built-in cron scheduler runs jobs on their own.
 |---|---|
 | **Web dashboard** | `cbr daemon` serves a browser console: overall health, live progress, run history, a file browser for every snapshot and a "Run now" button. After `cbr setup` it also adds storage, jobs and alerts, restores into a new folder and downloads single files. Light and dark, desktop and phone. |
 | **People and roles** | Viewers, operators, restorers and administrators, each with their own password and, if wanted, two-step sign-in. An audit log shows who did what. |
+| **Many computers, one page** | Any number of computers report to a central one: see all their backups on one page, start them from there, and be told when one fails or a computer goes silent. |
 | **Forever-incremental** | After the first full backup, only changed data is read and uploaded. Files with an unchanged size, mtime and ctime are not even re-read. |
 | **Global deduplication** | Content-defined chunking (FastCDC, ~1 MiB chunks) dedups across files, snapshots, jobs and machines that share a repository. Chunking, hashing and encryption run on all CPU cores (up to 8). |
 | **Compression** | LZ4, used only when it actually shrinks a chunk. |
@@ -152,6 +153,10 @@ restored.** Use `cbr init --no-encryption` for an unencrypted repository.
 A run that was due while the daemon was off is skipped, and the dashboard says so. Set
 `catch_up = true` on a job to run it as soon as the daemon starts instead.
 
+With `retries = 2` a scheduled run that fails is tried again up to twice, 10 minutes apart. Nobody is
+told until the last try has failed too. `cbr` does not try again if the next scheduled run comes first,
+or after a run started by hand. `pre_command` and `post_command` run each time.
+
 ### Job options
 
 | Option | |
@@ -159,6 +164,7 @@ A run that was due while the daemon was off is skipped, and the dashboard says s
 | `pre_command`, `post_command` | Shell commands around the job. A failing `pre_command` aborts it. |
 | `hook_timeout_secs` | Stop a command that runs longer than this (default: no limit) |
 | `catch_up` | Make up for a missed run when the daemon starts |
+| `retries`, `retry_wait_minutes` | Try a failed scheduled run again so often (default: 0), after so many minutes (default: 10) |
 | `drill_schedule` | When the daemon tests a restore of the newest backup (cron expression, e.g. `"@monthly"`) |
 | `drill_repository` | Test the restore from this copy instead of `repository` |
 | `drill_include` | Restore only these paths in a drill, for jobs too big for a full one |
@@ -646,8 +652,39 @@ asks once; from then on it accepts only that certificate, and says so if another
 * A TLS reverse proxy or an SSH tunnel (`ssh -L 8484:127.0.0.1:8484 server`) also works. A proxy
   needs a `token`, because the `Host` header is then no longer local.
 
+#### All computers on one page
+
+One computer can show the backups of all others. On that central computer, switch on the encrypted
+address as above. Then choose Setup → Other computers → *Add computers*, or run:
+
+```sh
+cbr computers add                 # --count 20 for a link that 20 computers can use
+```
+
+Run the command that it prints on each of the others:
+
+```sh
+sudo cbr join "https://NAME:8485/#join=..."
+```
+
+* *All computers* lists the ones with problems first. Under each you see its jobs and can start them,
+  as an operator or administrator. `cbr computers` prints the list, and exits with 1 if one of them
+  failed or is silent.
+* The computers connect to the central one, about every minute and whenever a job starts or ends. They
+  need no open port. What they send: names and results of jobs, sizes, times, the first line of an
+  error, and open problems from *Emergency*. Not the names of files, and no passwords.
+* The central computer cannot change, restore or read anything on the others. It can only start jobs
+  that exist there; `cbr join --watch-only` rules that out too.
+* The link has the fingerprint of the central computer's certificate, so nobody can pose as it. It works
+  for 7 days. With a certificate of your own, it is checked in the usual way instead.
+* You are told about a backup that fails there, and about a computer that has not reported for 2 hours,
+  through the [alerts](#alerts-and-reports) of the central computer. `[computers]` changes that:
+  `silent_hours = 24`, `0` for never, and `failures = false`.
+* `cbr leave` stops the reports. *Remove* on the central computer takes one off the list for good.
+
 | API | |
 |---|---|
+| `GET /api/computers` | Other computers, with their jobs and state |
 | `GET /api/overview` | Jobs (last run, next run, running), repositories, readiness |
 | `GET /api/history?limit=N` | Recent job runs, newest first |
 | `POST /api/jobs/{name}/run` | Start a job (needs `X-CBR: 1`) |
@@ -663,7 +700,8 @@ asks once; from then on it accepts only that certificate, and says so if another
 A useful alert is a job without a recent backup, whatever the reason:
 `time() - cbr_job_last_backup_timestamp_seconds > 2 * 86400`. Checks appear as
 `check:REPOSITORY`: `cbr_job_last_status{job=~"check:.*"} == 2` means a failed check, and
-`drill:JOB` a restore drill.
+`drill:JOB` a restore drill. `cbr_computer_last_seen_timestamp_seconds` and
+`cbr_computer_failures` are about other computers.
 
 ### People, roles and the audit log
 
@@ -715,6 +753,8 @@ cbr audit                              # who did what; --verify looks for change
 | `user add/invite/approve/decline/list/role/password/reset-two-step/remove` | People who may use the dashboard, and their roles |
 | `audit` | Who signed in to the dashboard and what they changed |
 | `https [--on [ADDRESS] \| --off]` | The dashboard for other computers, encrypted, and its fingerprint |
+| `computers [add [--count N] \| remove NAME]` | Other computers that report to this one |
+| `join LINK [--watch-only]`, `leave` | Report to a central computer, or stop that |
 | `init -r REPO [--no-encryption]` | Create a repository |
 | `run JOB... \| --all` | Run jobs now (hooks, backup, retention, copy, notify) |
 | `backup -r REPO PATH... [--job N] [-e GLOB]` | Ad-hoc backup |

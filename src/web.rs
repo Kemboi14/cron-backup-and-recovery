@@ -11,11 +11,11 @@ use crate::guest::{self, Saved, Volume};
 use crate::https::{Encrypted, Identity, Peer};
 use crate::setup::{self, AlertForm, GuestForm, JobForm, StorageForm};
 use crate::users::{self, Answer, Brake, Role, Sessions};
-use crate::{audit, notify, providers};
+use crate::{audit, fleet, notify, providers};
 use crate::repo::Repo;
 use crate::scheduler::{self, JobRun, JobRunner, Status, RESTORE_PREFIX};
 use anyhow::{bail, Context, Result};
-use axum::extract::{ConnectInfo, Extension, MatchedPath, Path, Query, RawPathParams, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, MatchedPath, Path, Query, RawPathParams, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -40,6 +40,7 @@ const STYLE_CSS: &str = include_str!("web/style.css");
 const APP_JS: &str = include_str!("web/app.js");
 const SETUP_JS: &str = include_str!("web/setup.js");
 const PEOPLE_JS: &str = include_str!("web/people.js");
+const COMPUTERS_JS: &str = include_str!("web/computers.js");
 
 /// Everything the page needs comes from this server; it can never be framed.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
@@ -186,6 +187,9 @@ fn pages(state: AppState) -> Router {
         .route("/api/invites/{id}", delete(uninvite))
         .route("/api/requests", get(waiting))
         .route("/api/requests/{name}", post(approve).delete(decline))
+        .route("/api/setup/computers", get(computer_links).post(add_computers))
+        .route("/api/setup/computers/{id}", delete(remove_computer))
+        .route("/api/setup/computers/links/{id}", delete(drop_computer_link))
         .route("/api/audit", get(audit_log))
         .route("/api/setup/providers", get(|| async { Json(providers::all()) }))
         .route("/api/setup/storage", post(add_storage))
@@ -203,10 +207,12 @@ fn pages(state: AppState) -> Router {
         .route("/api/jobs/{name}/run", post(run_now))
         .route("/api/jobs/{name}/drill", post(drill_now))
         .route("/api/repositories/{name}/check", post(check_now))
+        .route("/api/computers/{id}/jobs/{name}/run", post(run_there))
         .route_layer(may(Role::Operator));
     let protected = Router::new()
         .route("/api/overview", get(overview))
         .route("/api/history", get(history))
+        .route("/api/computers", get(computers))
         .route("/api/account", get(account))
         .route("/api/account/password", axum::routing::put(change_password))
         .route("/api/account/two-step", post(offer_two_step).put(enable_two_step).delete(disable_two_step))
@@ -225,9 +231,13 @@ fn pages(state: AppState) -> Router {
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
         .route("/setup.js", get(|| async { asset("text/javascript; charset=utf-8", SETUP_JS) }))
         .route("/people.js", get(|| async { asset("text/javascript; charset=utf-8", PEOPLE_JS) }))
+        .route("/computers.js", get(|| async { asset("text/javascript; charset=utf-8", COMPUTERS_JS) }))
         .route("/healthz", get(|| async { Json(json!({ "status": "ok" })) }))
         .route("/api/login", get(ways_in).post(sign_in))
         .route("/api/signup", post(sign_up))
+        // For computers, which bring the code of a link or their own key.
+        .route("/api/fleet/join", post(computer_joins))
+        .route("/api/fleet/report", post(computer_reports).layer(DefaultBodyLimit::max(fleet::MAX_REPORT)))
         .merge(protected)
         .layer(middleware::map_response(security_headers))
         .with_state(state)
@@ -383,6 +393,10 @@ async fn action(req: &mut Request) -> Option<(&'static str, String)> {
         ("DELETE", "users/{name}") => ("delete a user", name),
         ("POST", "invites") => ("invite someone", name),
         ("DELETE", "invites/{id}") => ("take an invitation back", name),
+        ("POST", "setup/computers") => ("make a link for other computers", name),
+        ("DELETE", "setup/computers/{id}") => ("remove a computer", name),
+        ("DELETE", "setup/computers/links/{id}") => ("take back a link for other computers", name),
+        (_, "computers/{id}/jobs/{name}/run") => ("start a backup on another computer", name),
         ("POST", "requests/{name}") => ("approve an account", name),
         ("DELETE", "requests/{name}") => ("decline an account", name),
         ("PUT", "account/password") => ("change the own password", name),
@@ -630,6 +644,96 @@ async fn approve(State(st): State<AppState>, Path(name): Path<String>, Json(form
 
 async fn decline(State(st): State<AppState>, Path(name): Path<String>) -> Response {
     answer(st.apart(move |c| users::decline(c, &name)).await)
+}
+
+// ---- other computers ------------------------------------------------------
+
+/// A computer joins with the code of a link.
+async fn computer_joins(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(form): Json<fleet::Joining>) -> Response {
+    if forged(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "missing X-CBR header");
+    }
+    let from = addr.ip().to_canonical().to_string();
+    match st.apart(move |c| fleet::admit(c, &form)).await {
+        Ok(Some((joined, by))) => {
+            st.audit(audit::Entry::new(joined.name(), &from, "join as a computer", &format!("with a link of {by}"), true)).await;
+            Json(joined).into_response()
+        }
+        Ok(None) => {
+            warn!("wrong or old link to join from {from}");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            error(StatusCode::UNAUTHORIZED, "this link was used already or has ended. Make a new one")
+        }
+        Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    }
+}
+
+async fn computer_reports(State(st): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if forged(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "missing X-CBR header");
+    }
+    let key = bearer(&headers).unwrap_or_default().to_string();
+    match st.apart(move |c| fleet::receive(c, &key, &body)).await {
+        Ok(Some(start)) => Json(json!({ "start": start })).into_response(),
+        Ok(None) => {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            error(StatusCode::UNAUTHORIZED, "this computer was removed from the list. Join again with a new link")
+        }
+        Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    }
+}
+
+async fn computers(State(st): State<AppState>) -> Response {
+    answer(st.apart(fleet::list).await)
+}
+
+async fn run_there(State(st): State<AppState>, Path((id, job)): Path<(String, String)>) -> Response {
+    let wanted = job.clone();
+    match st.apart(move |c| fleet::start(c, &id, &wanted)).await {
+        Ok(name) => {
+            let mut res = (StatusCode::ACCEPTED, Json(json!({ "started": true }))).into_response();
+            res.extensions_mut().insert(Detail(format!("{job} on {name}")));
+            res
+        }
+        Err(e) => error(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
+async fn computer_links(State(st): State<AppState>) -> Response {
+    let all = st.apart(fleet::links).await;
+    answer(all.map(|all| all.iter().map(|(key, l)| json!({ "id": Sessions::id(key), "by": l.by, "left": l.left, "until": l.until() })).collect::<Vec<_>>()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewLink {
+    count: u32,
+}
+
+async fn add_computers(State(st): State<AppState>, Extension(who): Extension<Who>, Json(form): Json<NewLink>) -> Response {
+    let made = st.apart(move |c| {
+        let (address, print) = fleet::door(c)?.unzip();
+        let code = fleet::new_link(c, form.count, &who.name, who.person)?;
+        Ok(json!({ "code": code, "address": address, "print": print }))
+    });
+    let mut res = answer(made.await);
+    res.extensions_mut().insert(Detail(format!("for {}", form.count)));
+    res
+}
+
+async fn drop_computer_link(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    answer(st.apart(move |c| fleet::drop_link(c, &id)).await)
+}
+
+async fn remove_computer(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    match st.apart(move |c| fleet::remove(c, &id)).await {
+        Ok(name) => {
+            let mut res = Json(json!({})).into_response();
+            res.extensions_mut().insert(Detail(name));
+            res
+        }
+        Err(e) => error(StatusCode::NOT_FOUND, format!("{e:#}")),
+    }
 }
 
 async fn sign_out(State(st): State<AppState>, Extension(who): Extension<Who>) -> Response {
@@ -973,6 +1077,8 @@ struct SettingsView<'a> {
     prune: bool,
     one_file_system: bool,
     catch_up: bool,
+    retries: u32,
+    retry_wait_minutes: u32,
     pre_command: bool,
     post_command: bool,
     boot_test: bool,
@@ -1046,6 +1152,8 @@ async fn overview(State(st): State<AppState>, Extension(who): Extension<Who>) ->
                     prune: job.prune,
                     one_file_system: job.one_file_system,
                     catch_up: job.catch_up,
+                    retries: job.retries,
+                    retry_wait_minutes: job.retry_wait_minutes.unwrap_or(10),
                     pre_command: job.pre_command.is_some(),
                     post_command: job.post_command.is_some(),
                     boot_test: !job.boot_test.is_empty(),
@@ -1075,8 +1183,12 @@ async fn overview(State(st): State<AppState>, Extension(who): Extension<Who>) ->
         .map(|(name, r)| json!({ "name": name, "running_since": r.since }))
         .collect();
     restores.extend(runs.iter().rev().filter(|r| r.job.starts_with(RESTORE_PREFIX)).take(5).map(|r| json!({ "name": r.job, "last": r })));
+    let others = st.apart(|c| Ok(fleet::summary(c))).await.unwrap_or_default();
     Json(json!({
         "hostname": crate::repo::hostname(),
+        "computers": others,
+        // For links to this computer.
+        "address": crate::https::address(cfg),
         "version": env!("CARGO_PKG_VERSION"),
         "windows": cfg!(windows),
         "now": Utc::now().to_rfc3339(),
@@ -1686,7 +1798,8 @@ async fn metrics(State(st): State<AppState>) -> Response {
     names.extend(cfg.jobs.keys().map(|j| format!("{DRILL_PREFIX}{j}")));
     names.extend(cfg.repositories.keys().map(|r| format!("{}{r}", scheduler::CHECK_PREFIX)));
     let running = st.runner.running();
-    let body = render_metrics(names.iter(), &runs, |j| running.contains_key(j));
+    let mut body = render_metrics(names.iter(), &runs, |j| running.contains_key(j));
+    body += &st.apart(|c| Ok(fleet::metrics(c))).await.unwrap_or_default();
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response()
 }
 

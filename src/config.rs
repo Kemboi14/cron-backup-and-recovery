@@ -20,6 +20,9 @@ pub struct Config {
     pub jobs: BTreeMap<String, JobConfig>,
     #[serde(default)]
     pub web: WebConfig,
+    /// Alerts about the other computers that report to this one.
+    #[serde(default)]
+    pub computers: ComputersConfig,
     pub backint: Option<BackintConfig>,
     /// Mail server for alerts and reports.
     pub email: Option<EmailConfig>,
@@ -81,6 +84,16 @@ impl WebConfig {
     pub fn stay_days(&self) -> u32 {
         self.stay_signed_in_days.unwrap_or(30)
     }
+}
+
+/// `[computers]`: alerts of the central computer. See `cbr computers`.
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ComputersConfig {
+    /// Tell when a computer has not reported for so many hours. 0 = never. Default: 2.
+    pub silent_hours: Option<u32>,
+    /// Tell when a backup fails on one of them. Default: true.
+    pub failures: Option<bool>,
 }
 
 /// `[email]`: send job results and reports by e-mail.
@@ -271,6 +284,11 @@ pub struct JobConfig {
     /// When the daemon starts, run the job right away if a scheduled run was missed.
     #[serde(default)]
     pub catch_up: bool,
+    /// How often the daemon tries a scheduled run again after it failed. Default: 0.
+    #[serde(default)]
+    pub retries: u32,
+    /// Minutes to wait before each of these tries. Default: 10.
+    pub retry_wait_minutes: Option<u32>,
     pub webhook_url: Option<String>,
     pub webhook_on: Option<WebhookOn>,
     /// When the daemon tests a restore of the newest backup (cron expression). Unset = never.
