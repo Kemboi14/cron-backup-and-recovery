@@ -87,6 +87,10 @@ jobs:
         with:
           name: windows-x64
           path: out/*
+  macos:
+    uses: ./.github/workflows/macos.yml
+    permissions:
+      contents: read
   # Nothing is published before the packages work on every system.
   packages:
     needs: linux
@@ -104,7 +108,7 @@ jobs:
           path: files
       - run: docker run --rm -v "$PWD/files:/files:ro" -v "$PWD/scripts:/scripts:ro" "${{ matrix.image }}" bash /scripts/test-packages.sh "${GITHUB_REF_NAME#v}"
   publish:
-    needs: [linux, windows, packages]
+    needs: [linux, windows, macos, packages]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -122,12 +126,12 @@ jobs:
           mkdir again && cd again
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
           sha256sum -c SHA256SUMS
-          ls ./*-setup.exe ./cbr_*.deb ./cbr-desktop_*.deb ./cbr-*.rpm ./cbr-*.pkg.tar.zst
+          ls ./*-setup.exe ./*-macos.pkg ./cbr_*.deb ./cbr-desktop_*.deb ./cbr-*.rpm ./cbr-*.pkg.tar.zst
         env:
           GH_TOKEN: ${{ github.token }}
   # So that the result can be read with git alone.
   report:
-    needs: [linux, windows, packages, publish]
+    needs: [linux, windows, macos, packages, publish]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:

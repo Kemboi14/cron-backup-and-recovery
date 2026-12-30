@@ -1,8 +1,7 @@
-# Build and try the Mac version. A release does the same; this is for changes to it.
+# Build the Mac version and try it on several Macs. CI and each release use this.
 name: Mac
 on:
-  push:
-    branches: [macos]
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
@@ -39,15 +38,3 @@ jobs:
           name: macos
           path: files
       - run: scripts/test-mac.sh files/*.pkg "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-  report:
-    needs: [build, try]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - uses: actions/checkout@v6
-      - run: scripts/report-run.sh macos
-        env:
-          GH_TOKEN: ${{ github.token }}

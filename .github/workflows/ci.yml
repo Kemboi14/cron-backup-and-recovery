@@ -106,8 +106,10 @@ jobs:
       - run: cargo build --locked --release
       - run: PATH="$PATH:/usr/sbin" scripts/test-machine.sh
   # So that the result can be read with git alone.
+  macos:
+    uses: ./.github/workflows/macos.yml
   report:
-    needs: [test, desktop, backends, databases, windows, machines]
+    needs: [test, desktop, backends, databases, windows, machines, macos]
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:

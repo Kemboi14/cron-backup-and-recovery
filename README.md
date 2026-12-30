@@ -1,6 +1,6 @@
 # Cron Backup and Recovery (`cbr`)
 
-Scheduled, deduplicated, compressed and encrypted backups for Linux and Windows, written in
+Scheduled, deduplicated, compressed and encrypted backups for Linux, Windows and macOS, written in
 Rust. It backs up files and running databases: SAP HANA, PostgreSQL, MySQL, MariaDB, SQL
 Server, MongoDB, Redis, SQLite, and anything else that has a dump command.
 `cbr` keeps forever-incremental restore points of files and folders on local disks,
@@ -40,23 +40,41 @@ run while it is closed.
 | System | Files | Then |
 |---|---|---|
 | Windows 10, 11, Server | `cbr-…-windows-x64-setup.exe` | Open it. It asks for a name and password for the app. |
+| macOS 11 or newer | `cbr-…-macos.pkg` | Open it, see [On a Mac](#on-a-mac). |
 | Debian, Ubuntu | `cbr_…_amd64.deb`, `cbr-desktop_…_amd64.deb` | `sudo apt install ./cbr_*.deb ./cbr-desktop_*.deb` |
 | Fedora, RHEL | `cbr-….rpm`, `cbr-desktop-….rpm` | `sudo dnf install ./cbr-*.rpm` |
 | Arch | `cbr-….pkg.tar.zst`, `cbr-desktop-….pkg.tar.zst` | `sudo pacman -U ./cbr-*.pkg.tar.zst` |
 
-On Linux, open *Backup and Recovery* from the menu; the first time it asks for a name and password.
+On Linux and macOS, open *Backup and Recovery*; the first time it asks for a name and password.
 A server without a screen needs only the `cbr` package: `sudo cbr user add NAME --role admin`.
 The app can also open other computers, under *Computers* at the top; see
 [Other computers](#other-computers).
 
 * The Windows program is not signed, so Windows may warn: *More info → Run anyway*. Compare
   `SHA256SUMS` first.
-* The app shows its pages with the web component of the system (WebView2 on Windows, WebKitGTK on
-  Linux), not in your browser. Ubuntu 22.04, Debian 12 or newer have it; RHEL may not.
+* The app shows its pages with the web component of the system (WebView2 on Windows, WebKit on
+  macOS, WebKitGTK on Linux), not in your browser. Ubuntu 22.04, Debian 12 or newer have it; RHEL may not.
 * Without an installer: `cbr-…-windows-x64.zip` with `install-windows.ps1`, or
   `cbr-…-linux-x64.tar.gz` with `install-linux.sh`.
 * From source: `cargo build --release && sudo deploy/install-linux.sh`. The app is in `desktop/`
-  and needs the development files of WebKitGTK 4.1.
+  and needs the development files of WebKitGTK 4.1. On a Mac: `deploy/macos/build-pkg.sh out`.
+
+### On a Mac
+
+One package for Macs with Apple and with Intel processors. It is not signed, so macOS first refuses to
+open it. Compare `SHA256SUMS`, try to open it once, then choose *System Settings → Privacy & Security →
+Open Anyway*. Or in a terminal: `sudo installer -pkg cbr-*-macos.pkg -target /`.
+
+* **Let cbr read your files.** macOS keeps programs out of Documents, Desktop, Mail and other folders
+  until you allow it: *System Settings → Privacy & Security → Full Disk Access → +*, press
+  ⌘⇧G, enter `/Library/cbr/cbr` and switch it on. Do it again after an update if a backup
+  reports files that it may not read.
+* Files that are only in iCloud are not on the Mac, so they may be missing from the backup.
+* The service finds only the programs that come with macOS. For database tools from Homebrew, set the
+  whole path in the config file, such as `program = "/opt/homebrew/bin/pg_dump"`.
+* Settings are in `/etc/cbr/cbr.toml`, messages of the service in `/var/log/cbr.log`.
+* To remove it: `sudo /Library/cbr/uninstall.sh`. Settings and backups stay.
+* Not tried on a Mac: whole disks and starting virtual machines.
 
 ## Quick start
 

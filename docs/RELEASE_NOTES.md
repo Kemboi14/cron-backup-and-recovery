@@ -1,9 +1,20 @@
-**cbr 0.17 tells you when a backup is too old, whatever the reason.** Also when nothing failed because
-nothing ran at all.
+**cbr 0.18 runs on Macs.** The same service, app and dashboard as on Linux and Windows.
 
-cbr backs up files, databases, disks and virtual machines on Linux and Windows. Backups are encrypted,
-nothing is stored twice, and they go to local disks, servers or cloud storage. You manage it in its own
-app or in the browser.
+cbr backs up files, databases, disks and virtual machines on Linux, Windows and macOS. Backups are
+encrypted, nothing is stored twice, and they go to local disks, servers or cloud storage. You manage it
+in its own app or in the browser.
+
+## New in 0.18
+
+* **macOS 11 or newer,** with Apple and Intel processors, in one file: `cbr-…-macos.pkg`. A Mac can also
+  report to a central computer, or be one.
+* **Opening it the first time.** The package is not signed, so macOS refuses it at first. Try to open it
+  once, then choose *System Settings → Privacy & Security → Open Anyway*.
+* **Let cbr read your files.** macOS protects Documents, Desktop and Mail. Under *Privacy & Security →
+  Full Disk Access*, add `/Library/cbr/cbr`. Without it, those files are missing from backups.
+
+Not tried on a Mac yet: whole disks and starting virtual machines. On Linux and Windows nothing changes.
+More is in the README under *On a Mac*.
 
 ## New in 0.17
 

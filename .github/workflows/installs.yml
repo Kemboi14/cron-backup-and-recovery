@@ -65,11 +65,28 @@ jobs:
           "/c/Program Files/cbr/uninstall.exe" /S
           for _ in $(seq 30); do [ -e "/c/Program Files/cbr/cbr.exe" ] || break; sleep 1; done
           [ ! -e "/c/Program Files/cbr/cbr.exe" ]
+  macos:
+    # Not for changes of this check: CI runs the same script on the same Macs.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-14, macos-15, macos-26, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install, sign in, open the app, back up, restore, uninstall
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir files --pattern "*-macos.pkg" --pattern SHA256SUMS
+          (cd files && grep -- '-macos.pkg$' SHA256SUMS | shasum -a 256 -c)
+          scripts/test-mac.sh files/*-macos.pkg "${tag#v}"
   # Only the newest release stays, and only once it was tried on every system. The tags stay too, so
   # that an older version can still be built.
   newest-only:
-    needs: [linux, windows]
-    if: ${{ github.event_name == 'workflow_run' && needs.linux.result == 'success' && needs.windows.result == 'success' }}
+    needs: [linux, windows, macos]
+    if: ${{ github.event_name == 'workflow_run' && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.macos.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -92,7 +109,7 @@ jobs:
           done <all
   # So that the result can be read with git alone.
   report:
-    needs: [linux, windows, newest-only]
+    needs: [linux, windows, macos, newest-only]
     if: ${{ !cancelled() && needs.linux.result != 'skipped' }}
     runs-on: ubuntu-latest
     permissions:
