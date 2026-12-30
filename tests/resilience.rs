@@ -188,7 +188,11 @@ async fn unusual_names_and_attributes_survive() {
     let src = std::fs::canonicalize(tmp.path()).unwrap().join("src");
     std::fs::create_dir(&src).unwrap();
     // Two names that look the same once their invalid bytes are replaced, and a backslash.
+    #[cfg(not(target_os = "macos"))]
     let names = [&b"caf\xe9"[..], b"caf\xe8", b"back\\slash"].map(OsStr::from_bytes);
+    // Disks of Macs refuse such names.
+    #[cfg(target_os = "macos")]
+    let names = ["café", "cafè", "back\\slash"].map(|n| OsStr::from_bytes(n.as_bytes()));
     for (i, name) in names.iter().enumerate() {
         std::fs::write(src.join(name), format!("content {i}")).unwrap();
     }
