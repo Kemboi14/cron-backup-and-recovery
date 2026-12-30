@@ -1,4 +1,4 @@
-# Build the Mac version and try it on several Macs. CI and each release use this.
+# Build the Mac version and try it on several Macs. CI uses this, and a release takes the package from there.
 name: Mac
 on:
   workflow_call:

@@ -87,10 +87,31 @@ jobs:
         with:
           name: windows-x64
           path: out/*
+  # CI has made the package for Macs from the same commit and tried it on all of them. Take that very
+  # file: a new one would be less tested, and GitHub often lets jobs wait for hours for a Mac.
   macos:
-    uses: ./.github/workflows/macos.yml
+    runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
+    steps:
+      - name: Take the package that CI has tried
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 40); do
+            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --status success --limit 1 --json databaseId --jq '.[].databaseId')
+            [ -z "$run" ] || break
+            sleep 15
+          done
+          [ -n "$run" ] || { echo "CI has not passed for $GITHUB_SHA"; exit 1; }
+          echo "from CI run $run"
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name macos --dir out
+          ls -l "out/cbr-$GITHUB_REF_NAME-macos.pkg"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: macos
+          path: out/*
   # Nothing is published before the packages work on every system.
   packages:
     needs: linux

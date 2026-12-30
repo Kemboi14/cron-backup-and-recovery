@@ -19,7 +19,6 @@ in its own app or in the browser.
 * **Accounts for your own domains.** Under *Setup → People → New accounts* you can let in everyone with a
   mail address at your domain, and nobody else. cbr mails them a code first, so nobody can use the address
   of someone else. It needs e-mail to be set up under *Alerts*.
-
 * **No falling asleep during a backup,** on Macs and on Windows. Closing a laptop still puts it to sleep.
   A backup that was due meanwhile runs after it wakes up.
 
