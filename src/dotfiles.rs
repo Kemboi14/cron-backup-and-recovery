@@ -37,9 +37,9 @@ pub fn exclude(home: &Path) -> Vec<String> {
 /// `user`: the owner of the home folder, if cbr runs as root.
 pub fn list_programs(user: Option<&str>) -> String {
     if cfg!(windows) {
-        // Without quotes, which `cmd` would change.
+        // Without quotes, which `cmd` would change. A computer without one of these places is no error.
         let keys = r"HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*,HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*,HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*";
-        return format!("powershell -NoProfile -Command Get-ItemProperty {keys} -ErrorAction Ignore ^| Where-Object DisplayName ^| Sort-Object DisplayName -Unique ^| ForEach-Object DisplayName");
+        return format!("powershell -NoProfile -Command Get-ItemProperty {keys} -ErrorAction Ignore ^| Where-Object DisplayName ^| Sort-Object DisplayName -Unique ^| ForEach-Object DisplayName; exit 0");
     }
     // Homebrew refuses to run as root, and Flatpak and editors have lists for each person.
     let own = user.map(|u| format!("sudo -n -H -u '{u}' ")).unwrap_or_default();

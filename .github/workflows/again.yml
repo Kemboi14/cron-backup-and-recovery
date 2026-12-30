@@ -1,0 +1,30 @@
+# GitHub sometimes has no computer for a job, mostly no Mac, and then cancels it. Start such a run
+# again. Never one where a test failed, nor one that a newer change replaced.
+name: Again
+on:
+  workflow_run:
+    workflows: [CI, Release, Installs]
+    types: [completed]
+permissions:
+  actions: write
+  checks: read
+jobs:
+  again:
+    if: ${{ github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 5 }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      - run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api --paginate "$repo/actions/runs/$RUN/jobs" --jq '.jobs[] | "\(.id) \(.conclusion) \(.name)"' | tee jobs
+          if grep -qE '^[0-9]+ (failure|timed_out) ' jobs; then echo "something really failed"; exit 0; fi
+          waited=0
+          for id in $(awk '$2 == "cancelled" { print $1 }' jobs); do
+            if gh api "$repo/check-runs/$id/annotations" --jq '.[].message' | grep -q 'not acquired by Runner'; then waited=1; fi
+          done
+          if [ $waited = 0 ]; then echo "nothing waited for a computer in vain"; exit 0; fi
+          sleep 120
+          gh api -X POST "$repo/actions/runs/$RUN/rerun-failed-jobs" || gh api -X POST "$repo/actions/runs/$RUN/rerun"
