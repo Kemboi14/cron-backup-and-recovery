@@ -1,0 +1,256 @@
+Mac macos 99307eee037aad8ef305789a39dc856d2395c167 2026-12-30T10:22:56Z
+https://github.com/Kemboi14/cron-backup-and-recovery/actions/runs/52728798090
+build: failure at: Run cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+report: in_progress
+try: skipped
+--- log of job 163192769881
+2026-12-30T10:21:58.5199900Z    Compiling ring v0.17.14
+2026-12-30T10:21:58.7902220Z     Checking core-foundation-sys v0.8.7
+2026-12-30T10:21:59.1219760Z     Checking objc2-core-foundation v0.3.2
+2026-12-30T10:21:59.5068790Z    Compiling zerofrom-derive v0.1.8
+2026-12-30T10:21:59.8036100Z    Compiling yoke-derive v0.8.4
+2026-12-30T10:22:00.4596240Z     Checking zerofrom v0.1.8
+2026-12-30T10:22:00.5582190Z    Compiling zerovec-derive v0.11.7
+2026-12-30T10:22:00.5813730Z     Checking yoke v0.8.4
+2026-12-30T10:22:00.7194040Z    Compiling displaydoc v0.2.7
+2026-12-30T10:22:01.0798840Z     Checking smallvec v1.16.7
+2026-12-30T10:22:01.1978970Z     Checking zerotrie v0.2.5
+2026-12-30T10:22:01.2140200Z     Checking simd-adler32 v0.3.10
+2026-12-30T10:22:01.3072010Z     Checking objc2-foundation v0.3.2
+2026-12-30T10:22:01.3086210Z     Checking zerovec v0.11.9
+2026-12-30T10:22:01.3808250Z     Checking core-foundation v0.10.1
+2026-12-30T10:22:01.5543780Z     Checking adler2 v2.0.1
+2026-12-30T10:22:01.6740770Z     Checking tinystr v0.8.5
+2026-12-30T10:22:01.7882250Z     Checking icu_locale_core v2.4.0
+2026-12-30T10:22:01.8679670Z     Checking potential_utf v0.1.6
+2026-12-30T10:22:01.9445160Z     Checking icu_collections v2.4.0
+2026-12-30T10:22:02.1578290Z     Checking zeroize v1.9.2
+2026-12-30T10:22:02.2524810Z    Compiling crc32fast v1.5.6
+2026-12-30T10:22:02.2759380Z     Checking icu_provider v2.4.0
+2026-12-30T10:22:02.4090680Z    Compiling crossbeam-utils v0.8.23
+2026-12-30T10:22:02.4246780Z     Checking icu_properties v2.4.0
+2026-12-30T10:22:02.5690140Z     Checking icu_normalizer v2.4.0
+2026-12-30T10:22:02.8037550Z     Checking rustls-pki-types v1.16.0
+2026-12-30T10:22:03.1275270Z     Checking idna_adapter v1.2.2
+2026-12-30T10:22:03.1778320Z     Checking getrandom v0.2.17
+2026-12-30T10:22:03.2536780Z    Compiling num-conv v0.2.2
+2026-12-30T10:22:03.3333540Z    Compiling time-core v0.1.9
+2026-12-30T10:22:03.4463830Z    Compiling serde v1.0.230
+2026-12-30T10:22:03.6608200Z    Compiling thiserror v2.0.24
+2026-12-30T10:22:03.9294800Z    Compiling version_check v0.9.5
+2026-12-30T10:22:04.1113640Z     Checking bytes v1.12.2
+2026-12-30T10:22:04.1624770Z     Checking untrusted v0.9.0
+2026-12-30T10:22:04.2228160Z     Checking percent-encoding v2.3.2
+2026-12-30T10:22:04.2953830Z     Checking form_urlencoded v1.2.3
+2026-12-30T10:22:04.5233270Z    Compiling cookie v0.18.4
+2026-12-30T10:22:04.5244260Z     Checking objc2-app-kit v0.3.2
+2026-12-30T10:22:05.0219210Z    Compiling time-macros v0.2.32
+2026-12-30T10:22:05.2901180Z     Checking idna v1.1.0
+2026-12-30T10:22:06.1761920Z     Checking miniz_oxide v0.9.1
+2026-12-30T10:22:06.1772580Z    Compiling thiserror-impl v2.0.24
+2026-12-30T10:22:06.4336230Z    Compiling foreign-types-macros v0.2.4
+2026-12-30T10:22:06.8204230Z    Compiling serde_derive v1.0.230
+2026-12-30T10:22:07.0938930Z    Compiling rustls v0.23.49
+2026-12-30T10:22:07.2503610Z     Checking once_cell v1.21.4
+2026-12-30T10:22:07.3538420Z     Checking deranged v0.5.9
+2026-12-30T10:22:08.0295220Z     Checking powerfmt v0.2.1
+2026-12-30T10:22:08.1337220Z     Checking itoa v1.0.19
+2026-12-30T10:22:08.2290060Z     Checking foreign-types-shared v0.3.1
+2026-12-30T10:22:08.2392950Z    Compiling zmij v1.0.23
+2026-12-30T10:22:08.2709970Z     Checking option-ext v0.2.0
+2026-12-30T10:22:08.3163590Z     Checking dpi v0.1.2
+2026-12-30T10:22:08.4417610Z     Checking dirs-sys v0.5.0
+2026-12-30T10:22:08.4419990Z     Checking foreign-types v0.5.0
+2026-12-30T10:22:08.5024960Z     Checking time v0.3.55
+2026-12-30T10:22:08.5792050Z     Checking flate2 v1.2.0
+2026-12-30T10:22:08.8027510Z     Checking crossbeam-channel v0.5.17
+2026-12-30T10:22:09.0848880Z     Checking url v2.5.9
+2026-12-30T10:22:09.2626420Z     Checking rustls-webpki v0.103.17
+2026-12-30T10:22:09.3491050Z    Compiling wry v0.58.2
+2026-12-30T10:22:09.6141300Z     Checking miniz_oxide v0.8.9
+2026-12-30T10:22:09.6231870Z     Checking core-graphics-types v0.2.0
+2026-12-30T10:22:09.6815730Z     Checking fdeflate v0.3.7
+2026-12-30T10:22:09.7925510Z     Checking security-framework-sys v2.17.0
+2026-12-30T10:22:09.8311550Z     Checking mio v1.2.6
+2026-12-30T10:22:09.8519210Z     Checking socket2 v0.6.7
+2026-12-30T10:22:09.9052590Z     Checking subtle v2.6.1
+2026-12-30T10:22:09.9929900Z     Checking raw-window-handle v0.6.2
+2026-12-30T10:22:10.0597370Z     Checking bitflags v1.3.2
+2026-12-30T10:22:10.0989580Z    Compiling serde_json v1.0.157
+2026-12-30T10:22:10.1009140Z     Checking pin-project-lite v0.2.19
+2026-12-30T10:22:10.1012000Z     Checking unicode-segmentation v1.14.0
+2026-12-30T10:22:10.1438310Z     Checking tokio v1.55.1
+2026-12-30T10:22:10.2845610Z     Checking png v0.17.16
+2026-12-30T10:22:10.3562910Z     Checking keyboard-types v0.7.0
+2026-12-30T10:22:10.8495090Z     Checking security-framework v3.7.0
+2026-12-30T10:22:11.7314100Z     Checking core-graphics v0.25.0
+2026-12-30T10:22:12.2502710Z     Checking dirs v7.0.0
+2026-12-30T10:22:12.3908070Z     Checking http v1.6.0
+2026-12-30T10:22:12.5368710Z     Checking objc2-web-kit v0.3.2
+2026-12-30T10:22:12.8207530Z     Checking dispatch2 v0.3.1
+2026-12-30T10:22:12.8838920Z     Checking log v0.4.35
+2026-12-30T10:22:12.9793880Z     Checking memchr v2.8.4
+2026-12-30T10:22:13.0429440Z    Compiling cbr-desktop v0.18.0 (/Users/runner/work/cron-backup-and-recovery/cron-backup-and-recovery/desktop)
+2026-12-30T10:22:13.1575520Z     Checking tao v0.38.0
+2026-12-30T10:22:13.8668970Z     Checking tokio-rustls v0.26.6
+2026-12-30T10:22:13.9327030Z     Checking rustls-native-certs v0.8.5
+2026-12-30T10:22:14.0145060Z     Checking muda v0.17.2
+2026-12-30T10:22:14.6029130Z     Finished `dev` profile [unoptimized + debuginfo] target(s) in 21.50s
+2026-12-30T10:22:15.0607500Z    Compiling libc v0.2.192
+2026-12-30T10:22:15.0710400Z    Compiling serde_core v1.0.230
+2026-12-30T10:22:15.0820200Z    Compiling zerofrom v0.1.8
+2026-12-30T10:22:15.2141040Z    Compiling stable_deref_trait v1.2.1
+2026-12-30T10:22:15.2909510Z    Compiling yoke v0.8.4
+2026-12-30T10:22:15.4361570Z    Compiling objc2-encode v4.1.0
+2026-12-30T10:22:15.7997340Z    Compiling zerovec v0.11.9
+2026-12-30T10:22:15.9102130Z    Compiling objc2-exception-helper v0.1.1
+2026-12-30T10:22:15.9703710Z    Compiling objc2 v0.6.5
+2026-12-30T10:22:16.2641760Z    Compiling tinystr v0.8.5
+2026-12-30T10:22:16.4181770Z    Compiling writeable v0.6.4
+2026-12-30T10:22:16.6419370Z    Compiling litemap v0.8.3
+2026-12-30T10:22:16.8045610Z    Compiling utf_types v1.0.0
+2026-12-30T10:22:16.9768130Z    Compiling cfg-if v1.0.5
+2026-12-30T10:22:17.0473200Z    Compiling utf8_iter v1.1.0
+2026-12-30T10:22:17.2348990Z    Compiling bitflags v2.13.2
+2026-12-30T10:22:17.2479520Z    Compiling icu_locale_core v2.4.0
+2026-12-30T10:22:17.2506600Z    Compiling potential_utf v0.1.6
+2026-12-30T10:22:17.3617800Z    Compiling zerotrie v0.2.5
+2026-12-30T10:22:17.4296220Z    Compiling icu_collections v2.4.0
+2026-12-30T10:22:17.6100470Z    Compiling block2 v0.6.2
+2026-12-30T10:22:17.8028540Z    Compiling core-foundation-sys v0.8.7
+2026-12-30T10:22:17.9122800Z    Compiling icu_properties_data v2.4.0
+2026-12-30T10:22:17.9679680Z    Compiling icu_normalizer_data v2.4.0
+2026-12-30T10:22:18.0302250Z    Compiling icu_provider v2.4.0
+2026-12-30T10:22:18.0360770Z    Compiling objc2-core-foundation v0.3.2
+2026-12-30T10:22:18.2845500Z    Compiling smallvec v1.16.7
+2026-12-30T10:22:18.3353280Z    Compiling simd-adler32 v0.3.10
+2026-12-30T10:22:18.4489370Z    Compiling icu_normalizer v2.4.0
+2026-12-30T10:22:18.4798090Z    Compiling icu_properties v2.4.0
+2026-12-30T10:22:18.8672240Z    Compiling objc2-foundation v0.3.2
+2026-12-30T10:22:18.9518960Z    Compiling core-foundation v0.10.1
+2026-12-30T10:22:19.2957360Z    Compiling adler2 v2.0.1
+2026-12-30T10:22:19.3774100Z    Compiling zeroize v1.9.2
+2026-12-30T10:22:19.4885640Z    Compiling rustls-pki-types v1.16.0
+2026-12-30T10:22:19.6254610Z    Compiling idna_adapter v1.2.2
+2026-12-30T10:22:19.8519930Z    Compiling getrandom v0.2.17
+2026-12-30T10:22:19.9545930Z    Compiling percent-encoding v2.3.2
+2026-12-30T10:22:20.0752380Z    Compiling num-conv v0.2.2
+2026-12-30T10:22:20.1932910Z    Compiling time-core v0.1.9
+2026-12-30T10:22:20.3285640Z    Compiling bytes v1.12.2
+2026-12-30T10:22:20.6717960Z    Compiling untrusted v0.9.0
+2026-12-30T10:22:20.7594080Z    Compiling ring v0.17.14
+2026-12-30T10:22:20.9863000Z    Compiling time-macros v0.2.32
+2026-12-30T10:22:22.0103080Z    Compiling form_urlencoded v1.2.3
+2026-12-30T10:22:22.1644480Z    Compiling crc32fast v1.5.6
+2026-12-30T10:22:22.5827460Z    Compiling objc2-app-kit v0.3.2
+2026-12-30T10:22:23.0709700Z    Compiling crossbeam-utils v0.8.23
+2026-12-30T10:22:23.5678960Z    Compiling idna v1.1.0
+2026-12-30T10:22:24.4827510Z    Compiling miniz_oxide v0.9.1
+2026-12-30T10:22:24.7494070Z    Compiling dpi v0.1.2
+2026-12-30T10:22:24.8853820Z    Compiling once_cell v1.21.4
+2026-12-30T10:22:25.0499490Z    Compiling deranged v0.5.9
+2026-12-30T10:22:25.2041770Z    Compiling powerfmt v0.2.1
+2026-12-30T10:22:25.3313870Z    Compiling itoa v1.0.19
+2026-12-30T10:22:25.4891870Z    Compiling option-ext v0.2.0
+2026-12-30T10:22:25.5620780Z    Compiling foreign-types-shared v0.3.1
+2026-12-30T10:22:25.6351030Z    Compiling foreign-types v0.5.0
+2026-12-30T10:22:25.7601690Z    Compiling dirs-sys v0.5.0
+2026-12-30T10:22:25.8692730Z    Compiling flate2 v1.2.0
+2026-12-30T10:22:26.1559010Z    Compiling time v0.3.55
+2026-12-30T10:22:26.3307810Z    Compiling serde v1.0.230
+2026-12-30T10:22:26.8197480Z    Compiling thiserror v2.0.24
+2026-12-30T10:22:26.8943660Z    Compiling url v2.5.9
+2026-12-30T10:22:27.6156290Z    Compiling crossbeam-channel v0.5.17
+2026-12-30T10:22:28.0072250Z    Compiling rustls-webpki v0.103.17
+2026-12-30T10:22:28.2536630Z    Compiling wry v0.58.2
+2026-12-30T10:22:28.6481370Z    Compiling miniz_oxide v0.8.9
+2026-12-30T10:22:29.0742590Z    Compiling core-graphics-types v0.2.0
+2026-12-30T10:22:29.1324430Z    Compiling fdeflate v0.3.7
+2026-12-30T10:22:29.1677700Z    Compiling security-framework-sys v2.17.0
+2026-12-30T10:22:29.3105380Z    Compiling socket2 v0.6.7
+2026-12-30T10:22:29.3109620Z    Compiling mio v1.2.6
+2026-12-30T10:22:29.6126190Z    Compiling unicode-segmentation v1.14.0
+2026-12-30T10:22:29.7624490Z    Compiling subtle v2.6.1
+2026-12-30T10:22:29.8831850Z    Compiling raw-window-handle v0.6.2
+2026-12-30T10:22:29.8995670Z    Compiling bitflags v1.3.2
+2026-12-30T10:22:29.9692240Z    Compiling pin-project-lite v0.2.19
+2026-12-30T10:22:30.0239510Z    Compiling tokio v1.55.1
+2026-12-30T10:22:30.0457870Z    Compiling png v0.17.16
+2026-12-30T10:22:30.1342320Z    Compiling keyboard-types v0.7.0
+2026-12-30T10:22:31.0430670Z    Compiling rustls v0.23.49
+2026-12-30T10:22:31.2725200Z    Compiling security-framework v3.7.0
+2026-12-30T10:22:32.9249260Z    Compiling core-graphics v0.25.0
+2026-12-30T10:22:33.4995860Z    Compiling cookie v0.18.4
+2026-12-30T10:22:34.3964630Z    Compiling objc2-web-kit v0.3.2
+2026-12-30T10:22:34.7529260Z    Compiling dirs v7.0.0
+2026-12-30T10:22:34.8564150Z    Compiling zmij v1.0.23
+2026-12-30T10:22:35.1760740Z    Compiling http v1.6.0
+2026-12-30T10:22:35.3157190Z    Compiling dispatch2 v0.3.1
+2026-12-30T10:22:35.7481420Z    Compiling log v0.4.35
+2026-12-30T10:22:35.9292190Z    Compiling memchr v2.8.4
+2026-12-30T10:22:36.1690490Z    Compiling cbr-desktop v0.18.0 (/Users/runner/work/cron-backup-and-recovery/cron-backup-and-recovery/desktop)
+2026-12-30T10:22:36.3686450Z    Compiling serde_json v1.0.157
+2026-12-30T10:22:36.4753560Z    Compiling tao v0.38.0
+2026-12-30T10:22:38.0680770Z    Compiling tokio-rustls v0.26.6
+2026-12-30T10:22:38.3184850Z    Compiling rustls-native-certs v0.8.5
+2026-12-30T10:22:38.6767060Z    Compiling muda v0.17.2
+2026-12-30T10:22:40.7367150Z     Finished `test` profile [unoptimized + debuginfo] target(s) in 26.02s
+2026-12-30T10:22:40.7547290Z      Running unittests src/main.rs (target/debug/build/cbr-desktop/0039dfd3ebfe00e1/out/cbr_desktop-0039dfd3ebfe00e1)
+2026-12-30T10:22:40.7661130Z 
+2026-12-30T10:22:40.7664080Z running 5 tests
+2026-12-30T10:22:40.7666350Z test tests::origins ... ok
+2026-12-30T10:22:40.7667240Z test computers::tests::addresses ... ok
+2026-12-30T10:22:40.7670650Z test tunnel::tests::only_the_approved_certificate ... ok
+2026-12-30T10:22:40.7671130Z test tunnel::tests::targets ... ok
+2026-12-30T10:22:40.7671680Z test tunnel::tests::each_computer_has_its_own_place ... FAILED
+2026-12-30T10:22:40.7672060Z 
+2026-12-30T10:22:40.7672170Z failures:
+2026-12-30T10:22:40.7672380Z 
+2026-12-30T10:22:40.7672630Z ---- tunnel::tests::each_computer_has_its_own_place stdout ----
+2026-12-30T10:22:40.7673580Z 
+2026-12-30T10:22:40.7673860Z thread 'tunnel::tests::each_computer_has_its_own_place' (62249) panicked at src/tunnel.rs:187:9:
+2026-12-30T10:22:40.7674480Z assertion failed: a.ip().is_loopback() && a.ip() != Ipv4Addr::LOCALHOST
+2026-12-30T10:22:40.7675050Z note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+2026-12-30T10:22:40.7675450Z 
+2026-12-30T10:22:40.7675450Z 
+2026-12-30T10:22:40.7676510Z failures:
+2026-12-30T10:22:40.7676860Z     tunnel::tests::each_computer_has_its_own_place
+2026-12-30T10:22:40.7677130Z 
+2026-12-30T10:22:40.7677400Z test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-30T10:22:40.7677980Z 
+2026-12-30T10:22:40.7680660Z error: test failed, to rerun pass `--bin cbr-desktop`
+2026-12-30T10:22:40.7727610Z ##[error]Process completed with exit code 101.
+2026-12-30T10:22:40.7936640Z Post job cleanup.
+2026-12-30T10:22:41.2194730Z [command]/opt/homebrew/bin/git version
+2026-12-30T10:22:41.2437330Z git version 2.56.1
+2026-12-30T10:22:41.2462040Z Copying '/Users/runner/.gitconfig' to '/Users/runner/work/_temp/b3772a40-421e-4e70-89b0-a1979806869d/.gitconfig'
+2026-12-30T10:22:41.2471130Z Temporarily overriding HOME='/Users/runner/work/_temp/b3772a40-421e-4e70-89b0-a1979806869d' before making global git config changes
+2026-12-30T10:22:41.2473360Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-30T10:22:41.2475860Z [command]/opt/homebrew/bin/git config --global --add safe.directory /Users/runner/work/cron-backup-and-recovery/cron-backup-and-recovery
+2026-12-30T10:22:41.2641170Z Removing SSH command configuration
+2026-12-30T10:22:41.2647000Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-30T10:22:41.2732750Z [command]/opt/homebrew/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-30T10:22:41.3712860Z Removing HTTP extra header
+2026-12-30T10:22:41.3722610Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-30T10:22:41.3804760Z [command]/opt/homebrew/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-30T10:22:41.4900890Z Removing includeIf entries pointing to credentials config files
+2026-12-30T10:22:41.4904850Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-30T10:22:41.4962950Z includeif.gitdir:/Users/runner/work/cron-backup-and-recovery/cron-backup-and-recovery/.git.path
+2026-12-30T10:22:41.4963690Z includeif.gitdir:/Users/runner/work/cron-backup-and-recovery/cron-backup-and-recovery/.git/worktrees/*.path
+2026-12-30T10:22:41.4964310Z includeif.gitdir:/github/workspace/.git.path
+2026-12-30T10:22:41.4965290Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-30T10:22:41.4969040Z [command]/opt/homebrew/bin/git config --local --get-all includeif.gitdir:/Users/runner/work/cron-backup-and-recovery/cron-backup-and-recovery/.git.path
+2026-12-30T10:22:41.5049050Z /Users/runner/work/_temp/git-credentials-860b976f-fbbc-458d-bc86-393a191caf26.config
+2026-12-30T10:22:41.5078470Z [command]/opt/homebrew/bin/git config --local --unset includeif.gitdir:/Users/runner/work/cron-backup-and-recovery/cron-backup-and-recovery/.git.path /Users/runner/work/_temp/git-credentials-860b976f-fbbc-458d-bc86-393a191caf26.config
+2026-12-30T10:22:41.5190310Z [command]/opt/homebrew/bin/git config --local --get-all includeif.gitdir:/Users/runner/work/cron-backup-and-recovery/cron-backup-and-recovery/.git/worktrees/*.path
+2026-12-30T10:22:41.5258830Z /Users/runner/work/_temp/git-credentials-860b976f-fbbc-458d-bc86-393a191caf26.config
+2026-12-30T10:22:41.5268630Z [command]/opt/homebrew/bin/git config --local --unset includeif.gitdir:/Users/runner/work/cron-backup-and-recovery/cron-backup-and-recovery/.git/worktrees/*.path /Users/runner/work/_temp/git-credentials-860b976f-fbbc-458d-bc86-393a191caf26.config
+2026-12-30T10:22:41.5377480Z [command]/opt/homebrew/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-12-30T10:22:41.5461420Z /github/runner_temp/git-credentials-860b976f-fbbc-458d-bc86-393a191caf26.config
+2026-12-30T10:22:41.5473710Z [command]/opt/homebrew/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-860b976f-fbbc-458d-bc86-393a191caf26.config
+2026-12-30T10:22:41.5550150Z [command]/opt/homebrew/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-30T10:22:41.5603610Z /github/runner_temp/git-credentials-860b976f-fbbc-458d-bc86-393a191caf26.config
+2026-12-30T10:22:41.5608800Z [command]/opt/homebrew/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-860b976f-fbbc-458d-bc86-393a191caf26.config
+2026-12-30T10:22:41.5674910Z [command]/opt/homebrew/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-30T10:22:41.6677900Z Removing credentials config '/Users/runner/work/_temp/git-credentials-860b976f-fbbc-458d-bc86-393a191caf26.config'
+2026-12-30T10:22:41.6885090Z Cleaning up orphan processes
