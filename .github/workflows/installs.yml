@@ -7,7 +7,7 @@ on:
     types: [completed]
   push:
     branches: [main]
-    paths: [.github/workflows/installs.yml, scripts/test-packages.sh, scripts/test-installed.sh]
+    paths: [.github/workflows/installs.yml, scripts/test-packages.sh, scripts/test-installed.sh, scripts/test-sign-in.sh]
   workflow_dispatch:
 permissions:
   contents: read
@@ -61,6 +61,7 @@ jobs:
           "./files/cbr-$tag-windows-x64-setup.exe" /S
           [ "$("/c/Program Files/cbr/cbr.exe" --version | tr -d '\r')" = "cbr ${tag#v}" ]
           scripts/test-installed.sh "/c/Program Files/cbr/cbr-desktop.exe"
+          scripts/test-sign-in.sh
           "/c/Program Files/cbr/uninstall.exe" /S
           for _ in $(seq 30); do [ -e "/c/Program Files/cbr/cbr.exe" ] || break; sleep 1; done
           [ ! -e "/c/Program Files/cbr/cbr.exe" ]

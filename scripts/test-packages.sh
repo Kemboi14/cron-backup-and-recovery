@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # In a fresh container, as root: install the packages of a release from /files, sign in, open the
-# app, back up and restore a file, and uninstall. Used by .github/workflows/installs.yml.
+# app, back up and restore a file, and uninstall. Used by .github/workflows/release.yml and installs.yml.
 #   test-packages.sh VERSION
 set -euo pipefail
 version=$1
@@ -35,9 +35,27 @@ esac
 echo "== sign in and open the app"
 echo "$PASSWORD" | cbr user add "$NAME" --role admin
 # A container has no systemd that would start the service.
-CBR_STATE_DIR=/var/lib/cbr cbr -c /etc/cbr/cbr.toml daemon &
-daemon=$!
+start() {
+  CBR_STATE_DIR=/var/lib/cbr cbr -c /etc/cbr/cbr.toml daemon &
+  daemon=$!
+  for _ in $(seq 60); do curl -sf http://127.0.0.1:8484/healthz >/dev/null && break; sleep 1; done
+}
+start
 "$here/test-installed.sh" xvfb-run -a cbr-desktop
+"$here/test-sign-in.sh"
+
+echo "== stay signed in after a restart"
+signed() { curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8484/api/account -H "Authorization: Bearer $1"; }
+enter() {
+  curl -sf http://127.0.0.1:8484/api/login -H 'X-CBR: 1' -H 'Content-Type: application/json' \
+    -d "{\"user\":\"$NAME\",\"password\":\"$PASSWORD\",\"stay\":$1}" | sed 's/.*"token":"\([0-9a-f]*\)".*/\1/'
+}
+stays=$(enter true) ends=$(enter false)
+kill $daemon
+wait $daemon || true
+start
+[ "$(signed "$stays")" = 200 ]
+[ "$(signed "$ends")" = 401 ]
 kill $daemon
 
 echo "== back up and restore"
