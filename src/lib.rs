@@ -3,6 +3,7 @@
 
 pub mod alarm;
 pub mod audit;
+pub mod awake;
 pub mod backint;
 pub mod backup;
 pub mod boot;

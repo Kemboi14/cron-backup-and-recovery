@@ -161,6 +161,19 @@ fn place(repo: &RepoConfig, job: &JobConfig) -> Place {
     Place::LocalDisk
 }
 
+/// Whether macOS lets cbr read all files. It keeps this list itself behind the same permission.
+#[cfg(target_os = "macos")]
+fn may_read_all() -> bool {
+    let list = std::fs::File::open("/Library/Application Support/com.apple.TCC/TCC.db");
+    !list.is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Whether a Mac protects something in this folder: files of people, and other disks.
+#[cfg(any(target_os = "macos", test))]
+fn mac_protects(source: &Path) -> bool {
+    ["/Users", "/Volumes"].iter().any(|p| source.starts_with(p) || Path::new(p).starts_with(source))
+}
+
 fn last<'a>(runs: &'a [JobRun], name: &str) -> Option<&'a JobRun> {
     runs.iter().rev().find(|r| r.job == name)
 }
@@ -263,7 +276,19 @@ pub fn assess(config: &Config, runs: &[JobRun], now: DateTime<Utc>) -> Vec<Findi
     };
     silent.iter().for_each(|n| alerts.add(Level::Advice, n, "no alerts"));
 
+    #[cfg(target_os = "macos")]
+    let access = {
+        let mut access = Question::new("access");
+        let kept_out = !may_read_all();
+        let jobs = config.jobs.iter().filter(|(_, job)| kept_out && job.sources.iter().any(|s| mac_protects(s)));
+        jobs.for_each(|(name, _)| access.add(Level::Problem, name, "files in Documents, Desktop, Mail and other places can be missing"));
+        access.answer("macOS lets cbr read the files", "macOS keeps cbr out of some folders",
+            "Open System Settings → Privacy & Security → Full Disk Access, press +, then ⌘⇧G, enter /Library/cbr/cbr and switch it on. Then restart the Mac.")
+    };
+
     vec![
+        #[cfg(target_os = "macos")]
+        access,
         fresh.answer("Every job has a recent backup", "Some data has no recent backup",
             "Run the jobs now and fix what stops them. `cbr history` shows the messages."),
         away.answer("Backups are kept away from this computer", "Backups could be lost together with this computer",
@@ -338,6 +363,14 @@ mod tests {
         assert_eq!(level(&cfg, &[], "away"), Level::Ok);
         assert_eq!(level(&cfg, &[], "copies"), Level::Ok);
         assert_eq!(level(&cfg, &[run("check:near", Status::Success, 1)], "intact"), Level::Advice, "far was not checked");
+    }
+
+    #[test]
+    fn knows_what_macs_protect() {
+        for path in ["/", "/Users", "/Users/ann/Documents", "/Volumes/usb"] {
+            assert!(mac_protects(Path::new(path)), "{path}");
+        }
+        assert!(!mac_protects(Path::new("/etc")) && !mac_protects(Path::new("/Usersold")));
     }
 
     #[test]

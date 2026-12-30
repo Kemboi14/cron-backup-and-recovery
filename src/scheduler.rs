@@ -352,6 +352,7 @@ pub async fn run_job(config: &Config, name: &str, progress: &JobProgress) -> Opt
 /// Like `run_job`. After a failure that `again` allows to repeat, `JobRun::again` is set.
 async fn try_job(config: &Config, name: &str, progress: &JobProgress, again: Option<&Again>) -> Option<JobRun> {
     let mut run = JobRun::new(config, name);
+    let _awake = crate::awake::stay_awake();
     if name.starts_with(CHECK_PREFIX) {
         return run_check(config, run, progress).await;
     }

@@ -67,8 +67,8 @@ Open Anyway*. Or in a terminal: `sudo installer -pkg cbr-*-macos.pkg -target /`.
 
 * **Let cbr read your files.** macOS keeps programs out of Documents, Desktop, Mail and other folders
   until you allow it: *System Settings → Privacy & Security → Full Disk Access → +*, press
-  ⌘⇧G, enter `/Library/cbr/cbr` and switch it on. Do it again after an update if a backup
-  reports files that it may not read.
+  ⌘⇧G, enter `/Library/cbr/cbr` and switch it on. Then restart the Mac. The *Emergency* page
+  says if this is still to do, also after an update.
 * Files that are only in iCloud are not on the Mac, so they may be missing from the backup.
 * The service finds only the programs that come with macOS. For database tools from Homebrew, set the
   whole path in the config file, such as `program = "/opt/homebrew/bin/pg_dump"`.

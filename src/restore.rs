@@ -259,6 +259,7 @@ async fn write_file(repo: &Repo, node: &Node, tmp: &Path, dest: &Path, verify: b
 }
 
 pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> Result<RestoreStats> {
+    let _awake = crate::awake::stay_awake();
     let tree = repo.load_tree(snapshot_id).await?;
     let include = if opts.include.is_empty() {
         None

@@ -11,9 +11,12 @@ in its own app or in the browser.
 * **Opening it the first time.** The package is not signed, so macOS refuses it at first. Try to open it
   once, then choose *System Settings → Privacy & Security → Open Anyway*.
 * **Let cbr read your files.** macOS protects Documents, Desktop and Mail. Under *Privacy & Security →
-  Full Disk Access*, add `/Library/cbr/cbr`. Without it, those files are missing from backups.
+  Full Disk Access*, add `/Library/cbr/cbr`. Without it, those files are missing from backups. The
+  *Emergency* page tells you if this is still to do.
+* **No falling asleep during a backup,** on Macs and on Windows. Closing a laptop still puts it to sleep.
+  A backup that was due meanwhile runs after it wakes up.
 
-Not tried on a Mac yet: whole disks and starting virtual machines. On Linux and Windows nothing changes.
+Not tried on a Mac yet: whole disks and starting virtual machines. Otherwise nothing changes on Linux and Windows.
 More is in the README under *On a Mac*.
 
 ## New in 0.17

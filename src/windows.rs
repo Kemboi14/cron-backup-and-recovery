@@ -33,6 +33,38 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+/// The computer may sleep again once this is dropped.
+pub struct Awake(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: the handle belongs to the whole process, not to a thread.
+unsafe impl Send for Awake {}
+unsafe impl Sync for Awake {}
+
+pub fn stay_awake() -> Awake {
+    use windows_sys::Win32::System::{Power, SystemServices, Threading};
+    let mut why = wide("cbr is backing up, restoring or checking");
+    let context = Threading::REASON_CONTEXT {
+        Version: SystemServices::POWER_REQUEST_CONTEXT_VERSION,
+        Flags: Threading::POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+        Reason: Threading::REASON_CONTEXT_0 { SimpleReasonString: why.as_mut_ptr() },
+    };
+    // SAFETY: `why` outlives the call, which copies it. A handle that was not made only gives an error.
+    unsafe {
+        let request = Power::PowerCreateRequest(&context);
+        if Power::PowerSetRequest(request, Power::PowerRequestSystemRequired) == 0 {
+            tracing::warn!("the computer may fall asleep during this job: {}", std::io::Error::last_os_error());
+        }
+        Awake(request)
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        // SAFETY: only this value owns the handle. Closing it also ends the request.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
 /// The path for system calls, without the 260 character limit.
 fn wide_path(path: &Path) -> Vec<u16> {
     let mut out: Vec<u16> = Vec::new();
