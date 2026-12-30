@@ -481,6 +481,19 @@ enum Command {
         #[arg(long)]
         admin: Option<String>,
     },
+    /// Back up your dot files (.bashrc, .config, .ssh and so on) and the list of installed programs,
+    /// to set up a new computer like this one. Adds a job called `dotfiles`
+    Dotfiles {
+        /// Repository from the config. Not needed if there is only one
+        #[arg(short, long)]
+        repo: Option<String>,
+        /// Home folder. Default: yours, also with `sudo`
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// When to run, as a cron expression
+        #[arg(long, default_value = "@daily")]
+        schedule: String,
+    },
     /// The dashboard for other computers, encrypted: switch it on or off, and show the fingerprint
     /// that the desktop app asks to compare
     Https {
@@ -1647,6 +1660,32 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             println!("2. Open this link. It signs you in, so do not share it:\n");
             println!("   http://{listen}/#token={token}\n");
             println!("Whoever has this token can read and write files as the user that runs cbr.");
+        }
+
+        Command::Dotfiles { repo, home, schedule } => {
+            use cron_backup_recovery::dotfiles;
+            let file = config.file.clone().filter(|f| f.exists()).context("there is no config file yet; run `cbr setup` first and add storage")?;
+            let known: Vec<&String> = config.repositories.keys().collect();
+            let repo = match (repo, known.as_slice()) {
+                (Some(r), _) => r,
+                (None, [one]) => one.to_string(),
+                (None, []) => bail!("there is no place for backups yet; add storage on the Setup page of the dashboard first"),
+                (None, many) => bail!("say where to: -r {}", many.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(" or -r ")),
+            };
+            let (home, user) = dotfiles::home(home).context("cannot find your home folder; use --home")?;
+            let home = std::path::absolute(&home)?;
+            if !home.is_dir() {
+                bail!("{} is not a folder", home.display());
+            }
+            let new = cron_backup_recovery::setup::set_dotfiles(&file, &home, user.as_deref(), &repo, &schedule)?;
+            audit::note(&config, audit::Entry::new(&whoami(), "command line", "back up dot files", &home.display().to_string(), true));
+            println!("The job '{}' now backs up the dot files in {} and the list of installed programs to '{repo}'.\n", dotfiles::JOB, home.display());
+            if new.repository(&repo)?.resolve_password().ok().flatten().is_none() {
+                println!("Careful: no password is set for '{repo}'. If it is not encrypted, whoever can read it can read your keys, such as those in .ssh.\n");
+            }
+            println!("Try it now:             cbr run {}", dotfiles::JOB);
+            println!("By itself, {schedule}:   while the cbr service runs. Restart it once to use the new job");
+            println!("On a new computer:      cbr restore -r {repo} latest --job {} --target FOLDER", dotfiles::JOB);
         }
 
         Command::Undelete { repo, before, dry_run } => {

@@ -395,7 +395,7 @@ impl DatabaseConfig {
 }
 
 #[cfg(unix)]
-fn home_of(user: &str) -> Option<String> {
+pub(crate) fn home_of(user: &str) -> Option<String> {
     let name = std::ffi::CString::new(user).ok()?;
     // SAFETY: the result is only read before any other passwd call of this thread; dumps
     // run one at a time.
@@ -409,7 +409,7 @@ fn home_of(user: &str) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn home_of(_user: &str) -> Option<String> {
+pub(crate) fn home_of(_user: &str) -> Option<String> {
     None
 }
 

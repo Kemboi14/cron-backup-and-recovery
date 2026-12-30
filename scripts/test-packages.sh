@@ -93,6 +93,20 @@ if cbr computers --help >/dev/null 2>&1; then
   wait $daemon || true
 fi
 
+if cbr dotfiles --help >/dev/null 2>&1; then
+  echo "== dot files and the list of programs"
+  mkdir -p "$work/me/.config/x" "$work/me/.cache" "$work/me/Documents"
+  echo setting | tee "$work/me/.bashrc" "$work/me/.config/x/x.conf" "$work/me/.cache/x" "$work/me/Documents/x" >/dev/null
+  cbr -c "$work/cbr.toml" dotfiles --home "$work/me"
+  cbr -c "$work/cbr.toml" run dotfiles
+  cbr -c "$work/cbr.toml" restore -r r latest --job dotfiles -t "$work/new"
+  me="$work/new$work/me"
+  cmp "$work/me/.bashrc" "$me/.bashrc" && cmp "$work/me/.config/x/x.conf" "$me/.config/x/x.conf"
+  [ ! -e "$me/.cache" ] && [ ! -e "$me/Documents" ]
+  head -n 5 "$work/new/databases/command/programs.txt"
+  [ -s "$work/new/databases/command/programs.txt" ]
+fi
+
 echo "== uninstall"
 "${remove[@]}"
 [ ! -e /usr/bin/cbr ] && [ ! -e /usr/bin/cbr-desktop ]

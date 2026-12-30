@@ -623,6 +623,35 @@ pub async fn save_job(runner: &JobRunner, name: &str, form: JobForm, new: bool) 
     })
 }
 
+/// Add the job of `cbr dotfiles`, or make it new.
+pub fn set_dotfiles(file: &Path, home: &Path, user: Option<&str>, repository: &str, schedule: &str) -> Result<Config> {
+    use crate::dotfiles;
+    edit(file, |doc| {
+        let t = table(doc, &["jobs", dotfiles::JOB])?;
+        set(t, "repository", Some(repository));
+        set(t, "sources", texts(&[home.display().to_string()]));
+        set(t, "exclude", texts(&dotfiles::exclude(home)));
+        set(t, "schedule", Some(schedule));
+        // Laptops are often off when a backup is due.
+        set(t, "catch_up", Some(true));
+        let mut programs = Table::new();
+        set(&mut programs, "type", Some("command"));
+        set(&mut programs, "name", Some("programs.txt"));
+        set(&mut programs, "command", Some(dotfiles::list_programs(user)));
+        let mut list = ArrayOfTables::new();
+        list.push(programs);
+        t.insert("databases", Item::ArrayOfTables(list));
+        if !t.contains_key("retention") {
+            set(t, "prune", Some(true));
+            let keep = table(doc, &["jobs", dotfiles::JOB, "retention"])?;
+            for (rule, n) in [("keep_daily", 14), ("keep_weekly", 8), ("keep_monthly", 24)] {
+                set(keep, rule, Some(n));
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Stop a job. Its backups stay.
 pub async fn remove_job(runner: &JobRunner, name: &str) -> Result<()> {
     let _one = EDITING.lock().await;

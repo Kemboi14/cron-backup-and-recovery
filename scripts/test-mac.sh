@@ -44,6 +44,16 @@ cmp "$work/data/file" "$back"
 [ "$(xattr -p com.apple.metadata:kMDItemComment "$back")" = 'a note' ]
 cmp "$work/data/café" "$(dirname "$back")/café"
 
+echo "== dot files and the list of programs"
+mkdir -p "$work/me/.config" "$work/me/Documents"
+echo setting | tee "$work/me/.zshrc" "$work/me/.config/x" "$work/me/Documents/x" >/dev/null
+cbr dotfiles --home "$work/me"
+cbr run dotfiles
+cbr restore -r r latest --job dotfiles -t "$work/new"
+cmp "$work/me/.zshrc" "$work/new$work/me/.zshrc" && cmp "$work/me/.config/x" "$work/new$work/me/.config/x"
+[ ! -e "$work/new$work/me/Documents" ]
+grep '^# brew' "$work/new/databases/command/programs.txt"
+
 echo "== report to a central computer, over an update of the package"
 sudo /usr/local/bin/cbr https --on 127.0.0.1:8485
 sudo installer -pkg "$1" -target /

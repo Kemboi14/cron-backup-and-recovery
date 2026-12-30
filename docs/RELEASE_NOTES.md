@@ -1,8 +1,14 @@
-**cbr 0.18 runs on Macs.** The same service, app and dashboard as on Linux and Windows.
+**cbr 0.19 keeps your dot files,** so that a new computer can feel like the old one.
 
 cbr backs up files, databases, disks and virtual machines on Linux, Windows and macOS. Backups are
 encrypted, nothing is stored twice, and they go to local disks, servers or cloud storage. You manage it
 in its own app or in the browser.
+
+## New in 0.19
+
+* **`cbr dotfiles`** adds a daily backup of the settings in your home folder, such as `.bashrc`, `.config`
+  and `.ssh`, without caches. It also saves the list of programs you installed, so that you can install
+  them again. Works on Linux, macOS and Windows.
 
 ## New in 0.18
 

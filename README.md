@@ -149,6 +149,28 @@ Hetzner, Scaleway, ...), set `endpoint` in the options. Option names match
 [OpenDAL's service options](https://opendal.apache.org/docs/rust/opendal/services/).
 Values can use `${ENV_VAR}` so secrets stay out of the file.
 
+### Dot files
+
+```sh
+cbr dotfiles                  # with sudo, if cbr runs as a service: still your files, not those of root
+cbr run dotfiles              # the first time; later once a day by itself
+```
+
+This adds a job for everything in your home folder that starts with a dot, such as `.bashrc`, `.config`,
+`.gitconfig` and `.ssh`, also what comes later. Caches and downloads that programs get again by themselves
+are left out. The job is written into the config file, where you can change it.
+
+The backup also has `databases/command/programs.txt`: what you installed with apt, dnf, pacman, apk, snap,
+Flatpak and Homebrew, the extensions of VS Code, and on Windows the names of all programs. On a new
+computer, get everything into a folder and take from there what you want:
+
+```sh
+cbr restore -r REPO latest --job dotfiles --target ~/old
+```
+
+`.ssh` and similar folders hold keys, so use a repository with a password. Settings of Mac and Windows
+programs that are not in dot files, in `~/Library` and `AppData`, are not included.
+
 ### Passwords
 
 For each encrypted repository, cbr looks for the password in this order:
@@ -803,6 +825,7 @@ cbr audit                              # who did what; --verify looks for change
 | `stats -r REPO` | Size, dedup ratio |
 | `validate` | Check the config file |
 | `setup` | Make the dashboard ready for managing `cbr` and print its link |
+| `dotfiles [-r REPO] [--home FOLDER] [--schedule CRON]` | Back up dot files and the list of installed programs, see [Dot files](#dot-files) |
 | `undelete -r REPO [--before TIME] [--dry-run]` | Bring back a deleted or overwritten repository from old versions in the bucket |
 | `report [--send]` | Summary of the last 7 days, printed or mailed |
 | `jobs`, `daemon [--web ADDR]`, `history [--job N] [--json]` | Scheduling and dashboard |

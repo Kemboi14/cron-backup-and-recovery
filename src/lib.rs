@@ -14,6 +14,7 @@ pub mod crypto;
 pub mod database;
 pub mod disk;
 pub mod domains;
+pub mod dotfiles;
 pub mod drill;
 pub mod fleet;
 pub mod guest;
