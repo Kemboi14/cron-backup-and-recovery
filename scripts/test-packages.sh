@@ -58,7 +58,8 @@ TOML
 cbr -c "$work/cbr.toml" init -r r --no-encryption
 cbr -c "$work/cbr.toml" run j
 cbr -c "$work/cbr.toml" restore -r r latest -t "$work/out"
-cmp "$work/data/file" "$(find "$work/out" -type f -name file)"
+sum() { sha256sum <"$1"; }
+[ "$(sum "$work/data/file")" = "$(sum "$(find "$work/out" -type f -name file)")" ]
 
 echo "== uninstall"
 "${remove[@]}"
