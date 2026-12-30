@@ -5,9 +5,10 @@
 set -euo pipefail
 version=$1
 arch=$(uname -m)
-export NAME=ci-admin PASSWORD='only for this test 1'
 here=$(cd "$(dirname "$0")" && pwd)
 . /etc/os-release
+# Not before: that file has a NAME too.
+export NAME=ci-admin PASSWORD='only for this test 1'
 echo "== $PRETTY_NAME $arch"
 cd /files
 case $ID in
