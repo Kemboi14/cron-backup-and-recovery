@@ -184,7 +184,8 @@ mod tests {
         assert_eq!(a, place("https://a:1", "AA"));
         assert_ne!(a, place("https://a:1", "AB"));
         assert_ne!(a, place("https://b:1", "AA"));
-        assert!(a.ip().is_loopback() && a.ip() != Ipv4Addr::LOCALHOST);
+        // A Mac has only this one address for itself, so the port tells the computers apart.
+        assert!(a.ip().is_loopback() && (a.ip() != Ipv4Addr::LOCALHOST || cfg!(target_os = "macos")));
     }
 
     /// With the real program, if `CBR_TEST_PROGRAM` says where it is.

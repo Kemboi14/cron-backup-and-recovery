@@ -753,6 +753,7 @@ pub fn sign_up_values(config: &Config) -> Value {
 pub async fn save_sign_up(runner: &JobRunner, form: SignUpForm) -> Result<()> {
     let _one = EDITING.lock().await;
     let domains: Vec<String> = form.domains.iter().map(|d| crate::domains::tidy(d)).collect();
+    crate::domains::check_domains(&domains)?;
     if !domains.is_empty() && runner.config().email.is_none() {
         bail!("first set up e-mail under Alerts: cbr sends a code to each new address");
     }

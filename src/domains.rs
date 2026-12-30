@@ -25,7 +25,18 @@ pub fn tidy(domain: &str) -> String {
 }
 
 pub fn check(config: &Config) -> Result<()> {
-    for d in &config.web.sign_up_domains {
+    check_domains(&config.web.sign_up_domains)?;
+    if !config.web.sign_up_domains.is_empty() && config.email.is_none() {
+        bail!("sign_up_domains needs [email]: cbr sends a code to each new address");
+    }
+    if config.web.sign_up_role == Some(users::Role::Admin) {
+        bail!("sign_up_role cannot be admin: make administrators yourself");
+    }
+    Ok(())
+}
+
+pub fn check_domains(all: &[String]) -> Result<()> {
+    for d in all {
         let domain = tidy(d);
         let part = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
         if !domain.contains('.') || !domain.split('.').all(part) {
@@ -34,12 +45,6 @@ pub fn check(config: &Config) -> Result<()> {
         if PUBLIC.contains(&domain.as_str()) {
             bail!("everyone can get an address at {domain}, so it would let everyone in");
         }
-    }
-    if !config.web.sign_up_domains.is_empty() && config.email.is_none() {
-        bail!("sign_up_domains needs [email]: cbr sends a code to each new address");
-    }
-    if config.web.sign_up_role == Some(users::Role::Admin) {
-        bail!("sign_up_role cannot be admin: make administrators yourself");
     }
     Ok(())
 }
