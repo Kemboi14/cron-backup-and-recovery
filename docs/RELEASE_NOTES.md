@@ -1,9 +1,18 @@
-**cbr 0.16 shows the backups of all your computers on one page.** See what failed, start a backup from
-there, and be told when a computer goes silent.
+**cbr 0.17 tells you when a backup is too old, whatever the reason.** Also when nothing failed because
+nothing ran at all.
 
 cbr backs up files, databases, disks and virtual machines on Linux and Windows. Backups are encrypted,
 nothing is stored twice, and they go to local disks, servers or cloud storage. You manage it in its own
 app or in the browser.
+
+## New in 0.17
+
+* **Oldest allowed backup.** Say for each job how old its newest backup may get, for example 30 hours
+  for a daily one. You are told when it gets older, and again when there is a new one. Set it in the
+  job, or with `max_age_hours = 30`. It is off until you set it.
+* **One report for all computers.** The mailed report of the central computer now covers the others too,
+  the ones with problems first.
+* **Old versions are marked** in *All computers*, so you see which ones to update.
 
 ## New in 0.16
 

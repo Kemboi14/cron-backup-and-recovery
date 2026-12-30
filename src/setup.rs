@@ -374,6 +374,8 @@ pub struct JobForm {
     catch_up: bool,
     /// Unset: leave it as it is.
     retries: Option<u32>,
+    /// The same.
+    max_age_hours: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -522,7 +524,7 @@ pub fn job_values(job: &JobConfig) -> Value {
             [t] if t.machines.is_empty() => json!({ "on": true, "port": t.port }),
             _ => Value::Null,
         },
-        "retention": job.retention.clone().unwrap_or_default(), "catch_up": job.catch_up, "retries": job.retries,
+        "retention": job.retention.clone().unwrap_or_default(), "catch_up": job.catch_up, "retries": job.retries, "max_age_hours": job.max_age_hours.unwrap_or(0),
         "others": job.disks.len() + job.machines.len(),
     })
 }
@@ -571,6 +573,9 @@ pub async fn save_job(runner: &JobRunner, name: &str, form: JobForm, new: bool) 
         set(t, "catch_up", form.catch_up.then_some(true));
         if let Some(n) = form.retries {
             set(t, "retries", (n > 0).then_some(i64::from(n)));
+        }
+        if let Some(n) = form.max_age_hours {
+            set(t, "max_age_hours", (n > 0).then_some(i64::from(n)));
         }
         let old = take_tables(t, "databases");
         let mut databases = ArrayOfTables::new();

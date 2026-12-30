@@ -1287,8 +1287,10 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             for c in &all {
                 let r = c.report.clone().unwrap_or_default();
                 println!("{:<24} {:<9} {:<20} {:>5}  {}", c.name, c.state, local(c.seen), r.jobs.len(), r.system);
-                for j in r.jobs.iter().filter(|j| j.status == Some(Status::Failed) || j.missed) {
-                    println!("    {}: {}", j.name, if j.status == Some(Status::Failed) { j.message.as_deref().unwrap_or("failed") } else { "missed a scheduled run" });
+                c.troubles().iter().for_each(|t| println!("    {t}"));
+                r.jobs.iter().filter(|j| j.missed).for_each(|j| println!("    {} missed a scheduled run", j.name));
+                if c.outdated {
+                    println!("    has cbr {}, older than this computer", r.version);
                 }
             }
             return Ok(i32::from(all.iter().any(|c| ["silent", "failed"].contains(&c.state))));

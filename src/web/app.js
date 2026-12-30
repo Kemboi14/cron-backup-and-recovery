@@ -202,10 +202,12 @@ function healthOf(jobs, repos) {
   const damaged = repos.filter((r) => r.last_check?.status === "failed");
   if (damaged.length) return ["failed", damaged.length === 1 ? `Repository ${damaged[0].name} needs attention` : `${damaged.length} repositories need attention`, "Its last check failed. Details are listed with the repository."];
   const failed = jobs.filter((j) => stateOf(j) === "failed").length;
+  const late = jobs.filter((j) => j.late && stateOf(j) !== "failed").length;
   const warned = jobs.filter((j) => stateOf(j) === "warning" || (j.missed && stateOf(j) !== "failed")).length;
   const running = jobs.filter((j) => j.running_since).length;
   const never = jobs.filter((j) => stateOf(j) === "never").length;
   if (failed) return ["failed", `${plural(failed, "backup job")} failed`, "See the message below, fix the cause and run the job again."];
+  if (late) return ["failed", `${plural(late, "job has", "jobs have")} no recent backup`, "Run a backup now, and find out what went wrong."];
   if (warned) return ["warning", `${plural(warned, "job needs", "jobs need")} attention`, "Details are listed with each job."];
   if (running) return ["running", `${plural(running, "backup")} running`, "No problems so far."];
   if (never === jobs.length) return ["never", "Ready for the first backup", "Run a job now, or wait for its schedule."];
@@ -281,13 +283,14 @@ function notices(j, missedShown = false) {
   return [
     j.running_since ? runningBox(j)
       : j.last?.messages.length && state !== "success" ? h("div", { className: "extra " + state }, j.last.messages.join("\n")) : null,
+    j.late && h("div", { className: "extra failed" }, `The newest backup is older than ${plural(j.settings.max_age_hours, "hour")}, the most that this job allows.`),
     j.missed && !missedShown && h("div", { className: "extra warning" },
       "A scheduled run was missed, probably because cbr or this computer was off. Run it now, or set catch_up = true for this job."),
   ];
 }
 
 /** 0 failed, 1 needs a look, 2 fine. Uses the last result, so a job does not move when it is started. */
-const rank = (j) => (j.last?.status === "failed" ? 0 : j.last?.status === "warning" || j.missed ? 1 : 2);
+const rank = (j) => (j.last?.status === "failed" || j.late ? 0 : j.last?.status === "warning" || j.missed ? 1 : 2);
 /** Jobs with problems first, otherwise by name. */
 const byUrgency = (jobs) => [...jobs].sort((a, b) => rank(a) - rank(b));
 
@@ -505,6 +508,7 @@ function settingsList(j) {
     (s.pre_command || s.post_command) && ["Commands", [[s.pre_command && "One before", s.post_command && (s.pre_command ? "one after" : "One after")].filter(Boolean).join(" and ") + " the backup"]],
     ["If a run is missed", [s.catch_up ? "It runs when cbr starts again" : "It waits for the next scheduled time"]],
     s.retries > 0 && ["If a run fails", [`cbr tries again ${s.retries === 1 ? "once" : `up to ${s.retries} times`}, after ${plural(s.retry_wait_minutes, "minute")}`]],
+    s.max_age_hours > 0 && ["Oldest allowed backup", [plural(s.max_age_hours, "hour")]],
     ["Restore drills", [j.drill.next ? `Next ${relative(j.drill.next)}` : "Not scheduled"]],
     s.boot_test && ["Boot test", ["Starts virtual machines from the backup in each restore drill"]],
     s.replicas.length && ["Standby copies", [s.replicas.join(", ")]],

@@ -81,9 +81,9 @@ fn payload(url: &str, title: &str, details: &str, whole: Value) -> Value {
 }
 
 /// Say something that is not about a run of this computer, in every way that is configured.
-pub async fn tell(config: &Config, title: &str, text: &str) {
+pub async fn tell(config: &Config, event: &str, title: &str, text: &str) {
     if let Some(url) = &config.general.webhook_url {
-        let whole = json!({ "event": "computers", "hostname": crate::repo::hostname(), "title": title, "text": text });
+        let whole = json!({ "event": event, "hostname": crate::repo::hostname(), "title": title, "text": text });
         if let Err(e) = post(url, title, text, whole).await {
             warn!("webhook notification failed: {e:#}");
         }
@@ -170,12 +170,16 @@ pub fn report(config: &Config, runs: &[JobRun], days: i64) -> (String, String) {
     let findings = readiness::assess(config, runs, Utc::now());
     let problems = findings.iter().filter(|f| f.level == Level::Problem).count();
     let host = crate::repo::hostname();
+    let others = crate::fleet::list(config).unwrap_or_default();
+    let elsewhere = others.iter().filter(|c| ["silent", "failed"].contains(&c.state)).count();
     let subject = match (failed, problems) {
+        (0, 0) if elsewhere > 0 => format!("Backup report for {host}: {elsewhere} other computer(s) need help"),
         (0, 0) => format!("Backup report for {host}: all good"),
         (0, n) => format!("Backup report for {host}: {n} problem(s) to fix"),
         (n, _) => format!("Backup report for {host}: {n} failed run(s)"),
     };
     let mut t = format!("The last {days} days on {host}\n\n");
+    let mut late = 0;
     for name in config.jobs.keys() {
         let of_job: Vec<_> = recent.iter().filter(|r| r.job == *name).collect();
         let count = |s: Status| of_job.iter().filter(|r| r.status == s).count();
@@ -187,8 +191,20 @@ pub fn report(config: &Config, runs: &[JobRun], days: i64) -> (String, String) {
             }
             None => t.push_str("  No backup yet\n"),
         }
+        if crate::late::is_late(name, &config.jobs[name], runs, Utc::now()) {
+            let _ = writeln!(t, "  TOO OLD: a backup is expected every {} hours", config.jobs[name].max_age_hours.unwrap_or(0));
+            late += 1;
+        }
         if let Some(r) = of_job.last().filter(|r| r.status != Status::Success) {
             r.messages.iter().take(3).for_each(|m| { let _ = writeln!(t, "  Last message: {m}"); });
+        }
+        t.push('\n');
+    }
+    if !others.is_empty() {
+        t.push_str("Other computers, the ones with problems first\n");
+        for c in &others {
+            let _ = writeln!(t, "  {:<8} {}, {}", c.state, c.name, c.summary());
+            c.troubles().iter().for_each(|w| { let _ = writeln!(t, "           {w}"); });
         }
         t.push('\n');
     }
@@ -197,6 +213,7 @@ pub fn report(config: &Config, runs: &[JobRun], days: i64) -> (String, String) {
         let mark = match f.level { Level::Ok => "ok     ", Level::Advice => "improve", Level::Problem => "PROBLEM" };
         let _ = writeln!(t, "  {mark}  {}", f.title);
     }
+    let subject = if failed == 0 && late > 0 { format!("Backup report for {host}: {late} backup(s) too old") } else { subject };
     (subject, t)
 }
 

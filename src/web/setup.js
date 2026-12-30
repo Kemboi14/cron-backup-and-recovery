@@ -423,7 +423,7 @@ async function jobForm(existing) {
   if (!repos.length) return [empty("Add storage first", "A job needs a place for its backups.")];
   const job = existing ? await api("setup/jobs/" + part(existing)) : {
     repository: repos[0], copy_to: [], sources: [], databases: [], guests: [], exclude: [], schedule: "0 2 * * *", drill_schedule: "0 14 1 * *",
-    boot_test: { on: false }, retention: { keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, catch_up: true, retries: 2, others: 0 };
+    boot_test: { on: false }, retention: { keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, catch_up: true, retries: 2, max_age_hours: 0, others: 0 };
   const name = text(existing || "", { placeholder: "documents", autofocus: !existing });
 
   const folders = h("div", { className: "stack" });
@@ -464,6 +464,7 @@ async function jobForm(existing) {
   bootMore.hidden = !job.boot_test?.on;
   const catchUp = tick("Catch up after downtime", job.catch_up, "If the computer was off at the time of a backup, it runs as soon as cbr starts.");
   const retries = h("input", { type: "number", min: 0, max: 99, value: job.retries });
+  const maxAge = h("input", { type: "number", min: 0, max: 87600, value: job.max_age_hours });
   const keep = Object.fromEntries([["keep_last", "Newest"], ["keep_daily", "Daily"], ["keep_weekly", "Weekly"], ["keep_monthly", "Monthly"], ["keep_yearly", "Yearly"]]
     .map(([k, label]) => [k, [label, h("input", { type: "number", min: 0, max: 9999, value: job.retention[k] ?? 0 })]]));
 
@@ -474,11 +475,12 @@ async function jobForm(existing) {
     }));
     if (job.retention.keep_hourly) retention.keep_hourly = job.retention.keep_hourly;
     if (!/^\d+$/.test(retries.value || "0")) throw new Error("How often to try again must be a number.");
+    if (!/^\d+$/.test(maxAge.value || "0")) throw new Error("The oldest allowed backup must be a number of hours.");
     const out = {
       repository: main.value, copy_to: [...picked].filter((r) => r !== main.value && repos.includes(r)),
       sources: [...folders.children].map((r) => r.box.value.trim()).filter(Boolean),
       databases: [...databases.children].map((r) => r.value()), guests: [...guests.children].map((r) => r.value()), exclude: exclude.value.split("\n").map((s) => s.trim()).filter(Boolean),
-      schedule: schedule.value(), drill_schedule: drill.value(), retention, catch_up: catchUp.box.checked, retries: Number(retries.value || 0) };
+      schedule: schedule.value(), drill_schedule: drill.value(), retention, catch_up: catchUp.box.checked, retries: Number(retries.value || 0), max_age_hours: Number(maxAge.value || 0) };
     if (job.boot_test) {
       const port = bootPort.value.trim();
       if (boot.box.checked && port && !(/^\d+$/.test(port) && port > 0 && port < 65536)) throw new Error("The port that must answer is a number from 1 to 65535.");
@@ -510,7 +512,8 @@ async function jobForm(existing) {
       : h("p", { className: "help" }, "Add a second storage to keep a copy somewhere else. One of them should be away from this computer.")),
     group("When", null, schedule, drill, h("p", { className: "help" }, "The test restores the newest backup to a scratch folder, checks every file, and deletes it again."),
       job.boot_test ? [boot, bootMore] : h("p", { className: "help" }, "This job starts some of its machines as a test. Change that in the config file."), catchUp,
-      field("If a backup fails, try again this many times", retries, "cbr waits 10 minutes before each try, and tells you only if the last one fails too.")),
+      field("If a backup fails, try again this many times", retries, "cbr waits 10 minutes before each try, and tells you only if the last one fails too."),
+      field("Tell me when the newest backup is older than (hours)", maxAge, "Whatever the reason, also when nothing ran at all. For a daily backup, 30 is a good choice. 0 means never.")),
     group("How long to keep", "Old backups are removed when none of these rules keeps them. All at 0 keeps everything.",
       h("div", { className: "numbers" }, Object.values(keep).map(([label, input]) => field(label, input)))),
   ].filter(Boolean), [mainButton(existing ? "Save changes" : "Save and back up now"), !existing && h("button", { type: "button", onclick: () => save(el, false) }, "Save only"), cancel(existing ? "#job/" + part(existing) : "#setup")].filter(Boolean),

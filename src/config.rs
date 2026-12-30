@@ -289,6 +289,8 @@ pub struct JobConfig {
     pub retries: u32,
     /// Minutes to wait before each of these tries. Default: 10.
     pub retry_wait_minutes: Option<u32>,
+    /// Tell when the newest backup is older than this, whatever the reason. Unset or 0 = never.
+    pub max_age_hours: Option<u32>,
     pub webhook_url: Option<String>,
     pub webhook_on: Option<WebhookOn>,
     /// When the daemon tests a restore of the newest backup (cron expression). Unset = never.

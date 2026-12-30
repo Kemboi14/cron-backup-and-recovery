@@ -19,6 +19,7 @@ pub mod https;
 pub mod hypervisor;
 pub mod image;
 pub mod kit;
+pub mod late;
 pub mod maintenance;
 pub mod meta;
 pub mod model;

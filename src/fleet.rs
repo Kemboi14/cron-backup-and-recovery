@@ -62,6 +62,8 @@ pub struct JobState {
     pub missed: bool,
     /// It failed, but is tried again soon.
     pub again: bool,
+    /// The newest backup is older than the job allows.
+    pub late: bool,
     pub finished: Option<DateTime<Utc>>,
     pub last_backup: Option<DateTime<Utc>>,
     pub next_run: Option<DateTime<Utc>>,
@@ -93,6 +95,7 @@ pub fn report(config: &Config, runs: &[JobRun], running: &HashSet<String>) -> Re
             running: active,
             missed: !active && schedule.as_ref().zip(run).is_some_and(|(s, r)| scheduler::missed_run(s, r.started, grace)),
             again: run.is_some_and(|r| r.again),
+            late: crate::late::is_late(name, job, runs, Utc::now()),
             finished: run.map(|r| r.finished),
             last_backup: backup.map(|r| r.finished),
             next_run: schedule.and_then(|s| s.upcoming(Local).next()).map(|t| t.with_timezone(&Utc)),
@@ -139,12 +142,13 @@ impl Report {
     fn failures(&self) -> Vec<(String, String)> {
         let jobs = self.jobs.iter().filter(|j| j.status == Some(Status::Failed) && !j.again && !j.running);
         jobs.map(|j| (j.name.clone(), format!("backup of {} failed{}", j.name, j.message.as_ref().map(|m| format!(": {m}")).unwrap_or_default())))
+            .chain(self.jobs.iter().filter(|j| j.late && !j.running).map(|j| (format!("late:{}", j.name), format!("{} has no recent backup", j.name))))
             .chain(self.damaged.iter().map(|r| (format!("{CHECK_PREFIX}{r}"), format!("the check of the repository {r} failed"))))
             .collect()
     }
 
     fn state(&self) -> &'static str {
-        if self.jobs.iter().any(|j| j.status == Some(Status::Failed)) || !self.damaged.is_empty() {
+        if self.jobs.iter().any(|j| j.late || j.status == Some(Status::Failed)) || !self.damaged.is_empty() {
             "failed"
         } else if self.jobs.iter().all(|j| j.status.is_none()) {
             "never"
@@ -213,7 +217,35 @@ pub struct Computer {
     pub state: &'static str,
     /// Jobs that start with the next report.
     pub starting: BTreeSet<String>,
+    /// It has an older cbr than this computer.
+    pub outdated: bool,
     pub report: Option<Report>,
+}
+
+impl Computer {
+    /// Jobs, newest backup and version in one line.
+    pub fn summary(&self) -> String {
+        let Some(r) = &self.report else { return "has not reported yet".into() };
+        let newest = r.jobs.iter().filter_map(|j| j.last_backup).max();
+        let newest = newest.map_or("no backup yet".into(), |t| format!("newest backup {}", t.with_timezone(&Local).format("%Y-%m-%d %H:%M")));
+        format!("{} job(s), {newest}, cbr {}{}", r.jobs.len(), r.version, if self.outdated { " (old)" } else { "" })
+    }
+
+    /// What is wrong, for people.
+    pub fn troubles(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.state == "silent" {
+            out.push(format!("no contact since {}", self.seen.with_timezone(&Local).format("%Y-%m-%d %H:%M")));
+        }
+        out.extend(self.report.iter().flat_map(|r| r.failures()).map(|(_, text)| text));
+        out
+    }
+}
+
+/// Whether version `a` came before `b`.
+fn older(a: &str, b: &str) -> bool {
+    let parts = |v: &str| v.split('.').map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<_>>>();
+    matches!((parts(a), parts(b)), (Some(a), Some(b)) if a < b)
 }
 
 fn dir(config: &Config) -> PathBuf {
@@ -403,7 +435,8 @@ pub fn list(config: &Config) -> Result<Vec<Computer>> {
             Some(r) => r.state(),
             None => "never",
         };
-        Computer { id, name: m.name, joined: m.joined, seen, state, starting: c.start, report: c.report }
+        let outdated = c.report.as_ref().is_some_and(|r| older(&r.version, env!("CARGO_PKG_VERSION")));
+        Computer { id, name: m.name, joined: m.joined, seen, state, starting: c.start, outdated, report: c.report }
     }).collect();
     let rank = |c: &Computer| ["silent", "failed", "warning", "never", "success"].iter().position(|s| *s == c.state);
     all.sort_by_key(|c| (rank(c), c.name.to_lowercase()));
@@ -682,7 +715,7 @@ async fn watching(runner: &Arc<JobRunner>, mut stop: watch::Receiver<bool>) {
                     [one] => one.chars().take(150).collect(),
                     many => format!("Backups on other computers: {} messages", many.len()),
                 };
-                notify::tell(&config, &title, &news.join("\n")).await;
+                notify::tell(&config, "computers", &title, &news.join("\n")).await;
             }
             Err(e) => warn!("could not look after the other computers: {e:#}"),
         }
@@ -797,6 +830,25 @@ mod tests {
         assert!(news(&c, long_ago).unwrap().is_empty());
         send(&c, &key, Status::Failed, false);
         assert_eq!(news(&c, long_ago).unwrap(), ["web: reports again"]);
+    }
+
+    #[test]
+    fn versions_and_late_backups() {
+        assert!(older("0.9.1", "0.16.0") && older("0.16.0", "0.16.1"));
+        assert!(!older("0.16.0", "0.16.0") && !older("1.0.0", "0.16.0") && !older("", "0.16.0") && !older("x", "0.16.0"));
+
+        let (_tmp, c) = place();
+        let code = new_link(&c, 1, "me", false).unwrap();
+        let key = enter(&c, &code, "web", None).unwrap().key;
+        let job = JobState { name: "docs".into(), status: Some(Status::Success), late: true, ..Default::default() };
+        let r = Report { version: "0.1.0".into(), jobs: vec![job], ..Default::default() };
+        receive(&c, &key, &serde_json::to_vec(&r).unwrap()).unwrap().unwrap();
+        let web = &list(&c).unwrap()[0];
+        assert!(web.outdated && web.state == "failed", "{web:?}");
+        assert_eq!(news(&c, Utc::now()).unwrap(), ["web: docs has no recent backup"]);
+        let (subject, text) = notify::report(&c, &[], 7);
+        assert!(subject.contains("need help") || subject.contains("to fix"), "{subject}");
+        assert!(text.contains("web, 1 job(s), no backup yet, cbr 0.1.0 (old)") && text.contains("docs has no recent backup"), "{text}");
     }
 
     #[test]

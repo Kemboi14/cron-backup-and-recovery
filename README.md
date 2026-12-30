@@ -165,6 +165,7 @@ or after a run started by hand. `pre_command` and `post_command` run each time.
 | `hook_timeout_secs` | Stop a command that runs longer than this (default: no limit) |
 | `catch_up` | Make up for a missed run when the daemon starts |
 | `retries`, `retry_wait_minutes` | Try a failed scheduled run again so often (default: 0), after so many minutes (default: 10) |
+| `max_age_hours` | Tell when the newest backup is older than this, whatever the reason, even if nothing ran at all (default: never) |
 | `drill_schedule` | When the daemon tests a restore of the newest backup (cron expression, e.g. `"@monthly"`) |
 | `drill_repository` | Test the restore from this copy instead of `repository` |
 | `drill_include` | Restore only these paths in a drill, for jobs too big for a full one |
@@ -226,7 +227,12 @@ report_schedule = "0 8 * * MON"   # summary of the last 7 days
 
 `webhook_url` in `[general]` or a job posts to a chat or your own service. Incoming webhooks of
 Slack, Microsoft Teams, Discord and Google Chat get readable text, all others the result as JSON.
-`cbr report` prints the summary, `cbr report --send` mails it.
+`cbr report` prints the summary, `cbr report --send` mails it. On a central computer it also covers
+[all others](#all-computers-on-one-page).
+
+Set `max_age_hours` on jobs that matter, e.g. `30` for a daily one: you are told once when the newest
+backup gets older than that, and once when there is a new one. The daemon must be running for this; for
+a computer that is off, a central computer tells you.
 
 ### Protection against ransomware
 
@@ -672,7 +678,7 @@ sudo cbr join "https://NAME:8485/#join=..."
   failed or is silent.
 * The computers connect to the central one, about every minute and whenever a job starts or ends. They
   need no open port. What they send: names and results of jobs, sizes, times, the first line of an
-  error, and open problems from *Emergency*. Not the names of files, and no passwords.
+  error, and open problems from *Emergency*. A computer with an older `cbr` is marked. Not the names of files, and no passwords.
 * The central computer cannot change, restore or read anything on the others. It can only start jobs
   that exist there; `cbr join --watch-only` rules that out too.
 * The link has the fingerprint of the central computer's certificate, so nobody can pose as it. It works

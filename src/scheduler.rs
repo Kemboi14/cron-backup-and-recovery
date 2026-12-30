@@ -631,7 +631,7 @@ pub(crate) fn history_path(config: &Config) -> std::path::PathBuf {
     config.general.state_dir.join("history.jsonl")
 }
 
-fn record_history(config: &Config, run: &JobRun) -> Result<()> {
+pub(crate) fn record_history(config: &Config, run: &JobRun) -> Result<()> {
     let dir = &config.general.state_dir;
     std::fs::create_dir_all(dir)?;
     // Held until the end: several jobs or processes may finish at the same time.
@@ -1006,6 +1006,7 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
     }
     drill::remove_leftovers(&config);
     handles.push(tokio::spawn(crate::fleet::run(runner.clone(), stop_rx.clone())));
+    handles.push(tokio::spawn(crate::late::watch(runner.clone(), stop_rx.clone())));
 
     let stop = shutdown_signal();
     tokio::pin!(stop);

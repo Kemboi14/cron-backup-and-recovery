@@ -46,6 +46,7 @@ function computerRow(c) {
   const wrong = [
     c.state === "silent" && "It has not reported for a while. Is it on, and does cbr run there? What you see here may be old.",
     ...jobs.filter((j) => j.status === "failed" && !j.running).map((j) => `${j.name} failed${j.message ? `: ${j.message}` : ""}`),
+    ...jobs.filter((j) => j.late).map((j) => `${j.name} has no recent backup`),
     ...jobs.filter((j) => j.missed && j.status !== "failed").map((j) => `${j.name} missed a scheduled run`),
     ...(r?.damaged || []).map((d) => `The check of the repository ${d} failed`),
     ...(r?.problems || []).map((p) => `Emergency: ${p}`),
@@ -53,7 +54,7 @@ function computerRow(c) {
   const more = jobs.length > 0 && h("details", { open: openComputers.has(c.id), ontoggle: (e) => (e.target.open ? openComputers.add(c.id) : openComputers.delete(c.id)) },
     h("summary", { "data-focus": "jobs-" + c.id }, plural(jobs.length, "job")), h("div", { className: "set-list" }, jobs.map((j) => computerJob(c, j))));
   return h("article", { className: "job computer" },
-    h("div", { className: "who" }, h("h3", {}, c.name), h("div", { className: "sub" }, r ? `${r.system} · cbr ${r.version}` : "Has not reported yet")),
+    h("div", { className: "who" }, h("h3", {}, c.name), h("div", { className: "sub" }, r ? `${r.system} · cbr ${r.version}${c.outdated ? ", update it" : ""}` : "Has not reported yet")),
     h("div", { className: "state" }, h("span", { className: "status " + look }, icon(look), label)),
     fact("Last backup", newest ? relative(newest) : "None yet", newest && when(newest)),
     fact("Last contact", relative(c.seen), when(c.seen)),

@@ -1049,6 +1049,8 @@ struct JobView<'a> {
     next_run: Option<String>,
     /// A scheduled run did not happen, e.g. because the daemon was not running.
     missed: bool,
+    /// The newest backup is older than `max_age_hours`.
+    late: bool,
     sources: Vec<String>,
     copy_to: &'a [String],
     running_since: Option<DateTime<Utc>>,
@@ -1079,6 +1081,7 @@ struct SettingsView<'a> {
     catch_up: bool,
     retries: u32,
     retry_wait_minutes: u32,
+    max_age_hours: u32,
     pre_command: bool,
     post_command: bool,
     boot_test: bool,
@@ -1118,6 +1121,7 @@ async fn overview(State(st): State<AppState>, Extension(who): Extension<Who>) ->
                     && schedule
                         .zip(s.last)
                         .is_some_and(|(sch, last)| scheduler::missed_run(&sch, last.started, grace)),
+                late: crate::late::is_late(name, job, &runs, Utc::now()),
                 sources: job
                     .sources
                     .iter()
@@ -1154,6 +1158,7 @@ async fn overview(State(st): State<AppState>, Extension(who): Extension<Who>) ->
                     catch_up: job.catch_up,
                     retries: job.retries,
                     retry_wait_minutes: job.retry_wait_minutes.unwrap_or(10),
+                    max_age_hours: job.max_age_hours.unwrap_or(0),
                     pre_command: job.pre_command.is_some(),
                     post_command: job.post_command.is_some(),
                     boot_test: !job.boot_test.is_empty(),

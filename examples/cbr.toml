@@ -134,6 +134,7 @@ prune = true                        # reclaim space after retention
 catch_up = true                     # run at startup if the last run was missed
 retries = 2                         # try a scheduled run again if it fails
 retry_wait_minutes = 10             # wait before each of these tries
+max_age_hours = 30                  # tell when the newest backup is older, whatever the reason
 drill_schedule = "0 14 1 * *"       # monthly: really restore the newest backup, check it, delete it
 drill_repository = "s3"             # from the offsite copy (downloads all of it)
 [jobs.home.retention]
