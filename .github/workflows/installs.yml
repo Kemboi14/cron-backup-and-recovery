@@ -65,9 +65,34 @@ jobs:
           "/c/Program Files/cbr/uninstall.exe" /S
           for _ in $(seq 30); do [ -e "/c/Program Files/cbr/cbr.exe" ] || break; sleep 1; done
           [ ! -e "/c/Program Files/cbr/cbr.exe" ]
+  # Only the newest release stays, and only once it was tried on every system. The tags stay too, so
+  # that an older version can still be built.
+  newest-only:
+    needs: [linux, windows]
+    if: ${{ github.event_name == 'workflow_run' && needs.linux.result == 'success' && needs.windows.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete the older releases
+        env:
+          NEW: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          # The one that was tried must be the one that was just made.
+          [ "$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)" = "$NEW" ]
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --exclude-drafts --json tagName --jq '.[].tagName' >all
+          grep -qxF -- "$NEW" all
+          while read -r tag; do
+            oldest=$(printf '%s\n' "$tag" "$NEW" | sort -V | head -n 1)
+            if [ "$tag" != "$NEW" ] && [ "$oldest" = "$tag" ]; then
+              echo "deleting the release $tag; its tag stays"
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes </dev/null
+            fi
+          done <all
   # So that the result can be read with git alone.
   report:
-    needs: [linux, windows]
+    needs: [linux, windows, newest-only]
     if: ${{ !cancelled() && needs.linux.result != 'skipped' }}
     runs-on: ubuntu-latest
     permissions:
