@@ -1,0 +1,77 @@
+# After each release: download the published files as people do, and try them on every system.
+# Also when this check itself changes; then it takes the latest release.
+name: Installs
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  push:
+    branches: [main]
+    paths: [.github/workflows/installs.yml, scripts/test-packages.sh, scripts/test-installed.sh]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  linux:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        image: ["debian:12", "debian:13", "ubuntu:22.04", "ubuntu:24.04", "fedora:latest", "archlinux:latest"]
+        exclude:
+          # Arch itself is only made for x86_64.
+          - { runner: ubuntu-24.04-arm, image: "archlinux:latest" }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Download the release
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          echo "TAG=$tag" >>"$GITHUB_ENV"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir files
+          cd files && sha256sum -c SHA256SUMS SHA256SUMS-arm64
+      - name: Install, sign in, open the app, back up, restore, uninstall
+        run: docker run --rm -v "$PWD/files:/files:ro" -v "$PWD/scripts:/scripts:ro" "${{ matrix.image }}" bash /scripts/test-packages.sh "${TAG#v}"
+  windows:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install, sign in, open the app, uninstall
+        env:
+          MSYS2_ARG_CONV_EXCL: "/S"
+          NAME: ci-admin
+          PASSWORD: only for this test 1
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir files --pattern "*-setup.exe"
+          export CBR_NEW_ADMIN="$NAME" CBR_NEW_PASSWORD="$PASSWORD"
+          "./files/cbr-$tag-windows-x64-setup.exe" /S
+          [ "$("/c/Program Files/cbr/cbr.exe" --version | tr -d '\r')" = "cbr ${tag#v}" ]
+          scripts/test-installed.sh "/c/Program Files/cbr/cbr-desktop.exe"
+          "/c/Program Files/cbr/uninstall.exe" /S
+          for _ in $(seq 30); do [ -e "/c/Program Files/cbr/cbr.exe" ] || break; sleep 1; done
+          [ ! -e "/c/Program Files/cbr/cbr.exe" ]
+  # So that the result can be read with git alone.
+  report:
+    needs: [linux, windows]
+    if: ${{ !cancelled() && needs.linux.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+      - run: scripts/report-run.sh installs
