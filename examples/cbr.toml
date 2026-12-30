@@ -18,6 +18,8 @@ listen = "127.0.0.1:8484"
 # certificate = "/etc/cbr/web.pem"  # with certificate_key; default: cbr makes its own
 # manage = true                     # change settings and restore from the browser; see `cbr setup`
 # require_two_step = true           # people from `cbr user` must also use a code from their phone
+# stay_signed_in_days = 30          # how long "Keep me signed in" lasts; 0 = do not offer it
+# sign_up = false                   # no "Create an account" on the sign-in page (needs approval anyway)
 
 # [email]
 # server = "smtp.example.com"

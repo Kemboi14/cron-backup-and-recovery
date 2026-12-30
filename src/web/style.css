@@ -390,6 +390,7 @@ dialog.wide { width: min(760px, calc(100vw - 24px)); }
 .account { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 18px; align-items: start; }
 .two-step { margin-top: 16px; }
 .two-step .setup-form { width: 100%; }
+.devices { width: 100%; } .devices .set-row { padding-left: 0; padding-right: 0; }
 .qr { display: block; width: min(232px, 100%); margin: 10px 0; border-radius: 8px; }
 .steps { margin: 0; padding-left: 22px; display: grid; gap: 14px; }
 .key { overflow-wrap: anywhere; }

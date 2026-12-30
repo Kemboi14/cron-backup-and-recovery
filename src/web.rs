@@ -57,6 +57,8 @@ struct AppState {
     sessions: Arc<Sessions>,
     /// Slows down guessing of passwords, by user and by address.
     guesses: Arc<(Brake, Brake)>,
+    /// The same for asking for accounts, by address.
+    signups: Arc<Brake>,
     /// Checking a password takes memory and time: only a few at once.
     checking: Arc<tokio::sync::Semaphore>,
     /// Only this computer can reach the dashboard.
@@ -108,11 +110,13 @@ pub async fn serve(listener: TcpListener, runner: Arc<JobRunner>, token: Option<
 
 impl Dashboard {
     pub fn new(runner: Arc<JobRunner>, token: Option<String>, stop: watch::Receiver<bool>) -> Dashboard {
+        let sessions = Arc::new(Sessions::load(&runner.config()));
         Dashboard(AppState {
             runner,
             token,
-            sessions: Default::default(),
+            sessions,
             guesses: Arc::new((Brake::new(5), Brake::new(30))),
+            signups: Arc::new(Brake::new(10)),
             checking: Arc::new(tokio::sync::Semaphore::new(2)),
             local: false,
             allowed_hosts: Default::default(),
@@ -178,6 +182,8 @@ fn pages(state: AppState) -> Router {
         .route("/api/repositories/{name}/snapshots/{id}/trust", post(trust))
         .route("/api/users", get(people).post(add_person))
         .route("/api/users/{name}", axum::routing::put(change_person).delete(remove_person))
+        .route("/api/requests", get(waiting))
+        .route("/api/requests/{name}", post(approve).delete(decline))
         .route("/api/audit", get(audit_log))
         .route("/api/setup/providers", get(|| async { Json(providers::all()) }))
         .route("/api/setup/storage", post(add_storage))
@@ -202,6 +208,8 @@ fn pages(state: AppState) -> Router {
         .route("/api/account", get(account))
         .route("/api/account/password", axum::routing::put(change_password))
         .route("/api/account/two-step", post(offer_two_step).put(enable_two_step).delete(disable_two_step))
+        .route("/api/account/sessions", get(own_sessions).delete(end_other_sessions))
+        .route("/api/account/sessions/{id}", delete(end_session))
         .route("/api/logout", post(sign_out))
         .route("/api/repositories/{name}/snapshots", get(snapshots))
         .route("/api/repositories/{name}/snapshots/{id}/files", get(files))
@@ -217,6 +225,7 @@ fn pages(state: AppState) -> Router {
         .route("/people.js", get(|| async { asset("text/javascript; charset=utf-8", PEOPLE_JS) }))
         .route("/healthz", get(|| async { Json(json!({ "status": "ok" })) }))
         .route("/api/login", get(ways_in).post(sign_in))
+        .route("/api/signup", post(sign_up))
         .merge(protected)
         .layer(middleware::map_response(security_headers))
         .with_state(state)
@@ -258,6 +267,10 @@ struct Who {
     person: bool,
     two_step: bool,
     from: String,
+    /// The key of the sign-in, for people.
+    session: Option<String>,
+    /// It lasts longer than a restart.
+    stay: bool,
 }
 
 const TOKEN_NAME: &str = "access token";
@@ -275,14 +288,15 @@ async fn identify(st: &AppState, headers: &HeaderMap, from: String) -> std::resu
     let given = bearer(headers);
     if let (Some(given), Some(token)) = (given, &st.token) {
         if users::same(given.as_bytes(), token.as_bytes()) {
-            return Ok(Who { name: TOKEN_NAME.into(), role: Role::Admin, person: false, two_step: false, from });
+            return Ok(Who { name: TOKEN_NAME.into(), role: Role::Admin, person: false, two_step: false, from, session: None, stay: false });
         }
     }
-    let users = users::load(&st.runner.config()).map_err(internal)?;
-    if let Some((name, stamp)) = given.and_then(|t| st.sessions.find(t)) {
+    let config = st.runner.config();
+    let users = users::load(&config).map_err(internal)?;
+    if let Some((key, s)) = given.and_then(|t| st.sessions.find(t, &from, config.web.stay_days())) {
         // Read each time, so that a changed role or password counts at once.
-        if let Some(u) = users.get(&name).filter(|u| u.stamp == stamp) {
-            return Ok(Who { role: u.role, two_step: u.has_two_step(), name, person: true, from });
+        if let Some(u) = users.get(&s.name).filter(|u| u.stamp == s.stamp) {
+            return Ok(Who { role: u.role, two_step: u.has_two_step(), name: s.name, person: true, from, session: Some(key), stay: s.stay });
         }
     }
     if st.token.is_none() && users.is_empty() && st.local {
@@ -290,7 +304,7 @@ async fn identify(st: &AppState, headers: &HeaderMap, from: String) -> std::resu
         if !st.allowed_hosts.iter().any(|h| h == host) {
             return Err(error(StatusCode::FORBIDDEN, "unexpected Host header; set a [web] token to use another host name"));
         }
-        return Ok(Who { name: "anyone on this computer".into(), role: Role::Admin, person: false, two_step: false, from });
+        return Ok(Who { name: "anyone on this computer".into(), role: Role::Admin, person: false, two_step: false, from, session: None, stay: false });
     }
     if given.is_some() {
         warn!("dashboard request from {from} with a wrong token or an old sign-in");
@@ -348,6 +362,8 @@ async fn action(req: &mut Request) -> Option<(&'static str, String)> {
         ("GET" | "HEAD", _) => return None,
         (_, "setup/storage/test" | "setup/guests" | "setup/alerts/test" | "account/two-step") if req.method() == Method::POST => return None,
         (_, "logout") => ("sign out", String::new()),
+        ("DELETE", "account/sessions/{id}") => ("sign out a device", name),
+        ("DELETE", "account/sessions") => ("sign out everywhere else", name),
         (_, "jobs/{name}/run") => ("start a backup", name),
         (_, "jobs/{name}/drill") => ("start a restore drill", name),
         (_, "repositories/{name}/check") => ("start a check", name),
@@ -363,6 +379,8 @@ async fn action(req: &mut Request) -> Option<(&'static str, String)> {
         ("POST", "users") => ("add a user", name),
         ("PUT", "users/{name}") => ("change a user", name),
         ("DELETE", "users/{name}") => ("delete a user", name),
+        ("POST", "requests/{name}") => ("approve an account", name),
+        ("DELETE", "requests/{name}") => ("decline an account", name),
         ("PUT", "account/password") => ("change the own password", name),
         ("PUT", "account/two-step") => ("switch two-step sign-in on", name),
         ("DELETE", "account/two-step") => ("switch two-step sign-in off", name),
@@ -380,10 +398,14 @@ async fn at_least(role: Role, req: Request, next: Next) -> Response {
 
 // ---- signing in and people ------------------------------------------------
 
-/// Whether the sign-in asks for a name or only for the token.
+/// Whether the sign-in asks for a name or only for the token, and how long one can stay.
 async fn ways_in(State(st): State<AppState>) -> Response {
-    match users::load(&st.runner.config()) {
-        Ok(u) => Json(json!({ "users": !u.is_empty() })).into_response(),
+    let config = st.runner.config();
+    match users::load(&config) {
+        Ok(u) => Json(json!({ "users": !u.is_empty(), "stay_days": config.web.stay_days(),
+            // The first person needs the access token, all others an administrator.
+            "first": u.is_empty() && st.token.is_some(), "sign_up": !u.is_empty() && config.web.sign_up.unwrap_or(true) }))
+        .into_response(),
         Err(e) => internal(e),
     }
 }
@@ -393,6 +415,23 @@ struct SignIn {
     user: String,
     password: String,
     code: Option<String>,
+    /// Stay signed in, also after a restart of cbr.
+    #[serde(default)]
+    stay: bool,
+}
+
+/// What a sign-in was made with, in words. Only a hint: anyone can send any text here.
+fn device(headers: &HeaderMap) -> String {
+    let agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let first = |names: &[(&str, &'static str)]| names.iter().find(|(mark, _)| agent.contains(mark)).map(|(_, name)| *name);
+    // The order matters: most of them also claim to be the later ones.
+    let program = first(&[("Edg", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"), ("FxiOS/", "Firefox"), ("Chrome/", "Chrome"), ("CriOS/", "Chrome"), ("Safari/", "Safari"), ("AppleWebKit/", "App")]);
+    let system = first(&[("Android", "Android"), ("iPhone", "iPhone"), ("iPad", "iPad"), ("Windows", "Windows"), ("Mac OS X", "macOS"), ("CrOS", "ChromeOS"), ("Linux", "Linux")]);
+    match (program, system) {
+        (Some(p), Some(s)) => format!("{p} on {s}"),
+        (Some(one), None) | (None, Some(one)) => one.into(),
+        (None, None) => "Another program".into(),
+    }
 }
 
 fn later(wait: std::time::Duration) -> Response {
@@ -413,6 +452,8 @@ async fn sign_in(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
         return error(StatusCode::UNAUTHORIZED, "wrong user name or password");
     }
     let (config, user, coded) = (st.runner.config(), name.clone(), form.code.is_some());
+    let days = config.web.stay_days();
+    let stay = form.stay && days > 0;
     let checked = tokio::task::spawn_blocking(move || {
         let answer = users::check(&config, &user, &form.password, form.code.as_deref())?;
         let stamp = users::load(&config)?.get(&user).map(|u| u.stamp.clone()).unwrap_or_default();
@@ -421,10 +462,12 @@ async fn sign_in(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
     match checked.await.unwrap_or_else(|e| Err(e.into())) {
         Ok((Answer::Welcome, stamp)) => {
             st.guesses.0.succeeded(&name);
-            st.audit(audit::Entry::new(&name, &from, "sign in", "", true)).await;
-            Json(json!({ "token": st.sessions.open(&name, &stamp) })).into_response()
+            let how = if stay { format!("stays signed in for {days} days") } else { String::new() };
+            st.audit(audit::Entry::new(&name, &from, "sign in", &how, true)).await;
+            Json(json!({ "token": st.sessions.open(&name, &stamp, stay, &device(&headers), &from, days) })).into_response()
         }
         Ok((Answer::NeedsCode, _)) => (StatusCode::UNAUTHORIZED, Json(json!({ "error": "", "needs_code": true }))).into_response(),
+        Ok((Answer::Waiting, _)) => error(StatusCode::UNAUTHORIZED, "an administrator has not approved your account yet"),
         Ok((Answer::Wrong, _)) => {
             let blocked = st.guesses.0.failed(&name) | st.guesses.1.failed(&from);
             warn!("wrong sign-in as '{}' from {from}", name.escape_debug());
@@ -436,11 +479,145 @@ async fn sign_in(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
     }
 }
 
-async fn sign_out(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(token) = bearer(&headers) {
-        st.sessions.close(token);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignUp {
+    user: String,
+    password: String,
+    /// The access token, for the first person.
+    token: Option<String>,
+    #[serde(default)]
+    stay: bool,
+}
+
+/// Make an account: at once for the first person, who shows the access token. All others wait
+/// until an administrator approves theirs.
+async fn sign_up(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(form): Json<SignUp>) -> Response {
+    if forged(&Method::POST, &headers) {
+        return error(StatusCode::FORBIDDEN, "missing X-CBR header");
     }
-    Json(json!({})).into_response()
+    let (name, from) = (form.user.trim().to_string(), addr.ip().to_canonical().to_string());
+    let Ok(_turn) = st.checking.acquire().await else { return error(StatusCode::SERVICE_UNAVAILABLE, "cbr is shutting down") };
+    let config = st.runner.config();
+    if let Some(given) = form.token {
+        if let Some(wait) = st.guesses.1.wait(&from) {
+            return later(wait);
+        }
+        if !st.token.as_ref().is_some_and(|t| users::same(t.as_bytes(), given.as_bytes())) {
+            st.guesses.1.failed(&from);
+            warn!("wrong access token for the first account from {from}");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            return error(StatusCode::UNAUTHORIZED, "that is not the access token");
+        }
+        let user = name.clone();
+        let made = st.apart(move |c| {
+            users::add_first(c, &user, &form.password)?;
+            Ok(users::load(c)?.get(&user).map(|u| u.stamp.clone()).unwrap_or_default())
+        });
+        return match made.await {
+            Ok(stamp) => {
+                st.audit(audit::Entry::new(&name, &from, "create the first account", "", true)).await;
+                let days = config.web.stay_days();
+                Json(json!({ "token": st.sessions.open(&name, &stamp, form.stay && days > 0, &device(&headers), &from, days) })).into_response()
+            }
+            Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+        };
+    }
+    if !config.web.sign_up.unwrap_or(true) {
+        return error(StatusCode::FORBIDDEN, "ask an administrator for an account");
+    }
+    match users::load(&config) {
+        Ok(u) if u.is_empty() => return error(StatusCode::FORBIDDEN, "the first account needs the access token"),
+        Ok(_) => {}
+        Err(e) => return internal(e),
+    }
+    if let Some(wait) = st.signups.wait(&from) {
+        let minutes = wait.as_secs().div_ceil(60);
+        return error(StatusCode::TOO_MANY_REQUESTS, format!("too many new accounts from this address. Try again in {minutes} min"));
+    }
+    let (user, address) = (name.clone(), from.clone());
+    match st.apart(move |c| users::ask(c, &user, &form.password, &address)).await {
+        Ok(new) => {
+            st.signups.failed(&from);
+            if new {
+                st.audit(audit::Entry::new(&name, &from, "ask for an account", "", true)).await;
+            } else {
+                warn!("someone at {from} asked for an account with the name '{}', which is taken", name.escape_debug());
+            }
+            // The same answer for a name that is taken, so that names cannot be guessed.
+            (StatusCode::ACCEPTED, Json(json!({ "waiting": true }))).into_response()
+        }
+        Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    }
+}
+
+/// Who waits for an account.
+async fn waiting(State(st): State<AppState>) -> Response {
+    match users::requests(&st.runner.config()) {
+        Ok(all) => Json(all.iter().map(|(name, r)| json!({ "name": name, "asked": r.asked, "from": r.from })).collect::<Vec<_>>()).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    role: Role,
+}
+
+async fn approve(State(st): State<AppState>, Path(name): Path<String>, Json(form): Json<Approval>) -> Response {
+    let detail = Detail(format!("{name} as {}", form.role));
+    let mut res = answer(st.apart(move |c| users::approve(c, &name, form.role)).await);
+    res.extensions_mut().insert(detail);
+    res
+}
+
+async fn decline(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    answer(st.apart(move |c| users::decline(c, &name)).await)
+}
+
+async fn sign_out(State(st): State<AppState>, Extension(who): Extension<Who>) -> Response {
+    match st.sessions.end(|key, _| who.session.as_deref() == Some(key)) {
+        Ok(_) => Json(json!({})).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+/// Where this person is signed in.
+async fn own_sessions(State(st): State<AppState>, Extension(who): Extension<Who>) -> Response {
+    let config = st.runner.config();
+    let days = config.web.stay_days();
+    let stamp = match users::load(&config) {
+        Ok(u) => u.get(&who.name).filter(|_| who.person).map(|u| u.stamp.clone()).unwrap_or_default(),
+        Err(e) => return internal(e),
+    };
+    let own = if who.person { st.sessions.of(&who.name, &stamp, days) } else { Vec::new() };
+    let rows = own.iter().map(|(key, s)| {
+        json!({ "id": Sessions::id(key), "device": s.device, "from": s.from, "began": s.began, "seen": s.seen, "until": s.until(days),
+            "stay": s.stay, "current": who.session.as_ref() == Some(key) })
+    });
+    Json(rows.collect::<Vec<_>>()).into_response()
+}
+
+async fn end_session(State(st): State<AppState>, Extension(who): Extension<Who>, Path(id): Path<String>) -> Response {
+    match st.sessions.end(|key, s| who.person && s.name == who.name && Sessions::id(key) == id) {
+        Ok(gone) => match gone.first() {
+            Some(s) => {
+                let mut res = Json(json!({})).into_response();
+                res.extensions_mut().insert(Detail(format!("{}, last used from {}", s.device, s.from)));
+                res
+            }
+            None => error(StatusCode::NOT_FOUND, "that device is not signed in any more"),
+        },
+        Err(e) => internal(e),
+    }
+}
+
+async fn end_other_sessions(State(st): State<AppState>, Extension(who): Extension<Who>) -> Response {
+    match st.sessions.end(|key, s| who.person && s.name == who.name && who.session.as_deref() != Some(key)) {
+        Ok(gone) => Json(json!({ "ended": gone.len() })).into_response(),
+        Err(e) => internal(e),
+    }
 }
 
 async fn account(State(st): State<AppState>, Extension(who): Extension<Who>) -> Response {
@@ -497,14 +674,21 @@ struct NewPassword {
     new: String,
 }
 
-async fn change_password(State(st): State<AppState>, Extension(who): Extension<Who>, Json(form): Json<NewPassword>) -> Response {
+async fn change_password(State(st): State<AppState>, Extension(who): Extension<Who>, headers: HeaderMap, Json(form): Json<NewPassword>) -> Response {
     let changed = st.own(&who, form.current, move |config, name| {
         users::set_password(config, name, &form.new)?;
         Ok(users::load(config)?.get(name).map(|u| u.stamp.clone()).unwrap_or_default())
     });
     match changed.await {
-        // All sign-ins have ended, also this one: here is a new one.
-        Ok(stamp) => Json(json!({ "token": st.sessions.open(&who.name, &stamp) })).into_response(),
+        // All sign-ins have ended, also this one: here is a new one of the same kind.
+        Ok(stamp) => {
+            // The stamp has ended the old ones already; this only tidies up.
+            if let Err(e) = st.sessions.end(|_, s| s.name == who.name && s.stamp != stamp) {
+                warn!("{e:#}");
+            }
+            let days = st.runner.config().web.stay_days();
+            Json(json!({ "token": st.sessions.open(&who.name, &stamp, who.stay, &device(&headers), &who.from, days) })).into_response()
+        }
         Err(res) => res,
     }
 }
@@ -846,6 +1030,7 @@ async fn overview(State(st): State<AppState>, Extension(who): Extension<Who>) ->
         "operate": who.role >= Role::Operator,
         "restoring": cfg.web.manage && who.role >= Role::Restorer,
         "manage": cfg.web.manage && who.role >= Role::Admin,
+        "requests": if who.role >= Role::Admin { users::requests(cfg).map_or(0, |r| r.len()) } else { 0 },
         "restores": restores,
         "readiness": readiness::assess(cfg, &runs, Utc::now()),
     }))
@@ -1508,6 +1693,17 @@ mod tests {
         assert!(users::same(b"abc", b"abc"));
         assert!(!users::same(b"abc", b"abd"));
         assert!(!users::same(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn devices_have_names() {
+        let name = |agent: &str| device(&HeaderMap::from_iter([(header::USER_AGENT, agent.parse().unwrap())]));
+        assert_eq!(name("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0"), "Edge on Windows");
+        assert_eq!(name("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36"), "Chrome on Android");
+        assert_eq!(name("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"), "Safari on iPhone");
+        assert_eq!(name("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"), "Firefox on Linux");
+        assert_eq!(name("curl/8.5.0"), "Another program");
+        assert_eq!(device(&HeaderMap::new()), "Another program");
     }
 
     #[tokio::test]

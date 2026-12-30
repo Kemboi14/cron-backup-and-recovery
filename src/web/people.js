@@ -17,28 +17,43 @@ const codeInput = (props) => h("input", { type: "text", inputMode: "text", autoc
 async function askSignIn(message) {
   const ways = await fetch("api/login").then((r) => r.json()).catch(() => ({}));
   return new Promise((resolve) => {
-    let byToken = !ways.users;
+    let joining = !!ways.first; // nobody has an account yet: make the first one
+    let byToken = !ways.users && !joining;
     let coded = false;
     const user = h("input", { type: "text", autocomplete: "username", autocapitalize: "none", spellcheck: false });
     const password = h("input", { type: "password", autocomplete: "current-password" });
+    const fresh = secret(), again = secret();
     const code = codeInput();
     const token = h("input", { type: "password", autocomplete: "off" });
+    const stay = ways.stay_days > 0 && tick("Keep me signed in", false, `For ${plural(ways.stay_days, "day")}. Only on a computer that is yours.`);
     const problem = h("p", { className: "error", role: "alert" }, message);
     const about = h("p", {});
     const button = h("button", { className: "primary" }, "Sign in");
     const rows = { user: h("label", {}, "User", user), password: h("label", {}, "Password", password),
-      code: h("label", {}, "Code from the app, or a spare code", code), token: h("label", {}, "Access token", token) };
-    const swap = h("button", { type: "button", className: "link", hidden: !ways.users, onclick: () => { byToken = !byToken; coded = false; problem.textContent = ""; show(); } });
+      fresh: h("label", {}, "Password, at least 10 characters", fresh), again: h("label", {}, "Password again", again),
+      code: h("label", {}, "Code from the app, or a spare code", code), token: h("label", {}, "Access token", token), ...(stay && { stay }) };
+    const swap = h("button", { type: "button", className: "link", onclick: () => { byToken = !byToken; joining = !byToken && !ways.users; coded = false; problem.textContent = ""; show(); } });
+    const join = h("button", { type: "button", className: "link", onclick: () => { joining = !joining; byToken = coded = false; problem.textContent = ""; show(); } });
     const show = () => {
-      rows.user.hidden = rows.password.hidden = byToken || coded;
+      rows.user.hidden = byToken || coded;
+      rows.password.hidden = byToken || coded || joining;
+      rows.fresh.hidden = rows.again.hidden = !joining;
       rows.code.hidden = byToken || !coded;
-      rows.token.hidden = !byToken;
-      swap.textContent = byToken ? "Sign in with a name" : "Use the access token";
-      about.textContent = byToken ? "Enter the access token that `cbr setup` prints on the server.".replaceAll("`", "") : coded ? `Two-step sign-in for ${user.value.trim()}` : "";
+      rows.token.hidden = !byToken && !(joining && ways.first);
+      if (stay) stay.hidden = byToken || coded || (joining && !ways.first);
+      heading.textContent = joining ? "Create an account" : "Sign in";
+      button.textContent = joining ? "Create account" : "Sign in";
+      swap.textContent = !byToken ? "Use the access token" : ways.users ? "Sign in with a name" : "Create an account";
+      swap.hidden = !ways.users && !ways.first;
+      join.textContent = joining ? "I have an account" : "Create an account";
+      join.hidden = !ways.sign_up || byToken;
+      about.textContent = byToken ? "Enter the access token that `cbr setup` prints on the server.".replaceAll("`", "") : coded ? `Two-step sign-in for ${user.value.trim()}`
+        : joining ? (ways.first ? "You are the first one here, so you become the administrator. The access token shows that this is your server: cbr setup prints it." : "An administrator approves it before you can sign in.") : "";
       about.hidden = !about.textContent;
       (byToken ? token : coded ? code : user).focus();
     };
-    const form = h("form", { method: "dialog", noValidate: true }, h("h2", {}, "Sign in"), about, Object.values(rows), problem, button, swap);
+    const heading = h("h2", {});
+    const form = h("form", { method: "dialog", noValidate: true }, heading, about, Object.values(rows), problem, button, join, swap);
     const dialog = h("dialog", { "aria-label": "Sign in" }, form);
     dialog.addEventListener("cancel", (e) => e.preventDefault()); // nothing to see without signing in
     const done = (value) => {
@@ -51,11 +66,25 @@ async function askSignIn(message) {
       e.preventDefault();
       if (byToken) return token.value.trim() ? done(token.value.trim()) : token.focus();
       if (button.disabled) return;
+      if (joining && fresh.value !== again.value) return void (problem.textContent = "The two passwords are different.");
       button.disabled = true;
       problem.textContent = "";
       try {
+        if (joining) {
+          const res = await fetch("api/signup", { method: "POST", headers: { "X-CBR": "1", "Content-Type": "application/json" },
+            body: JSON.stringify({ user: user.value.trim(), password: fresh.value, token: ways.first ? token.value.trim() : null, stay: !!stay && stay.box.checked }) });
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok) return void (problem.textContent = sentence(body.error || `the server answered ${res.status}`));
+          if (body.token) return done(body.token);
+          joining = false;
+          fresh.value = again.value = "";
+          show();
+          about.textContent = "Your request is sent. You can sign in here as soon as an administrator has approved it.";
+          about.hidden = false;
+          return;
+        }
         const res = await fetch("api/login", { method: "POST", headers: { "X-CBR": "1", "Content-Type": "application/json" },
-          body: JSON.stringify({ user: user.value.trim(), password: password.value, code: coded ? code.value.trim() : null }) });
+          body: JSON.stringify({ user: user.value.trim(), password: password.value, code: coded ? code.value.trim() : null, stay: !!stay && stay.box.checked }) });
         const body = await res.json().catch(() => ({}));
         if (res.ok) return done(body.token);
         if (body.needs_code) coded = true;
@@ -142,6 +171,37 @@ async function forceTwoStep() {
 
 // ---- the own account -----------------------------------------------------
 
+/** Where this person is signed in. Returns the panel and a function that loads it again. */
+function devicesPanel() {
+  const list = h("div", { className: "devices" });
+  const others = h("button", { type: "button", hidden: true, onclick: (e) => end(e.target, "account/sessions", "Signed out everywhere else") }, "Sign out everywhere else");
+  const end = async (button, path, message) => {
+    button.disabled = true;
+    try {
+      await api(path, { method: "DELETE" });
+      toast(message);
+    } catch (e) {
+      toast(e.message);
+    }
+    button.disabled = false;
+    fill();
+  };
+  const fill = async () => {
+    try {
+      const all = await api("account/sessions");
+      list.replaceChildren(...all.map((s) => h("div", { className: "set-row" },
+        h("div", {}, h("h4", {}, s.device), h("p", { className: "help" }, [s.current ? "This device" : `Last used ${relative(s.seen)}`, `from ${s.from}`, `signed in until ${when(s.until)}${s.stay ? "" : " or a restart"}`].join(" · "))),
+        !s.current && h("button", { type: "button", "aria-label": `Sign out ${s.device}`, onclick: (e) => end(e.target, "account/sessions/" + part(s.id), `${s.device} is signed out`) }, "Sign out"))));
+      others.hidden = !all.some((s) => !s.current);
+    } catch (e) {
+      list.replaceChildren(h("p", { className: "notice bad" }, e.message));
+    }
+  };
+  fill();
+  return [h("section", { className: "panel form-part two-step" }, h("h3", {}, "Your devices"),
+    h("p", { className: "help" }, "Sign out what you do not know or use any more, and then change your password if someone else may know it."), list, others), fill];
+}
+
 async function renderAccount() {
   const box = $("account");
   if (box.dataset.open) return; // forms are built once
@@ -166,7 +226,9 @@ async function renderAccount() {
       localStorage.setItem(TOKEN, token);
       for (const i of [current, first, second]) i.value = "";
       toast("Password changed. You are signed out everywhere else");
+      fillDevices();
     }));
+  const [devices, fillDevices] = devicesPanel();
   const two = h("section", { className: "panel form-part two-step" }, h("h3", {}, "Two-step sign-in"));
   if (a.two_step) {
     const password = secret({ autocomplete: "current-password" });
@@ -183,19 +245,36 @@ async function renderAccount() {
         try { e.target.replaceWith(await twoStepSteps(() => { toast("Two-step sign-in is on"); again(); })); } catch (err) { toast(err.message); }
       } }, "Set up"));
   }
-  box.replaceChildren(...title(a.name, ROLES.find(([r]) => r === a.role)[1] + "."), h("div", { className: "account" }, passwords, two));
+  box.replaceChildren(...title(a.name, ROLES.find(([r]) => r === a.role)[1] + "."), h("div", { className: "account" }, passwords, two, devices));
 }
 
 // ---- people --------------------------------------------------------------
 
-let people = [];
+let people = [], waiting = [];
 async function loadPeople() {
-  if (overview?.manage) people = await api("users").catch(() => []);
+  if (overview?.manage) [people, waiting] = await Promise.all(["users", "requests"].map((p) => api(p).catch(() => [])));
 }
 
-const peopleRows = (row, link) => (people.length ? people.map((p) => row(p.name, [roleName(p.role), p.two_step ? "two-step sign-in" : "password only", p.last_seen ? `last here ${relative(p.last_seen)}` : "never signed in"].join(" · "),
+/** Decide about someone who made an account on the sign-in page. */
+function requestForm(name) {
+  const r = waiting.find((x) => x.name === name);
+  if (!r) return [empty("Nobody with this name is waiting", "Go back to Setup.")];
+  const role = select(ROLES, "viewer");
+  const path = "requests/" + part(name);
+  const el = formOf([group(null, null, field("Role", role), h("p", { className: "help" }, "Approve only people you know: ask them whether this was them. Restorers and administrators can read everything that is in the backups."))],
+    [mainButton("Approve"), h("button", { type: "button", className: "danger", onclick: async () => {
+      try { await api(path, { method: "DELETE" }); toast(`${name} gets no account`); location.hash = "setup"; } catch (e) { toast(e.message); }
+    } }, "Decline"), cancel()], (f) => f.busy("Saving…", async () => {
+      await api(path, { method: "POST", body: JSON.stringify({ role: role.value }) });
+      toast(`${name} can sign in now`);
+      location.hash = "setup";
+    }));
+  return [...title(name, `Asked for an account ${relative(r.asked)}, from ${r.from}.`), el];
+}
+
+const peopleRows = (row, link) => [...waiting.map((r) => row(r.name, `asks for an account · ${relative(r.asked)} · from ${r.from}`, link("#setup/request/" + part(r.name), "Review", r.name))), ...(people.length ? people.map((p) => row(p.name, [roleName(p.role), p.two_step ? "two-step sign-in" : "password only", p.last_seen ? `last here ${relative(p.last_seen)}` : "never signed in"].join(" · "),
   overview.me.person && overview.me.name === p.name ? h("a", { className: "button", href: "#account" }, "Your account") : link("#setup/person/" + part(p.name), "Change", p.name)))
-  : [empty("Only the access token so far", "Give everyone a name and a role. Then the audit log shows who did what.")]);
+  : [empty("Only the access token so far", "Give everyone a name and a role. Then the audit log shows who did what.")])];
 
 function personForm(name) {
   const p = people.find((x) => x.name === name);

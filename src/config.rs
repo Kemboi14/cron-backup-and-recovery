@@ -70,6 +70,17 @@ pub struct WebConfig {
     /// People (see `cbr user`) must set up two-step sign-in before they can do anything.
     #[serde(default)]
     pub require_two_step: bool,
+    /// How many days people can stay signed in if they choose to. 0 = not offered. Default: 30.
+    pub stay_signed_in_days: Option<u32>,
+    /// Offer "Create an account" on the sign-in page. An administrator must approve each one.
+    /// Default: true.
+    pub sign_up: Option<bool>,
+}
+
+impl WebConfig {
+    pub fn stay_days(&self) -> u32 {
+        self.stay_signed_in_days.unwrap_or(30)
+    }
 }
 
 /// `[email]`: send job results and reports by e-mail.
@@ -362,6 +373,9 @@ impl Config {
         }
         if self.web.manage && self.web.token.is_none() {
             bail!("[web] manage = true needs a token");
+        }
+        if self.web.stay_days() > 365 {
+            bail!("[web] stay_signed_in_days must be between 0 and 365");
         }
         if let Some(b) = &self.backint {
             if !self.repositories.contains_key(&b.repository) {

@@ -279,6 +279,142 @@ async fn two_step_sign_in_can_be_required() {
     assert_eq!(ann.call("GET", "metrics", Value::Null).await.0, StatusCode::NOT_FOUND);
 }
 
+/// Staying signed in, and the list of the own devices.
+#[tokio::test(flavor = "multi_thread")]
+async fn people_see_and_end_their_sign_ins() {
+    let s = start_with(None, |c| {
+        for name in ["ann", "bob"] {
+            cron_backup_recovery::users::add(c, name, cron_backup_recovery::users::Role::Viewer, "correct horse").unwrap();
+        }
+    })
+    .await;
+    assert_eq!(s.json("/api/login").await["stay_days"], 30);
+    let at = &s;
+    let enter = |user: &'static str, stay: bool| async move {
+        let (status, v) = sign_in(at, json!({ "user": user, "password": "correct horse", "stay": stay })).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        Person { s: at, token: v["token"].as_str().unwrap().into() }
+    };
+    let (home, work, phone, bob) = (enter("ann", true).await, enter("ann", false).await, enter("ann", true).await, enter("bob", true).await);
+    let list = home.call("GET", "account/sessions", Value::Null).await.1;
+    let list = list.as_array().unwrap();
+    assert_eq!((list.len(), list.iter().filter(|d| d["current"] == true).count(), list.iter().filter(|d| d["stay"] == true).count()), (3, 1, 2));
+    assert!(!json!(list).to_string().contains(&home.token));
+
+    // One device; nobody can end those of someone else.
+    let of_work = work.call("GET", "account/sessions", Value::Null).await.1;
+    let id = of_work.as_array().unwrap().iter().find(|d| d["current"] == true).unwrap()["id"].as_str().unwrap().to_string();
+    let path = format!("account/sessions/{id}");
+    assert_eq!(bob.call("DELETE", &path, Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(work.call("GET", "overview", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(home.call("DELETE", &path, Value::Null).await.0, StatusCode::OK);
+    assert_eq!(work.call("GET", "overview", Value::Null).await.0, StatusCode::UNAUTHORIZED);
+
+    // All others.
+    assert_eq!(home.call("DELETE", "account/sessions", Value::Null).await.1["ended"], 1);
+    assert_eq!(phone.call("GET", "overview", Value::Null).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(bob.call("GET", "overview", Value::Null).await.0, StatusCode::OK);
+
+    // A new password ends them all and keeps the choice to stay.
+    let (status, v) = home.call("PUT", "account/password", json!({ "current": "correct horse", "new": "battery staple" })).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(home.call("GET", "overview", Value::Null).await.0, StatusCode::UNAUTHORIZED);
+    let home = Person { s: &s, token: v["token"].as_str().unwrap().into() };
+    let list = home.call("GET", "account/sessions", Value::Null).await.1;
+    assert_eq!((list.as_array().unwrap().len(), &list[0]["stay"]), (1, &true.into()));
+    let saved = || std::fs::read_to_string(s._tmp.path().join("state/sessions.json")).unwrap();
+    assert!(saved().contains("\"ann\"") && !saved().contains(&home.token));
+    assert_eq!(home.call("POST", "logout", Value::Null).await.0, StatusCode::OK);
+    assert!(!saved().contains("\"ann\"") && saved().contains("\"bob\""));
+}
+
+/// The first account with the access token, all others with approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn people_can_sign_up() {
+    const TOKEN: &str = "sesame-sesame-sesame";
+    let s = start_with(Some(TOKEN), |c| {
+        c.web.manage = true;
+        c.web.token = Some(TOKEN.into());
+    })
+    .await;
+    let at = &s;
+    let post = |body: Value| async move {
+        let res = at.http.post(format!("{}/api/signup", at.base)).header("X-CBR", "1").json(&body).send().await.unwrap();
+        (res.status(), res.json::<Value>().await.unwrap_or(Value::Null))
+    };
+    let ways = s.json("/api/login").await;
+    assert_eq!((&ways["first"], &ways["sign_up"]), (&true.into(), &false.into()));
+    let new = |user: &str, token: Option<&str>| json!({ "user": user, "password": "correct horse", "token": token });
+    assert_eq!(post(new("ann", None)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(new("ann", Some("wrong"))).await.0, StatusCode::UNAUTHORIZED);
+    let (status, v) = post(new("ann", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let ann = Person { s: &s, token: v["token"].as_str().unwrap().into() };
+    assert_eq!(ann.call("GET", "account", Value::Null).await.1["role"], "admin");
+    assert_eq!(post(new("eve", Some(TOKEN))).await.0, StatusCode::UNPROCESSABLE_ENTITY, "only once");
+    let ways = s.json("/api/login").await;
+    assert_eq!((&ways["first"], &ways["sign_up"]), (&false.into(), &true.into()));
+
+    // The same answer whether the name is free or not.
+    let (first, taken) = (post(new("bob", None)).await, post(new("ann", None)).await);
+    assert_eq!(first.0, StatusCode::ACCEPTED);
+    assert_eq!(first, taken);
+    let role = json!({ "user": "mallory", "password": "correct horse", "role": "admin" });
+    assert_eq!(post(role).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, v) = sign_in(&s, json!({ "user": "bob", "password": "correct horse" })).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(v["token"].is_null() && v["error"].as_str().unwrap().contains("approved"));
+
+    let list = ann.call("GET", "requests", Value::Null).await.1;
+    assert_eq!((list.as_array().unwrap().len(), &list[0]["name"]), (1, &"bob".into()));
+    assert_eq!(ann.call("GET", "overview", Value::Null).await.1["requests"], 1);
+    assert_eq!(ann.call("POST", "requests/bob", json!({ "role": "viewer" })).await.0, StatusCode::OK);
+    let (status, v) = sign_in(&s, json!({ "user": "bob", "password": "correct horse" })).await;
+    assert_eq!(status, StatusCode::OK);
+    let bob = Person { s: &s, token: v["token"].as_str().unwrap().into() };
+    post(new("eve", None)).await;
+    assert_eq!(bob.call("GET", "requests", Value::Null).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(bob.call("POST", "requests/eve", json!({ "role": "admin" })).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(bob.call("GET", "overview", Value::Null).await.1["requests"], 0);
+    assert_eq!(ann.call("DELETE", "requests/eve", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(sign_in(&s, json!({ "user": "eve", "password": "correct horse" })).await.0, StatusCode::UNAUTHORIZED);
+
+    let mut last = StatusCode::OK;
+    for i in 0..10 {
+        last = post(new(&format!("many{i}"), None)).await.0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    let log = ann.call("GET", "audit?limit=500", Value::Null).await.1.to_string();
+    assert!(log.contains("create the first account") && log.contains("ask for an account") && log.contains("bob as viewer"));
+    assert!(!log.contains("correct horse"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_up_can_be_switched_off() {
+    let s = start_with(None, |c| {
+        c.web.sign_up = Some(false);
+        cron_backup_recovery::users::add(c, "ann", cron_backup_recovery::users::Role::Viewer, "correct horse").unwrap();
+    })
+    .await;
+    assert_eq!(s.json("/api/login").await["sign_up"], false);
+    let res = s.http.post(format!("{}/api/signup", s.base)).header("X-CBR", "1").json(&json!({ "user": "bob", "password": "correct horse" })).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn staying_signed_in_can_be_switched_off() {
+    let s = start_with(None, |c| {
+        c.web.stay_signed_in_days = Some(0);
+        cron_backup_recovery::users::add(c, "ann", cron_backup_recovery::users::Role::Viewer, "correct horse").unwrap();
+    })
+    .await;
+    assert_eq!(s.json("/api/login").await["stay_days"], 0);
+    let v = sign_in(&s, json!({ "user": "ann", "password": "correct horse", "stay": true })).await.1;
+    let ann = Person { s: &s, token: v["token"].as_str().unwrap().into() };
+    assert_eq!(ann.call("GET", "account/sessions", Value::Null).await.1[0]["stay"], false);
+    assert!(!s._tmp.path().join("state/sessions.json").exists());
+}
+
 /// The encrypted address: always with a sign-in, and shared with the other one.
 #[tokio::test(flavor = "multi_thread")]
 async fn over_https() {

@@ -73,6 +73,14 @@ enum UserCommand {
         #[arg(long, value_enum, default_value = "viewer")]
         role: Role,
     },
+    /// Let someone in who made an account on the sign-in page
+    Approve {
+        name: String,
+        #[arg(long, value_enum, default_value = "viewer")]
+        role: Role,
+    },
+    /// Refuse someone who made an account on the sign-in page
+    Decline { name: String },
     /// Change what someone may do
     Role {
         name: String,
@@ -1238,6 +1246,9 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             let (action, target) = match what {
                 UserCommand::List => {
                     let all = users::load(&config)?;
+                    for (name, r) in users::requests(&config)? {
+                        println!("{name} asked for an account on {} from {}: cbr user approve {name} --role ROLE", local(r.asked), r.from);
+                    }
                     if all.is_empty() {
                         println!("nobody yet; add someone with `cbr user add NAME --role admin`");
                         return Ok(0);
@@ -1252,6 +1263,16 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                     users::add(&config, &name, role, &new_user_password(&name)?)?;
                     println!("{name} can sign in to the dashboard as {role}");
                     ("add a user", format!("{name} as {role}"))
+                }
+                UserCommand::Approve { name, role } => {
+                    users::approve(&config, &name, role)?;
+                    println!("{name} can sign in to the dashboard as {role}");
+                    ("approve an account", format!("{name} as {role}"))
+                }
+                UserCommand::Decline { name } => {
+                    users::decline(&config, &name)?;
+                    println!("{name} gets no account");
+                    ("decline an account", name)
                 }
                 UserCommand::Role { name, role } => {
                     users::set_role(&config, &name, role)?;

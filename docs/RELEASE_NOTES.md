@@ -1,49 +1,78 @@
-Backups for Linux and Windows: files, databases, disks and virtual machines, encrypted and without
-storing anything twice, to local disks, servers and cloud storage. With its own app, and a dashboard in the browser.
+**cbr 0.14 makes signing in easier.** People can create their own account, stay signed in, and see
+every device that is signed in as them.
 
-## Install
+cbr backs up files, databases, disks and virtual machines on Linux and Windows. Backups are encrypted,
+nothing is stored twice, and they go to local disks, servers or cloud storage. You manage it in its own
+app or in the browser.
 
-* **Windows:** open `cbr-…-windows-x64-setup.exe`. It asks for a name and password for the app.
-* **Debian, Ubuntu:** `sudo apt install ./cbr_*.deb ./cbr-desktop_*.deb`
-* **Fedora:** `sudo dnf install ./cbr-*.rpm`
-* **Arch:** `sudo pacman -U ./cbr-*.pkg.tar.zst`
+## New in 0.14
 
-Then open *Backup and Recovery* from the menu. On Linux it asks for a name and password the first
-time. `SHA256SUMS` has the checksums. The programs are not signed, so Windows may warn before it
-starts the setup: *More info → Run anyway*.
+* **Create an account on the sign-in page.** New people choose their own name and password. They can
+  do nothing until an administrator approves them and picks a role, under *Setup → People* or with
+  `cbr user approve NAME --role ROLE`.
+* **Easier first start.** If nobody has an account yet, the first person creates the administrator
+  account in the browser, with the access token that `cbr setup` prints.
+* **Keep me signed in.** Tick it to stay signed in for 30 days, also when `cbr` or the computer
+  restarts. Without it, a sign-in ends after 12 hours or at a restart, as before.
+* **Your devices.** Your account page shows where you are signed in and when each device was last used.
+  Sign out one of them, or all others at once.
 
-## New in 0.13
+### Before you update
 
-* **Other computers, encrypted:** `cbr https --on` lets the app on another computer open this one.
-  `cbr` makes its own certificate; the app shows its fingerprint once and then accepts no other.
+Your settings, people, passwords and backups stay as they are. Everyone signs in once more after the
+update. Two things are now on by default. To switch them off, change these in the `[web]` section of
+`cbr.toml`:
 
-## Fixed since 0.12.0
+```toml
+sign_up = false            # nobody can ask for an account on the sign-in page
+stay_signed_in_days = 0    # do not offer "Keep me signed in"; 1 to 365 sets the days
+```
 
-* **Linux app:** started from the menu, it now finds a cbr installed only for your user
-  (`~/.local/bin`) and signs in by itself.
+## Install or update
 
-## New in 0.12
+| System | What to do |
+|---|---|
+| Windows | Open `cbr-…-windows-x64-setup.exe` |
+| Debian, Ubuntu | `sudo apt install ./cbr_*.deb ./cbr-desktop_*.deb` |
+| Fedora | `sudo dnf install ./cbr-*.rpm` |
+| Arch | `sudo pacman -U ./cbr-*.pkg.tar.zst` |
 
-* **Desktop app** with its own window, and installers for Windows and Linux.
-* **People and roles** for the dashboard: viewer, operator, restorer and administrator.
-* **Two-step sign-in** with an authenticator app and spare codes.
-* **Audit log** of sign-ins and changes, which shows when a line was altered.
+Then open *Backup and Recovery* from the menu. On a new computer, choose a name and password: the
+Windows setup asks for them, and on Linux the app does when it first opens.
 
-## New in 0.11
-
-* **Ransomware alarm:** a backup that suddenly looks encrypted is marked, and older backups are kept.
-* **Boot tests:** restore drills start virtual machines and check that they answer.
-* **Standby copies** of VMware machines on a second server.
-* **Restore virtual machines** to VMware, Hyper-V and Proxmox with one command.
-* **Open files** in machine backups with XFS, and in Proxmox archives.
-* **Instant recovery** can keep the changes a machine makes.
+The programs are not signed, so Windows may warn you before the setup starts: choose *More info → Run
+anyway*. To check your download first, compare it with `SHA256SUMS`.
 
 ## How far it is tested
 
-* **Tested on real systems:** backup and restore of files on Linux and Windows, databases
-  (PostgreSQL, MariaDB, Redis, SQLite), S3 storage with object lock on a test server, opening disks
-  made by Linux and Windows, starting a small Linux from its backup.
-* **Tested only against simulators or stand-in programs:** VMware, Hyper-V, Proxmox and SAP HANA.
-  Restore one machine as a test before you depend on it.
-* **Not there:** changed block tracking, tape, continuous replication, single mailboxes or objects
+* **On real systems:** backup and restore of files on Linux and Windows, databases (PostgreSQL,
+  MariaDB, Redis, SQLite), S3 storage with object lock on a test server, opening disks made by Linux
+  and Windows, and starting a small Linux from its backup.
+* **Only against simulators or stand-in programs:** VMware, Hyper-V, Proxmox and SAP HANA. Restore one
+  machine as a test before you depend on it.
+* **Not included:** changed block tracking, tape, continuous replication, single mailboxes or objects
   from Exchange, Active Directory and Microsoft 365, and one dashboard for many computers.
+
+<details>
+<summary>Earlier versions</summary>
+
+**0.13**
+* Other computers, encrypted: `cbr https --on` lets the app on another computer open this one. `cbr`
+  makes its own certificate; the app shows its fingerprint once and then accepts no other.
+
+**0.12**
+* Desktop app with its own window, and installers for Windows and Linux.
+* People and roles for the dashboard: viewer, operator, restorer and administrator.
+* Two-step sign-in with an authenticator app and spare codes.
+* Audit log of sign-ins and changes, which shows when a line was altered.
+* 0.12.1: on Linux, the app started from the menu finds a `cbr` installed only for your user.
+
+**0.11**
+* Ransomware alarm: a backup that suddenly looks encrypted is marked, and older backups are kept.
+* Boot tests: restore drills start virtual machines and check that they answer.
+* Standby copies of VMware machines on a second server.
+* Restore virtual machines to VMware, Hyper-V and Proxmox with one command.
+* Open files in machine backups with XFS, and in Proxmox archives.
+* Instant recovery can keep the changes a machine makes.
+
+</details>

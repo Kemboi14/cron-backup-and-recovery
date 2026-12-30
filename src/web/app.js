@@ -1035,6 +1035,7 @@ async function refresh() {
     $("me").hidden = !data.me.person;
     $("me").textContent = data.me.name;
     document.querySelector('nav a[href="#setup"]').hidden = data.me.person && data.me.role !== "admin";
+    document.querySelector('nav a[href="#setup"]').textContent = data.manage && data.requests ? `Setup (${data.requests})` : "Setup";
     renderHealth(data.jobs, data.repositories);
     renderJobs(data.jobs);
     renderRepos(data.repositories);

@@ -10,7 +10,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -102,25 +102,36 @@ pub fn load(config: &Config) -> Result<Users> {
 
 /// Change the file while nobody else does: the daemon and `cbr user` can run at the same time.
 fn change<T>(config: &Config, work: impl FnOnce(&mut Users) -> Result<T>) -> Result<T> {
+    let _lock = lock(config)?;
+    let mut users = load(config)?;
+    let result = work(&mut users)?;
+    replace(&path(config), &serde_json::to_vec_pretty(&users)?).context("saving the users")?;
+    Ok(result)
+}
+
+fn lock(config: &Config) -> Result<File> {
     let dir = &config.general.state_dir;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let lock = File::create(dir.join("users.lock"))?;
     lock.lock()?;
-    let mut users = load(config)?;
-    let result = work(&mut users)?;
-    let new = dir.join("users.json.new");
+    Ok(lock)
+}
+
+/// Write a private file so that there is always either the old or the new one.
+fn replace(file: &Path, data: &[u8]) -> Result<()> {
+    let new = file.with_extension("json.new");
     let _ = std::fs::remove_file(&new);
-    crate::setup::private_file(&new, &serde_json::to_vec_pretty(&users)?)?;
-    // On Windows this fails for a moment while the dashboard reads the file.
+    crate::setup::private_file(&new, data)?;
+    // On Windows this fails for a moment while someone reads the file.
     let mut tries = 0;
-    while let Err(e) = std::fs::rename(&new, path(config)) {
+    while let Err(e) = std::fs::rename(&new, file) {
         tries += 1;
         if tries > 20 {
-            return Err(e).context("saving the users");
+            return Err(e).with_context(|| format!("replacing {}", file.display()));
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    Ok(result)
+    Ok(())
 }
 
 fn with<T>(config: &Config, name: &str, work: impl FnOnce(&mut User) -> Result<T>) -> Result<T> {
@@ -177,14 +188,101 @@ pub fn add(config: &Config, name: &str, role: Role, password: &str) -> Result<()
     check_name(name)?;
     check_password(name, password)?;
     let password = hash(password)?;
+    change(config, |users| insert(users, name, role, password))
+}
+
+/// The administrator who comes first. Fails once there is anyone.
+pub fn add_first(config: &Config, name: &str, password: &str) -> Result<()> {
+    check_name(name)?;
+    check_password(name, password)?;
+    let password = hash(password)?;
     change(config, |users| {
-        // Two names that look the same would make the audit log useless.
-        if users.keys().any(|n| n.to_lowercase() == name.to_lowercase()) {
-            bail!("there is already a user '{name}'");
+        if !users.is_empty() {
+            bail!("someone has an account already. Sign in, or ask for one");
         }
-        users.insert(name.into(), User { role, password, two_step: None, created: Utc::now(), last_seen: None, stamp: hex::encode(random_bytes::<8>()) });
-        Ok(())
+        insert(users, name, Role::Admin, password)
     })
+}
+
+fn insert(users: &mut Users, name: &str, role: Role, password: Password) -> Result<()> {
+    // Two names that look the same would make the audit log useless.
+    if taken(users, name) {
+        bail!("there is already a user '{name}'");
+    }
+    users.insert(name.into(), User { role, password, two_step: None, created: Utc::now(), last_seen: None, stamp: hex::encode(random_bytes::<8>()) });
+    Ok(())
+}
+
+fn taken<T>(all: &BTreeMap<String, T>, name: &str) -> bool {
+    all.keys().any(|n| n.to_lowercase() == name.to_lowercase())
+}
+
+// ---- asking for an account -------------------------------------------------
+
+/// Someone who made an account on the sign-in page. It opens nothing until an administrator
+/// approves it. Kept in `requests.json`, apart from the users, so that it cannot be mistaken for one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    password: Password,
+    pub asked: DateTime<Utc>,
+    pub from: String,
+}
+
+pub type Requests = BTreeMap<String, Request>;
+
+const REQUEST_DAYS: i64 = 14;
+const MAX_REQUESTS: usize = 50;
+
+fn requests_path(config: &Config) -> PathBuf {
+    config.general.state_dir.join("requests.json")
+}
+
+pub fn requests(config: &Config) -> Result<Requests> {
+    let file = requests_path(config);
+    let mut all: Requests = match std::fs::read(&file) {
+        Ok(data) => serde_json::from_slice(&data).with_context(|| format!("{} is damaged", file.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Requests::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+    };
+    all.retain(|_, r| Utc::now() - r.asked < chrono::Duration::days(REQUEST_DAYS));
+    Ok(all)
+}
+
+fn save_requests(config: &Config, all: &Requests) -> Result<()> {
+    replace(&requests_path(config), &serde_json::to_vec_pretty(all)?).context("saving the requests for accounts")
+}
+
+/// Ask for an account. False if the name is taken: only for the log, as the one who asks must not
+/// learn which names exist.
+pub fn ask(config: &Config, name: &str, password: &str, from: &str) -> Result<bool> {
+    check_name(name)?;
+    check_password(name, password)?;
+    let password = hash(password)?;
+    let _lock = lock(config)?;
+    let mut all = requests(config)?;
+    if taken(&load(config)?, name) || taken(&all, name) {
+        return Ok(false);
+    }
+    if all.len() >= MAX_REQUESTS {
+        bail!("too many people are waiting for an account. Ask an administrator");
+    }
+    all.insert(name.into(), Request { password, asked: Utc::now(), from: from.into() });
+    save_requests(config, &all)?;
+    Ok(true)
+}
+
+pub fn approve(config: &Config, name: &str, role: Role) -> Result<()> {
+    let nobody = || anyhow!("'{name}' is not waiting for an account");
+    change(config, |users| insert(users, name, role, requests(config)?.remove(name).ok_or_else(nobody)?.password))?;
+    // Only now, so that nobody gets lost if saving the users fails.
+    decline(config, name)
+}
+
+pub fn decline(config: &Config, name: &str) -> Result<()> {
+    let _lock = lock(config)?;
+    let mut all = requests(config)?;
+    all.remove(name).with_context(|| format!("'{name}' is not waiting for an account"))?;
+    save_requests(config, &all)
 }
 
 pub fn set_role(config: &Config, name: &str, role: Role) -> Result<()> {
@@ -333,6 +431,8 @@ pub enum Answer {
     Welcome,
     /// The password is right; now the code from the phone.
     NeedsCode,
+    /// The password is right, but nobody has approved the account yet.
+    Waiting,
     Wrong,
 }
 
@@ -344,6 +444,9 @@ pub fn check(config: &Config, name: &str, password: &str, code: Option<&str>) ->
 fn check_at(config: &Config, name: &str, password: &str, code: Option<&str>, now: fn() -> u64) -> Result<Answer> {
     let users = load(config)?;
     let Some(user) = users.get(name) else {
+        if let Some(r) = requests(config)?.get(name) {
+            return Ok(if matches(&r.password, password)? { Answer::Waiting } else { Answer::Wrong });
+        }
         // Takes as long as for a real one, so that names cannot be guessed.
         hash(password)?;
         return Ok(Answer::Wrong);
@@ -425,37 +528,124 @@ impl Brake {
     }
 }
 
-/// Who is signed in. In memory only: a restart of cbr signs everyone out.
-#[derive(Default)]
-pub struct Sessions(Mutex<HashMap<[u8; 32], Session>>);
+/// Who is signed in, by the checksum of the token. A restart of cbr ends the sign-ins, except
+/// those of people who chose to stay signed in: they are in `sessions.json` in the state folder.
+pub struct Sessions {
+    file: PathBuf,
+    all: Mutex<HashMap<String, Session>>,
+}
 
-#[derive(Clone)]
-struct Session {
-    name: String,
-    stamp: String,
-    began: Instant,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub name: String,
+    pub stamp: String,
+    /// Stays signed in, also after a restart.
+    pub stay: bool,
+    /// Such as "Firefox on Linux".
+    pub device: String,
+    /// The address it was last used from.
+    pub from: String,
+    pub began: DateTime<Utc>,
+    pub seen: DateTime<Utc>,
+}
+
+impl Session {
+    /// `days` is how long people may stay signed in now. So a shorter time counts at once.
+    pub fn until(&self, days: u32) -> DateTime<Utc> {
+        self.began + if self.stay { chrono::Duration::days(days.into()) } else { chrono::Duration::hours(12) }
+    }
 }
 
 impl Sessions {
-    const LENGTH: Duration = Duration::from_secs(12 * 3600);
+    /// How exactly `seen` is kept, so that not every request writes the file.
+    const SEEN: chrono::Duration = chrono::Duration::minutes(10);
 
-    pub fn open(&self, name: &str, stamp: &str) -> String {
+    pub fn load(config: &Config) -> Sessions {
+        let file = config.general.state_dir.join("sessions.json");
+        let all = match std::fs::read(&file) {
+            Ok(data) => serde_json::from_slice(&data).unwrap_or_else(|e| {
+                tracing::warn!("{} is damaged, so everyone has to sign in again: {e}", file.display());
+                HashMap::new()
+            }),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("reading {}: {e}. Everyone has to sign in again", file.display());
+                }
+                HashMap::new()
+            }
+        };
+        Sessions { file, all: Mutex::new(all) }
+    }
+
+    fn key(token: &str) -> String {
+        blake3::hash(token.as_bytes()).to_hex().to_string()
+    }
+
+    /// Names a sign-in towards people. Not enough to use it.
+    pub fn id(key: &str) -> &str {
+        key.get(..16).unwrap_or(key)
+    }
+
+    fn save(&self, all: &HashMap<String, Session>) -> Result<()> {
+        let staying: BTreeMap<_, _> = all.iter().filter(|(_, s)| s.stay).collect();
+        std::fs::create_dir_all(self.file.parent().context("no state folder")?)?;
+        replace(&self.file, &serde_json::to_vec_pretty(&staying)?).context("saving the sign-ins")
+    }
+
+    /// Returns the token.
+    pub fn open(&self, name: &str, stamp: &str, stay: bool, device: &str, from: &str, days: u32) -> String {
         let token = hex::encode(random_bytes::<32>());
-        let mut all = self.0.lock().unwrap();
-        all.retain(|_, s| s.began.elapsed() < Self::LENGTH);
-        all.insert(*blake3::hash(token.as_bytes()).as_bytes(), Session { name: name.into(), stamp: stamp.into(), began: Instant::now() });
+        let now = Utc::now();
+        let mut all = self.all.lock().unwrap();
+        all.retain(|_, s| now < s.until(days));
+        all.insert(Self::key(&token), Session { name: name.into(), stamp: stamp.into(), stay, device: device.into(), from: from.into(), began: now, seen: now });
+        if stay {
+            // Then it lasts until the next restart only, which is no reason to keep someone out.
+            if let Err(e) = self.save(&all) {
+                tracing::warn!("{e:#}");
+            }
+        }
         token
     }
 
-    pub fn close(&self, token: &str) {
-        self.0.lock().unwrap().remove(blake3::hash(token.as_bytes()).as_bytes());
+    /// The sign-in with this token and its key.
+    pub fn find(&self, token: &str, from: &str, days: u32) -> Option<(String, Session)> {
+        let (key, now) = (Self::key(token), Utc::now());
+        let mut all = self.all.lock().unwrap();
+        let s = all.get_mut(&key).filter(|s| now < s.until(days))?;
+        let news = now - s.seen >= Self::SEEN || s.from != from;
+        if news {
+            s.seen = now;
+            s.from = from.into();
+        }
+        let found = s.clone();
+        if news && found.stay {
+            if let Err(e) = self.save(&all) {
+                tracing::warn!("{e:#}");
+            }
+        }
+        Some((key, found))
     }
 
-    /// Name and stamp of the person with this token.
-    pub fn find(&self, token: &str) -> Option<(String, String)> {
-        let all = self.0.lock().unwrap();
-        let s = all.get(blake3::hash(token.as_bytes()).as_bytes())?;
-        (s.began.elapsed() < Self::LENGTH).then(|| (s.name.clone(), s.stamp.clone()))
+    /// What this person has open, the last used first.
+    pub fn of(&self, name: &str, stamp: &str, days: u32) -> Vec<(String, Session)> {
+        let now = Utc::now();
+        let all = self.all.lock().unwrap();
+        let mut own: Vec<_> = all.iter().filter(|(_, s)| s.name == name && s.stamp == stamp && now < s.until(days)).map(|(k, s)| (k.clone(), s.clone())).collect();
+        own.sort_by_key(|(_, s)| std::cmp::Reverse(s.seen));
+        own
+    }
+
+    /// End the sign-ins that `which` picks. Returns them. If this cannot be saved it is an error
+    /// and nothing ends, because they would be back after a restart.
+    pub fn end(&self, which: impl Fn(&str, &Session) -> bool) -> Result<Vec<Session>> {
+        let mut all = self.all.lock().unwrap();
+        let (gone, rest): (HashMap<_, _>, HashMap<_, _>) = all.clone().into_iter().partition(|(k, s)| which(k, s));
+        if gone.values().any(|s| s.stay) {
+            self.save(&rest)?;
+        }
+        *all = rest;
+        Ok(gone.into_values().collect())
     }
 }
 
@@ -525,6 +715,93 @@ mod tests {
         assert!(!text.contains("something else") && !text.contains(&spare[1]));
         std::fs::write(path(&c), "{").unwrap();
         assert!(load(&c).is_err(), "a damaged file is not an empty one");
+    }
+
+    #[test]
+    fn asking_for_an_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = config(tmp.path());
+        add_first(&c, "ann", "long enough 1").unwrap();
+        assert_eq!(load(&c).unwrap()["ann"].role, Role::Admin);
+        assert!(add_first(&c, "eve", "long enough 1").is_err());
+
+        assert!(ask(&c, "bob", "short", "::1").is_err());
+        assert!(ask(&c, "bob", "long enough 2", "::1").unwrap());
+        assert!(!ask(&c, "Bob", "long enough 3", "::1").unwrap(), "nobody can change the password of a request");
+        assert!(!ask(&c, "ANN", "long enough 3", "::1").unwrap());
+        assert_eq!(check(&c, "bob", "long enough 2", None).unwrap(), Answer::Waiting);
+        assert_eq!(check(&c, "bob", "long enough 3", None).unwrap(), Answer::Wrong);
+        assert!(!load(&c).unwrap().contains_key("bob"));
+        assert!(!std::fs::read_to_string(requests_path(&c)).unwrap().contains("long enough"));
+
+        approve(&c, "bob", Role::Operator).unwrap();
+        assert_eq!(check(&c, "bob", "long enough 2", None).unwrap(), Answer::Welcome);
+        assert_eq!(load(&c).unwrap()["bob"].role, Role::Operator);
+        assert!(requests(&c).unwrap().is_empty() && approve(&c, "bob", Role::Admin).is_err());
+
+        ask(&c, "eve", "long enough 4", "::1").unwrap();
+        decline(&c, "eve").unwrap();
+        assert_eq!(check(&c, "eve", "long enough 4", None).unwrap(), Answer::Wrong);
+        assert!(decline(&c, "eve").is_err());
+
+        ask(&c, "old", "long enough 5", "::1").unwrap();
+        let mut all = requests(&c).unwrap();
+        all.get_mut("old").unwrap().asked -= chrono::Duration::days(REQUEST_DAYS + 1);
+        save_requests(&c, &all).unwrap();
+        assert!(approve(&c, "old", Role::Viewer).is_err());
+    }
+
+    #[test]
+    fn staying_signed_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = config(tmp.path());
+        let file = c.general.state_dir.join("sessions.json");
+        let s = Sessions::load(&c);
+        let short = s.open("ann", "1", false, "Firefox on Linux", "::1", 30);
+        assert!(!file.exists(), "nothing to keep");
+        let long = s.open("ann", "1", true, "Edge on Windows", "::1", 30);
+        let other = s.open("bob", "2", true, "Chrome on Android", "::1", 30);
+        assert_eq!(s.of("ann", "1", 30).len(), 2);
+        assert!(s.of("ann", "0", 30).is_empty(), "from before the password changed");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains(&long) && !text.contains(&short));
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
+
+        // After a restart.
+        let s = Sessions::load(&c);
+        assert!(s.find(&short, "::1", 30).is_none());
+        assert_eq!(s.find(&long, "10.0.0.9", 30).unwrap().1.name, "ann");
+        assert!(s.find(&long, "::1", 0).is_none(), "switched off in the settings");
+        assert_eq!(Sessions::load(&c).of("ann", "1", 30)[0].1.from, "10.0.0.9");
+        let ended = s.end(|_, s| s.name == "ann").unwrap();
+        assert_eq!(ended[0].device, "Edge on Windows");
+        let s = Sessions::load(&c);
+        assert!(s.find(&long, "::1", 30).is_none() && s.find(&other, "::1", 30).is_some());
+
+        // Too old, each kind after its own time.
+        let mut old = s.find(&other, "::1", 30).unwrap().1;
+        old.began = Utc::now() - chrono::Duration::hours(13);
+        assert!(Utc::now() < old.until(30) && Utc::now() > old.until(0));
+        old.stay = false;
+        assert!(Utc::now() > old.until(30));
+
+        std::fs::write(&file, "{").unwrap();
+        assert!(Sessions::load(&c).find(&other, "::1", 30).is_none());
+    }
+
+    #[test]
+    fn a_sign_out_that_cannot_be_saved_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = config(tmp.path());
+        let s = Sessions::load(&c);
+        let token = s.open("ann", "1", true, "", "::1", 30);
+        // A folder with something in it cannot be replaced by a file.
+        let file = c.general.state_dir.join("sessions.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(file.join("x")).unwrap();
+        assert!(s.end(|_, _| true).is_err());
+        assert!(s.find(&token, "::1", 30).is_some());
     }
 
     #[test]
