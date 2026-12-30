@@ -72,7 +72,7 @@ jobs:
             ~/.cargo/registry
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test --locked --no-fail-fast --lib --test end_to_end --test resilience --test web_api --test manage --test disaster
+      - run: cargo test --locked --no-fail-fast --lib --bins --test fleet --test end_to_end --test resilience --test web_api --test manage --test disaster
       - run: cargo build --locked --release
       # The runner is an administrator, so shadow copies and the installer can be tested too.
       - run: powershell -ExecutionPolicy Bypass -File scripts\test-windows.ps1 target\release\cbr.exe -Vss
