@@ -729,6 +729,42 @@ pub async fn save_alerts(runner: &JobRunner, form: AlertForm) -> Result<()> {
     })
 }
 
+// ---- new accounts --------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignUpForm {
+    /// Offer "Create an account" on the sign-in page.
+    open: bool,
+    /// Only for people with an address at these domains. Empty: anyone may ask.
+    domains: Vec<String>,
+    role: crate::users::Role,
+}
+
+pub fn sign_up_values(config: &Config) -> Value {
+    json!({
+        "open": config.web.sign_up.unwrap_or(true),
+        "domains": config.web.sign_up_domains,
+        "role": config.web.sign_up_role.unwrap_or(crate::users::Role::Viewer),
+        "mail": config.email.is_some(),
+    })
+}
+
+pub async fn save_sign_up(runner: &JobRunner, form: SignUpForm) -> Result<()> {
+    let _one = EDITING.lock().await;
+    let domains: Vec<String> = form.domains.iter().map(|d| crate::domains::tidy(d)).collect();
+    if !domains.is_empty() && runner.config().email.is_none() {
+        bail!("first set up e-mail under Alerts: cbr sends a code to each new address");
+    }
+    apply(runner, |doc| {
+        let web = table(doc, &["web"])?;
+        set(web, "sign_up", (!form.open).then_some(false));
+        set(web, "sign_up_domains", texts(&domains));
+        set(web, "sign_up_role", (!domains.is_empty()).then(|| form.role.to_string()));
+        Ok(())
+    })
+}
+
 // ---- folders -------------------------------------------------------------
 
 /// Folders inside `path`, for choosing one.

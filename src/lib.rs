@@ -13,6 +13,7 @@ pub mod copy;
 pub mod crypto;
 pub mod database;
 pub mod disk;
+pub mod domains;
 pub mod drill;
 pub mod fleet;
 pub mod guest;

@@ -162,6 +162,11 @@ pub async fn send(mail: &EmailConfig, subject: &str, body: String) -> Result<()>
     Ok(())
 }
 
+/// Send to one person instead of those who get the alerts.
+pub async fn send_to(mail: &EmailConfig, to: &str, subject: &str, body: String) -> Result<()> {
+    send(&EmailConfig { to: vec![to.into()], ..mail.clone() }, subject, body).await
+}
+
 /// Subject and text of the summary of all jobs over the last `days` days.
 pub fn report(config: &Config, runs: &[JobRun], days: i64) -> (String, String) {
     let since = Utc::now() - Days::days(days);

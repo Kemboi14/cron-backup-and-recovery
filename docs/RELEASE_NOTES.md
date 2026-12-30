@@ -13,6 +13,10 @@ in its own app or in the browser.
 * **Let cbr read your files.** macOS protects Documents, Desktop and Mail. Under *Privacy & Security →
   Full Disk Access*, add `/Library/cbr/cbr`. Without it, those files are missing from backups. The
   *Emergency* page tells you if this is still to do.
+* **Accounts for your own domains.** Under *Setup → People → New accounts* you can let in everyone with a
+  mail address at your domain, and nobody else. cbr mails them a code first, so nobody can use the address
+  of someone else. It needs e-mail to be set up under *Alerts*.
+
 * **No falling asleep during a backup,** on Macs and on Windows. Closing a laptop still puts it to sleep.
   A backup that was due meanwhile runs after it wakes up.
 

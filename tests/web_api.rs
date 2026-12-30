@@ -501,3 +501,84 @@ async fn over_https() {
     stop.send(true).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), serving).await.expect("stops").unwrap().unwrap();
 }
+
+/// Takes mails and hands them over one by one.
+async fn mails() -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"220 test\r\n").await.unwrap();
+            let (mut all, mut data) = (String::new(), false);
+            while let Ok(Some(line)) = lines.next_line().await {
+                all += &format!("{line}\n");
+                let reply: &[u8] = match (data, line.as_str()) {
+                    (true, ".") => {
+                        data = false;
+                        let _ = tell.send(std::mem::take(&mut all));
+                        b"250 ok\r\n"
+                    }
+                    (true, _) => continue,
+                    (_, "DATA") => { data = true; b"354 go\r\n" }
+                    _ => b"250 ok\r\n",
+                };
+                if write.write_all(reply).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    (port, told)
+}
+
+/// People with an address at the domain prove it with a code; nobody else gets in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_domain_lets_its_people_in() {
+    use cron_backup_recovery::users::{add, Role};
+    let (port, mut inbox) = mails().await;
+    let s = start_with(None, |c| {
+        c.web.sign_up_domains = vec!["Example.com".into()];
+        c.web.sign_up_role = Some(Role::Operator);
+        let email = format!("server = \"127.0.0.1\"\nport = {port}\nsecurity = \"none\"\nfrom = \"cbr@example.com\"\nto = [\"boss@example.com\"]");
+        c.email = Some(toml::from_str(&email).unwrap());
+        add(c, "ann@example.com", Role::Admin, "correct horse").unwrap();
+    })
+    .await;
+    let at = &s;
+    let post = |user: &'static str, password: &'static str, code: Option<String>| async move {
+        let form = json!({ "user": user, "password": password, "code": code });
+        let res = at.http.post(format!("{}/api/signup", at.base)).header("X-CBR", "1").json(&form).send().await.unwrap();
+        (res.status(), res.json::<Value>().await.unwrap_or(Value::Null))
+    };
+    let code_in = |mail: &str| mail.lines().find_map(|l| l.strip_prefix("    ").map(|c| c.trim().to_string())).expect("a code");
+    assert_eq!(s.json("/api/login").await["domains"], json!(["example.com"]));
+
+    for wrong in ["eve", "eve@evil.org", "eve@example.com.evil.org", "eve@evilexample.com"] {
+        assert_eq!(post(wrong, "correct horse", None).await.0, StatusCode::FORBIDDEN, "{wrong}");
+    }
+    // Eve knows Bob's address but not his mail. Her password must not become his.
+    let (status, v) = post("Bob@Example.com", "password of eve", None).await;
+    assert_eq!((status, &v["code_sent"]), (StatusCode::ACCEPTED, &true.into()), "{v}");
+    let first = inbox.recv().await.unwrap();
+    assert!(first.contains("RCPT TO:<bob@example.com>") && !first.contains("boss@"), "{first}");
+    assert_eq!(post("bob@example.com", "password of eve", Some("00000000".into())).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(post("cat@example.com", "password of eve", Some(code_in(&first))).await.0, StatusCode::UNAUTHORIZED, "of someone else");
+    let (status, v) = post("bob@example.com", "correct horse", Some(code_in(&first))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let bob = Person { s: &s, token: v["token"].as_str().unwrap().into() };
+    let account = bob.call("GET", "account", Value::Null).await.1;
+    assert_eq!((&account["name"], &account["role"]), (&"bob@example.com".into(), &"operator".into()));
+    assert_eq!(sign_in(&s, json!({ "user": "bob@example.com", "password": "password of eve" })).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(sign_in(&s, json!({ "user": "BOB@example.com", "password": "correct horse" })).await.0, StatusCode::OK);
+
+    // The answer does not tell that Ann has an account, but her mail does.
+    let (status, v) = post("ann@example.com", "password of eve", None).await;
+    assert_eq!((status, &v["code_sent"]), (StatusCode::ACCEPTED, &true.into()));
+    let mail = inbox.recv().await.unwrap();
+    assert!(mail.contains("You have one already") && !mail.contains("Your code"), "{mail}");
+    assert_eq!(sign_in(&s, json!({ "user": "ann@example.com", "password": "correct horse" })).await.0, StatusCode::OK);
+}

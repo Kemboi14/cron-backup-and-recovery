@@ -56,8 +56,7 @@ The app can also open other computers, under *Computers* at the top; see
   macOS, WebKitGTK on Linux), not in your browser. Ubuntu 22.04, Debian 12 or newer have it; RHEL may not.
 * Without an installer: `cbr-…-windows-x64.zip` with `install-windows.ps1`, or
   `cbr-…-linux-x64.tar.gz` with `install-linux.sh`.
-* From source: `cargo build --release && sudo deploy/install-linux.sh`. The app is in `desktop/`
-  and needs the development files of WebKitGTK 4.1. On a Mac: `deploy/macos/build-pkg.sh out`.
+* From source: see [Development](#development).
 
 ### On a Mac
 
@@ -760,6 +759,12 @@ cbr audit                              # who did what; --verify looks for change
 * **Create an account:** people can also ask for one on the sign-in page. It opens nothing until an
   administrator approves it and picks a role, under Setup → People or with `cbr user approve NAME
   --role ROLE`. Requests end after 14 days. `sign_up = false` in `[web]` switches requests off.
+* **Only your own domains:** with `sign_up_domains = ["example.com"]` in `[web]`, or Setup → People →
+  *New accounts*, only people with a mail address there can create an account. cbr mails them a code,
+  which shows that the address is theirs, and they are in at once as `viewer`, or as `sign_up_role`
+  says. It needs `[email]`. Invitations and accounts that you make yourself work for everyone. Someone
+  who leaves keeps the account until you delete it. Domains where everyone can get an address, such as
+  gmail.com, are refused.
 * **Keep me signed in** makes it last 30 days, also after a restart. `stay_signed_in_days` in `[web]`
   changes that for everyone at once; `0` takes the choice away. Your account lists the devices where
   you are signed in, and signs out one of them or all others. These sign-ins are in `sessions.json`
@@ -853,6 +858,7 @@ Locks are renewed while an operation runs. A lock counts as stale once its proce
 ## Development
 
 ```sh
+cargo build --release         # then: sudo deploy/install-linux.sh, or on a Mac deploy/macos/build-pkg.sh out
 cargo test                    # unit, end-to-end, damage/recovery and web API tests
 cargo clippy --all-targets
 scripts/test-databases.sh     # real database servers, if installed
@@ -864,9 +870,13 @@ scripts/test-backends.sh      # full lifecycle on real S3, SFTP, WebDAV and FTP 
 temporary directory. Azure, Google Cloud, B2 and the other cloud services are not covered by
 automated tests: try a backup, `cbr check --read-data` and a restore before relying on one.
 
+The desktop app is in `desktop/`. On Linux it needs the development files of WebKitGTK 4.1.
+
 The dashboard is plain HTML, CSS and JavaScript in [`src/web/`](src/web/), compiled into
 the binary. There is no build step.
 
 ## License
 
-[Apache-2.0](LICENSE)
+Free and open source under [Apache-2.0](LICENSE): use it, read it, change it and share it, also at work.
+There is no paid edition, no license key and no limit on computers or data. Help is welcome, see
+[CONTRIBUTING.md](CONTRIBUTING.md).

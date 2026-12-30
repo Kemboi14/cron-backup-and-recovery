@@ -11,6 +11,7 @@ use crate::guest::{self, Saved, Volume};
 use crate::https::{Encrypted, Identity, Peer};
 use crate::setup::{self, AlertForm, GuestForm, JobForm, StorageForm};
 use crate::users::{self, Answer, Brake, Role, Sessions};
+use crate::domains::{self, Codes};
 use crate::{audit, fleet, notify, providers};
 use crate::repo::Repo;
 use crate::scheduler::{self, JobRun, JobRunner, Status, RESTORE_PREFIX};
@@ -60,6 +61,8 @@ struct AppState {
     guesses: Arc<(Brake, Brake)>,
     /// The same for asking for accounts, by address.
     signups: Arc<Brake>,
+    /// Codes for new accounts, sent by mail.
+    codes: Arc<Codes>,
     /// Checking a password takes memory and time: only a few at once.
     checking: Arc<tokio::sync::Semaphore>,
     /// Only this computer can reach the dashboard.
@@ -118,6 +121,7 @@ impl Dashboard {
             sessions,
             guesses: Arc::new((Brake::new(5), Brake::new(30))),
             signups: Arc::new(Brake::new(10)),
+            codes: Default::default(),
             checking: Arc::new(tokio::sync::Semaphore::new(2)),
             local: false,
             allowed_hosts: Default::default(),
@@ -199,6 +203,7 @@ fn pages(state: AppState) -> Router {
         .route("/api/setup/jobs/{name}", get(job_form).post(add_job).put(change_job).delete(remove_job))
         .route("/api/setup/alerts", get(alerts).put(save_alerts))
         .route("/api/setup/alerts/test", post(test_alerts))
+        .route("/api/setup/sign-up", get(sign_up_settings).put(save_sign_up))
         .route_layer(may(Role::Admin));
     let manage = restoring
         .merge(settings)
@@ -388,6 +393,7 @@ async fn action(req: &mut Request) -> Option<(&'static str, String)> {
         ("PUT", "setup/jobs/{name}") => ("change a job", name),
         ("DELETE", "setup/jobs/{name}") => ("delete a job", name),
         ("PUT", "setup/alerts") => ("change the alerts", name),
+        ("PUT", "setup/sign-up") => ("change who can create an account", name),
         ("POST", "users") => ("add a user", name),
         ("PUT", "users/{name}") => ("change a user", name),
         ("DELETE", "users/{name}") => ("delete a user", name),
@@ -422,7 +428,8 @@ async fn ways_in(State(st): State<AppState>) -> Response {
     match users::load(&config) {
         Ok(u) => Json(json!({ "users": !u.is_empty(), "stay_days": config.web.stay_days(),
             // The first person needs the access token, all others an administrator.
-            "first": u.is_empty() && st.token.is_some(), "sign_up": !u.is_empty() && config.web.sign_up.unwrap_or(true) }))
+            "first": u.is_empty() && st.token.is_some(), "sign_up": !u.is_empty() && config.web.sign_up.unwrap_or(true),
+            "domains": config.web.sign_up_domains.iter().map(|d| domains::tidy(d)).collect::<Vec<_>>() }))
         .into_response(),
         Err(e) => internal(e),
     }
@@ -461,7 +468,11 @@ async fn sign_in(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
     if forged(&Method::POST, &headers) {
         return error(StatusCode::FORBIDDEN, "missing X-CBR header");
     }
-    let (name, from) = (form.user.trim().to_string(), addr.ip().to_canonical().to_string());
+    let from = addr.ip().to_canonical().to_string();
+    let name = match users::known_as(&st.runner.config(), form.user.trim()) {
+        Ok(name) => name,
+        Err(e) => return internal(e),
+    };
     let Ok(_turn) = st.checking.acquire().await else { return error(StatusCode::SERVICE_UNAVAILABLE, "cbr is shutting down") };
     if let Some(wait) = st.guesses.0.wait(&name).max(st.guesses.1.wait(&from)) {
         return later(wait);
@@ -506,6 +517,8 @@ struct SignUp {
     token: Option<String>,
     /// The code of an invitation.
     invite: Option<String>,
+    /// The code that was mailed to the address in `user`.
+    code: Option<String>,
     #[serde(default)]
     stay: bool,
 }
@@ -517,7 +530,7 @@ async fn sign_up(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
         return error(StatusCode::FORBIDDEN, "missing X-CBR header");
     }
     let (name, from) = (form.user.trim().to_string(), addr.ip().to_canonical().to_string());
-    let Ok(_turn) = st.checking.acquire().await else { return error(StatusCode::SERVICE_UNAVAILABLE, "cbr is shutting down") };
+    let Ok(turn) = st.checking.acquire().await else { return error(StatusCode::SERVICE_UNAVAILABLE, "cbr is shutting down") };
     let config = st.runner.config();
     if let Some(code) = form.invite {
         if let Some(wait) = st.guesses.1.wait(&from) {
@@ -575,6 +588,15 @@ async fn sign_up(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
         Ok(_) => {}
         Err(e) => return internal(e),
     }
+    if !config.web.sign_up_domains.is_empty() {
+        let Some(address) = domains::address(&config, &name) else {
+            let all: Vec<String> = config.web.sign_up_domains.iter().map(|d| domains::tidy(d)).collect();
+            return error(StatusCode::FORBIDDEN, format!("only people with a mail address at {} can create an account", all.join(" or ")));
+        };
+        // A slow mail server must not keep others from signing in.
+        drop(turn);
+        return sign_up_by_mail(st, address, from, &device(&headers), form).await;
+    }
     if let Some(wait) = st.signups.wait(&from) {
         let minutes = wait.as_secs().div_ceil(60);
         return error(StatusCode::TOO_MANY_REQUESTS, format!("too many new accounts from this address. Try again in {minutes} min"));
@@ -590,6 +612,64 @@ async fn sign_up(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
             }
             // The same answer for a name that is taken, so that names cannot be guessed.
             (StatusCode::ACCEPTED, Json(json!({ "waiting": true }))).into_response()
+        }
+        Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    }
+}
+
+/// First send a code to the address, then make the account for whoever knows it. The password comes
+/// with the code, so that it is the one of that person.
+async fn sign_up_by_mail(st: AppState, address: String, from: String, device: &str, form: SignUp) -> Response {
+    let config = st.runner.config();
+    if let Err(e) = users::fits(&address, &form.password) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}"));
+    }
+    let Some(code) = form.code else {
+        if let Some(wait) = st.signups.wait(&from) {
+            let minutes = wait.as_secs().div_ceil(60);
+            return error(StatusCode::TOO_MANY_REQUESTS, format!("too many new accounts from this address. Try again in {minutes} min"));
+        }
+        st.signups.failed(&from);
+        let Some(mail) = &config.email else { return error(StatusCode::FORBIDDEN, "ask an administrator for an account") };
+        let (known, code) = match (users::load(&config), st.codes.make(&address)) {
+            (Ok(all), Ok(code)) => (all.contains_key(&users::known_as(&config, &address).unwrap_or_default()), code),
+            (Err(e), _) => return internal(e),
+            (_, Err(e)) => return error(StatusCode::TOO_MANY_REQUESTS, format!("{e:#}")),
+        };
+        let here = crate::repo::hostname();
+        // The one who asks gets the same answer either way: only the owner learns about the account.
+        let text = match known {
+            true => format!("Someone wanted to create an account for this address in Backup and Recovery on {here}.\nYou have one already: sign in with this address and your password.\nIf this was not you, there is nothing to do.\n"),
+            false => format!("Your code for Backup and Recovery on {here}:\n\n    {} {}\n\nEnter it where you created the account, within {} minutes. Give it to nobody.\nIf this was not you, there is nothing to do.\n", &code[..4], &code[4..], domains::CODE_MINUTES),
+        };
+        if let Err(e) = notify::send_to(mail, &address, "Your account in Backup and Recovery", text).await {
+            warn!("could not mail a code for a new account: {e:#}");
+            return error(StatusCode::BAD_GATEWAY, "the mail with the code could not be sent. Ask an administrator");
+        }
+        st.audit(audit::Entry::new(&address, &from, "ask for a code by mail", "", true)).await;
+        return (StatusCode::ACCEPTED, Json(json!({ "code_sent": true, "minutes": domains::CODE_MINUTES }))).into_response();
+    };
+    if let Some(wait) = st.guesses.1.wait(&from) {
+        return later(wait);
+    }
+    if !st.codes.take(&address, &code) {
+        st.guesses.1.failed(&from);
+        warn!("wrong code for a new account from {from}");
+        st.audit(audit::Entry::new(&address, &from, "create an account by mail", "wrong code", false)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        return error(StatusCode::UNAUTHORIZED, "that code is wrong or too old. After a few wrong tries you need a new one");
+    }
+    let role = config.web.sign_up_role.unwrap_or(Role::Viewer);
+    let user = address.clone();
+    let made = st.apart(move |c| {
+        users::add_owner(c, &user, role, &form.password)?;
+        Ok(users::load(c)?.get(&user).map(|u| u.stamp.clone()).unwrap_or_default())
+    });
+    match made.await {
+        Ok(stamp) => {
+            st.audit(audit::Entry::new(&address, &from, "create an account by mail", &format!("as {role}"), true)).await;
+            let days = config.web.stay_days();
+            Json(json!({ "token": st.sessions.open(&address, &stamp, form.stay && days > 0, device, &from, days) })).into_response()
         }
         Err(e) => error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
     }
@@ -1436,6 +1516,14 @@ async fn alerts(State(st): State<AppState>) -> Response {
 
 async fn save_alerts(State(st): State<AppState>, Json(form): Json<AlertForm>) -> Response {
     answer(setup::save_alerts(&st.runner, form).await)
+}
+
+async fn sign_up_settings(State(st): State<AppState>) -> Response {
+    Json(setup::sign_up_values(&st.runner.config())).into_response()
+}
+
+async fn save_sign_up(State(st): State<AppState>, Json(form): Json<setup::SignUpForm>) -> Response {
+    answer(setup::save_sign_up(&st.runner, form).await)
 }
 
 /// Send a test message everywhere that is configured.

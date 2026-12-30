@@ -78,6 +78,12 @@ pub struct WebConfig {
     /// Offer "Create an account" on the sign-in page. An administrator must approve each one.
     /// Default: true.
     pub sign_up: Option<bool>,
+    /// Only people with a mail address at one of these domains can create an account, e.g.
+    /// "example.com". They get a code by mail and need no approval. Needs `[email]`.
+    #[serde(default)]
+    pub sign_up_domains: Vec<String>,
+    /// What they may do: "viewer" (default), "operator" or "restorer".
+    pub sign_up_role: Option<crate::users::Role>,
 }
 
 impl WebConfig {
@@ -391,6 +397,7 @@ impl Config {
         if let Some(mail) = &self.email {
             crate::notify::check(mail).context("[email]")?;
         }
+        crate::domains::check(self).context("[web]")?;
         if self.web.manage && self.web.token.is_none() {
             bail!("[web] manage = true needs a token");
         }

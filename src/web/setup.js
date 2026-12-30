@@ -206,7 +206,7 @@ async function renderSetup() {
     providers ??= await api("setup/providers");
     page = kind === "storage" ? (name ? storageForm(name) : storageKinds())
       : kind === "job" ? await jobForm(name)
-        : kind === "alerts" ? await alertForm() : kind === "person" ? personForm(name) : kind === "request" ? requestForm(name) : kind === "invite" ? inviteForm() : kind === "computers" ? computersForm() : kind === "log" ? await auditPage() : [empty("Page not found", "Go back to Setup.")];
+        : kind === "alerts" ? await alertForm() : kind === "person" ? personForm(name) : kind === "request" ? requestForm(name) : kind === "invite" ? inviteForm() : kind === "sign-up" ? await signUpForm() : kind === "computers" ? computersForm() : kind === "log" ? await auditPage() : [empty("Page not found", "Go back to Setup.")];
   } catch (e) {
     page = [h("p", { className: "notice bad" }, e.message)];
   }
@@ -247,7 +247,7 @@ function setupHome() {
     head("Alerts"),
     h("div", { className: "panel set-list" }, row("E-mail and chat", alertsText, link("#setup/alerts", "Change", "alerts"))),
     head("People", "#setup/invite", "Invite someone"),
-    h("div", { className: "panel set-list" }, peopleRows(row, link), row("Audit log", "Who signed in and what was changed", link("#setup/log", "Open", "audit log"))),
+    h("div", { className: "panel set-list" }, peopleRows(row, link), row("New accounts", "Who can create an account on the sign-in page", link("#setup/sign-up", "Change", "new accounts")), row("Audit log", "Who signed in and what was changed", link("#setup/log", "Open", "audit log"))),
     head("Other computers", "#setup/computers", "Add computers"),
     h("div", { className: "panel set-list" }, computers.length || computerLinks.length ? computerRows(row) : empty("Only this computer so far", "Let others report here, and see the backups of all of them on one page.")),
   ];

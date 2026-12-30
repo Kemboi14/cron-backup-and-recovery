@@ -187,13 +187,37 @@ fn check_password(name: &str, password: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether someone could have this name and password.
+pub fn fits(name: &str, password: &str) -> Result<()> {
+    check_name(name)?;
+    check_password(name, password)
+}
+
 // ---- people --------------------------------------------------------------
+
+/// The name as it is saved: "Ann@example.com" may sign in as "ann@example.com".
+pub fn known_as(config: &Config, name: &str) -> Result<String> {
+    let users = load(config)?;
+    let saved = users.contains_key(name).then_some(name).or_else(|| users.keys().map(String::as_str).find(|n| n.to_lowercase() == name.to_lowercase()));
+    Ok(saved.unwrap_or(name).to_string())
+}
 
 pub fn add(config: &Config, name: &str, role: Role, password: &str) -> Result<()> {
     check_name(name)?;
     check_password(name, password)?;
     let password = hash(password)?;
     change(config, |users| insert(users, name, role, password))
+}
+
+/// Someone who has just proven to own the mail address `name`.
+pub fn add_owner(config: &Config, name: &str, role: Role, password: &str) -> Result<()> {
+    fits(name, password)?;
+    let password = hash(password)?;
+    change(config, |users| {
+        insert(users, name, role, password)?;
+        entered(users, name);
+        Ok(())
+    })
 }
 
 /// The administrator who comes first. Fails once there is anyone.
