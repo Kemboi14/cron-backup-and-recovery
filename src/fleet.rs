@@ -73,6 +73,10 @@ pub struct JobState {
 }
 
 fn system() -> String {
+    if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output();
+        return format!("macOS {}", out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()).trim().into();
+    }
     let named = std::fs::read_to_string("/etc/os-release").ok().and_then(|t| {
         t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|n| n.trim_matches('"').to_string())
     });

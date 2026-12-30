@@ -100,7 +100,7 @@ function computersForm() {
     const command = `cbr join "${link}"`;
     const shown = h("p", { className: "password", tabIndex: 0 }, command);
     box.replaceChildren(h("section", { className: "panel form-part" }, h("h3", {}, "Run this on the other computer"), shown,
-      h("p", { className: "help" }, `On Linux with sudo in front, on Windows in a terminal opened as administrator. It works for ${plural(Number(count.value), "computer")} within 7 days and is not shown again.`),
+      h("p", { className: "help" }, `On Linux and Mac with sudo in front, on Windows in a terminal opened as administrator. It works for ${plural(Number(count.value), "computer")} within 7 days and is not shown again.`),
       h("p", { className: "help" }, "Add --watch-only at the end if this computer must not be able to start backups there."),
       h("div", { className: "row" }, h("button", { type: "button", className: "primary", onclick: () => copy(command, shown) }, "Copy"), h("a", { className: "button", href: "#computers" }, "Done"))));
   })));

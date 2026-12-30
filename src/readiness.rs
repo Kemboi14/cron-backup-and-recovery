@@ -120,6 +120,18 @@ fn device(path: &Path) -> Option<u64> {
     path.to_str()?.bytes().next().map(|b| u64::from(b.to_ascii_uppercase()))
 }
 
+/// Kind of the file system that holds `path`, or that it will be on.
+#[cfg(target_os = "macos")]
+fn kind_of(path: &Path) -> Option<String> {
+    let path = path.ancestors().find(|p| p.exists())?;
+    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).ok()?;
+    // SAFETY: `path` is a C string, and the name in `st` ends with a zero once the call succeeds.
+    unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        (libc::statfs(path.as_ptr(), &mut st) == 0).then(|| std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()).to_string_lossy().into_owned())
+    }
+}
+
 fn place(repo: &RepoConfig, job: &JobConfig) -> Place {
     if !crate::storage::is_local(&repo.backend) {
         return Place::Remote;
@@ -136,8 +148,13 @@ fn place(repo: &RepoConfig, job: &JobConfig) -> Place {
     if let Some(place @ (Place::Remote | Place::SameDisk)) = mounted {
         return place;
     }
+    #[cfg(target_os = "macos")]
+    if kind_of(root).is_some_and(|k| ["smbfs", "nfs", "afpfs", "webdav"].contains(&k.as_str())) {
+        return Place::Remote;
+    }
     let disk = device(root);
-    let system = if cfg!(windows) { None } else { device(Path::new("/")) };
+    // A Mac keeps everything that people can write on a second volume of the same disk.
+    let system = if cfg!(windows) { None } else { device(Path::new(if cfg!(target_os = "macos") { "/Users" } else { "/" })) };
     if disk.is_some() && (disk == system || job.sources.iter().any(|s| device(s) == disk)) {
         return Place::SameDisk;
     }

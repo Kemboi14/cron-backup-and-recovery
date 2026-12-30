@@ -85,7 +85,7 @@ function show(s) {
     ready: "cbr is running here.",
     stopped: "cbr is installed, but not running. Without it no backups are made.",
     missing: "cbr is not installed here. You can still open other computers.",
-    new: s.windows ? "cbr is running, but nobody can sign in yet. Run the installer again: it asks for a name and password." : "cbr is running. Create your sign-in to manage it. Linux then asks for the password of an administrator.",
+    new: s.windows ? "cbr is running, but nobody can sign in yet. Run the installer again: it asks for a name and password." : "cbr is running. Create your sign-in to manage it. The system then asks for the password of an administrator.",
   }[s.local];
   $("account").hidden = s.local !== "new" || s.windows;
   $("local").hidden = !["ready", "stopped"].includes(s.local);

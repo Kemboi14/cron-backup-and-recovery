@@ -130,7 +130,8 @@ pub fn find(address: &str, approved: Option<&str>) -> Result<Found, String> {
 fn place(address: &str, approved: &str) -> SocketAddr {
     let d = digest(&SHA256, format!("{address} {approved}").as_bytes());
     let d = d.as_ref();
-    let ip = Ipv4Addr::new(127, d[0] | 1, d[1], d[2] | 1);
+    // A Mac has only the one address for itself: there, the port alone tells them apart.
+    let ip = if cfg!(target_os = "macos") { Ipv4Addr::LOCALHOST } else { Ipv4Addr::new(127, d[0] | 1, d[1], d[2] | 1) };
     (ip, 20000 + u16::from_be_bytes([d[3], d[4]]) % 29000).into()
 }
 
@@ -181,8 +182,8 @@ mod tests {
     fn each_computer_has_its_own_place() {
         let a = place("https://a:1", "AA");
         assert_eq!(a, place("https://a:1", "AA"));
-        assert_ne!(a.ip(), place("https://a:1", "AB").ip());
-        assert_ne!(a.ip(), place("https://b:1", "AA").ip());
+        assert_ne!(a, place("https://a:1", "AB"));
+        assert_ne!(a, place("https://b:1", "AA"));
         assert!(a.ip().is_loopback() && a.ip() != Ipv4Addr::LOCALHOST);
     }
 

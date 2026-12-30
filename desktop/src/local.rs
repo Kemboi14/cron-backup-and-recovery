@@ -11,8 +11,10 @@ use std::time::Duration;
 const USUAL: &str = "127.0.0.1:8484";
 #[cfg(not(windows))]
 const SYSTEM_CONFIG: &str = "/etc/cbr/cbr.toml";
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const SYSTEM_CBR: &str = "/usr/bin/cbr";
+#[cfg(target_os = "macos")]
+const SYSTEM_CBR: &str = "/Library/cbr/cbr";
 
 pub struct State {
     /// "ready", "stopped" (installed), "missing", or "new": running, but nobody can sign in yet.
@@ -37,7 +39,8 @@ fn program() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     // Menus often start programs without the folder of the user's own programs in PATH.
     let own = std::env::var_os("HOME").filter(|_| cfg!(not(windows))).map(|h| PathBuf::from(h).join(".local/bin"));
-    beside.into_iter().chain(std::env::split_paths(&path).chain(own).map(|d| d.join(name))).find(|p| p.is_file())
+    let system = cfg!(target_os = "macos").then(|| PathBuf::from("/Library/cbr"));
+    beside.into_iter().chain(std::env::split_paths(&path).chain(own).chain(system).map(|d| d.join(name))).find(|p| p.is_file())
 }
 
 /// The link of a cbr whose settings this user can read, with its token.
@@ -74,7 +77,35 @@ pub fn state() -> State {
     State { kind, address, link }
 }
 
-#[cfg(not(windows))]
+/// The system asks for the password of an administrator.
+#[cfg(target_os = "macos")]
+fn as_admin(program: &str, args: &[&str], input: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Other people on this Mac can see the arguments of programs: what is secret goes through a
+    // private file.
+    let mut noise = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut noise).map_err(|_| "no random numbers")?;
+    let file = std::env::temp_dir().join(format!("cbr-{:032x}", u128::from_ne_bytes(noise)));
+    let saved = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).and_then(|mut f| f.write_all(input.as_bytes()));
+    let quoted = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let command = [program].iter().chain(args).map(|a| quoted(a)).collect::<Vec<_>>().join(" ");
+    let script = "on run argv\ndo shell script (item 1 of argv) with administrator privileges\nend run";
+    let out = saved.and_then(|()| Command::new("/usr/bin/osascript").args(["-e", script, &format!("{command} < {}", quoted(&file.to_string_lossy()))]).output());
+    let _ = std::fs::remove_file(&file);
+    let out = out.map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    if text.contains("-128") {
+        return Err("That was not allowed. The password of an administrator is needed.".into());
+    }
+    // As in "0:52: execution error: error: that name is taken (1)".
+    let text = text.trim().rsplit_once("execution error: ").map_or(text.trim(), |t| t.1);
+    Err(text.trim_start_matches("error: ").to_string())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn as_admin(program: &str, args: &[&str], input: &str) -> Result<(), String> {
     let mut child = Command::new("pkexec")
         .arg(program)
@@ -121,7 +152,19 @@ fn wait_for_it() -> Result<(), String> {
     Err("cbr was started but does not answer. Its log says why.".into())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn start() -> Result<(), String> {
+    const SERVICE: &str = "/Library/LaunchDaemons/io.github.kemboi14.cbr.plist";
+    if !Path::new(SERVICE).exists() {
+        return Err("cbr has no service here. Start it in a terminal with: cbr daemon".into());
+    }
+    // It may be known already and only have stopped.
+    let script = format!("launchctl bootstrap system {SERVICE} 2>/dev/null; launchctl kickstart system/io.github.kemboi14.cbr");
+    as_admin("/bin/sh", &["-c", &script], "")?;
+    wait_for_it()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn start() -> Result<(), String> {
     // A service of this user, or the one of the computer.
     let own = |args: &[&str]| quiet("systemctl").arg("--user").args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());

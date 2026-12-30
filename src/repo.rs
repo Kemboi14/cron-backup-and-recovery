@@ -110,7 +110,18 @@ fn pid_scope() -> Option<String> {
     crate::windows::machine_id()
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// A new id each time the Mac starts.
+#[cfg(target_os = "macos")]
+fn pid_scope() -> Option<String> {
+    let mut id = [0u8; 64];
+    let mut len = id.len();
+    // SAFETY: the name is a C string, and at most `len` bytes are written to `id`.
+    let rc = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), id.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+    let text = std::str::from_utf8(id.get(..len)?).ok()?.trim_end_matches('\0');
+    (rc == 0 && !text.is_empty()).then(|| text.to_string())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn pid_scope() -> Option<String> {
     None
 }
@@ -842,7 +853,7 @@ mod tests {
         repo.unlock(prune).await.unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn lock_of_a_dead_process_is_ignored() {
         let repo = memory_repo().await;

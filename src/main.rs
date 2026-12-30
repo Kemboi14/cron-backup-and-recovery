@@ -1608,7 +1608,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                 let file = config.file.clone().context("cbr runs without a config file; run `cbr setup` first")?;
                 let new = cron_backup_recovery::setup::set_https(&file, on.as_deref())?;
                 audit::note(&config, audit::Entry::new(&whoami(), "command line", if off { "switch HTTPS off" } else { "switch HTTPS on" }, on.as_deref().unwrap_or(""), true));
-                println!("Saved. Restart cbr to use it: `systemctl restart cbr`, or restart its task on Windows.\n");
+                println!("Saved. Restart cbr to use it: `systemctl restart cbr` on Linux, `launchctl kickstart -k system/io.github.kemboi14.cbr` on a Mac, or restart its task on Windows.\n");
                 new
             } else {
                 config

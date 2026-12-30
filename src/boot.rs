@@ -467,7 +467,7 @@ impl Running {
         }
         q.args(["-usb", "-device", "usb-tablet", "-rtc", "base=utc", "-nic", nic]);
         // Fast if the computer can do it, slow otherwise.
-        q.args(if cfg!(windows) { ["-accel", "whpx,kernel-irqchip=off", "-accel", "tcg"] } else { ["-accel", "kvm", "-accel", "tcg"] });
+        q.args(if cfg!(windows) { ["-accel", "whpx,kernel-irqchip=off", "-accel", "tcg"] } else { ["-accel", if cfg!(target_os = "macos") { "hvf" } else { "kvm" }, "-accel", "tcg"] });
         if std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok() {
             q.args(["-cpu", "host"]);
         } else {

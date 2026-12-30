@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.github.kemboi14.cbr</string>
+  <key>ProgramArguments</key>
+  <array><string>/Library/cbr/cbr</string><string>--config</string><string>/etc/cbr/cbr.toml</string><string>daemon</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>CBR_STATE_DIR</key><string>/var/lib/cbr</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <!-- Give running jobs time to finish on stop. -->
+  <key>ExitTimeOut</key><integer>3600</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Umask</key><integer>63</integer>
+  <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>8192</integer></dict>
+  <key>StandardOutPath</key><string>/var/log/cbr.log</string>
+  <key>StandardErrorPath</key><string>/var/log/cbr.log</string>
+</dict>
+</plist>

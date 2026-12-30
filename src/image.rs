@@ -90,6 +90,10 @@ impl DiskConfig {
             None => None,
         };
         let path = snapshot.as_ref().map_or(self.path.as_path(), |s| s.device.as_path());
+        // A Mac shows one disk under several names, so it is not certain what is mounted.
+        if cfg!(target_os = "macos") && path.starts_with("/dev") && !self.allow_mounted {
+            bail!("{}: make sure that nothing on this disk is mounted, then set `allow_mounted = true`", path.display());
+        }
         if snapshot.is_none() && !self.allow_mounted {
             let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
             if let Some(mount) = mounted_at(&std::fs::canonicalize(path)?, &mounts) {

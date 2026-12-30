@@ -38,8 +38,22 @@ pub fn decode_name(text: &str, raw: Option<&str>) -> Result<OsString> {
     Ok(OsString::from(text))
 }
 
+/// Attributes worth keeping, such as tags of the Finder. Others only mean something to the system
+/// that set them, and often cannot be set by anyone else.
+#[cfg(target_os = "macos")]
+fn is_wanted(name: &str) -> bool {
+    let of_the_system = ["com.apple.provenance", "com.apple.macl", "com.apple.rootless", "com.apple.quarantine", "com.apple.lastuseddate#PS"];
+    !of_the_system.contains(&name) && !name.starts_with("com.apple.system.") && !is_of_linux(name)
+}
+
+/// Linux knows these; elsewhere they cannot be set.
+#[cfg(target_os = "macos")]
+fn is_of_linux(name: &str) -> bool {
+    ["trusted.", "security.", "system."].iter().any(|p| name.starts_with(p))
+}
+
 /// Attributes worth keeping. Others, such as SELinux labels, belong to the system.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn is_wanted(name: &str) -> bool {
     name.starts_with("user.")
         || name.starts_with("trusted.")
@@ -73,7 +87,8 @@ pub use crate::windows::read_attributes as read_xattrs;
 pub fn write_xattrs(path: &Path, node: &Node) -> u64 {
     let mut failed = 0;
     // Windows permissions mean nothing here.
-    for (name, value) in node.xattrs.iter().filter(|(n, _)| !n.starts_with("windows.")) {
+    // The same goes for what another kind of Unix cannot store.
+    for (name, value) in node.xattrs.iter().filter(|(n, _)| !n.starts_with("windows.") && is_wanted(n)) {
         let res = hex::decode(value)
             .map_err(anyhow::Error::from)
             .and_then(|v| Ok(xattr::set(path, name, &v)?));

@@ -85,9 +85,24 @@ fn failed(problem: String) -> Message {
     show(&Computers::load(), &local::state(), Some(problem))
 }
 
+/// On a Mac the keys for copy, paste and quit only work with a menu that has them.
+#[cfg(target_os = "macos")]
+fn menu() -> Result<muda::Menu, muda::Error> {
+    use muda::{Menu, PredefinedMenuItem as Item, Submenu};
+    let line = Item::separator;
+    let app = Submenu::with_items("Backup and Recovery", true, &[&Item::hide(None), &Item::hide_others(None), &line(), &Item::quit(None)])?;
+    let edit = Submenu::with_items("Edit", true, &[&Item::undo(None), &Item::redo(None), &line(), &Item::cut(None), &Item::copy(None), &Item::paste(None), &Item::select_all(None)])?;
+    let window = Submenu::with_items("Window", true, &[&Item::minimize(None), &Item::fullscreen(None), &Item::close_window(None)])?;
+    let menu = Menu::with_items(&[&app, &edit, &window])?;
+    menu.init_for_nsapp();
+    Ok(menu)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut choose = std::env::args().any(|a| a == "--choose");
     let event_loop = EventLoopBuilder::<Message>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    let _menu = menu()?;
     let proxy = event_loop.create_proxy();
     let icon = Icon::from_rgba(include_bytes!("../icons/cbr-64.rgba").to_vec(), 64, 64).ok();
     let window = WindowBuilder::new()
@@ -128,9 +143,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = downloads.send_event(Message::Downloaded(path.filter(|_| ok)));
         })
         .with_clipboard(true);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let webview = builder.build(&window);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let webview = {
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
