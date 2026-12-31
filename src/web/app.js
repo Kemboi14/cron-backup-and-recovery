@@ -512,6 +512,7 @@ function settingsList(j) {
     ["Restore drills", [j.drill.next ? `Next ${relative(j.drill.next)}` : "Not scheduled"]],
     s.boot_test && ["Boot test", ["Starts virtual machines from the backup in each restore drill"]],
     s.replicas.length && ["Standby copies", [s.replicas.join(", ")]],
+    s.local_only && ["File systems", ["All disks of this computer, no network shares"]],
     s.one_file_system && ["File systems", ["Stays on the file system of each folder"]],
   ].filter(Boolean);
   return h("dl", { className: "panel settings" }, rows.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v.filter(Boolean)))));

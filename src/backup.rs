@@ -34,6 +34,8 @@ pub struct BackupOptions {
     pub exclude: Vec<String>,
     pub tags: Vec<String>,
     pub one_file_system: bool,
+    /// Linux: skip what is mounted from elsewhere. See `mounts`.
+    pub local_only: bool,
     pub extras: Vec<Extra>,
     /// Windows: read from a shadow copy.
     pub vss: bool,
@@ -283,7 +285,8 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
         .unwrap_or(2)
         .clamp(1, 8);
     debug!("using {workers} chunking threads");
-    let one_fs = opts.one_file_system;
+    let foreign = if opts.local_only { crate::mounts::foreign()? } else { HashSet::new() };
+    let borders = Borders { one_file_system: opts.one_file_system, foreign };
     let scan_sources = sources.clone();
     let extras = opts.extras.clone();
     let vss = opts.vss;
@@ -292,7 +295,7 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
         // First, so that a database that cannot be backed up fails the job early.
         let dumps = dump_extras(&extras, &shared)?;
         let (sources, _shadow) = read_from(scan_sources, vss)?;
-        scan(sources, dumps, excludes, one_fs, previous, shared, workers)
+        scan(sources, dumps, excludes, borders, previous, shared, workers)
     });
 
     let progress = opts.progress.clone().unwrap_or_default();
@@ -461,6 +464,7 @@ fn dump_extras(extras: &[Extra], shared: &Shared) -> Result<HashSet<String>> {
                     link_target: None,
                     raw_path: None,
                     raw_link: None,
+                    same_file: None,
                     xattrs: Default::default(),
                 },
                 unchanged: false,
@@ -472,6 +476,38 @@ fn dump_extras(extras: &[Extra], shared: &Shared) -> Result<HashSet<String>> {
     Ok(paths)
 }
 
+/// Where to stop while walking down from a source.
+struct Borders {
+    one_file_system: bool,
+    /// Places where file systems are mounted that do not belong to this computer.
+    foreign: HashSet<PathBuf>,
+}
+
+/// The folder where something is mounted that is not in the backup: the system needs it to exist. Made
+/// up, because looking at it could wait forever for a server that is gone.
+fn mount_point(path: &Path) -> Node {
+    let (rel, raw_path) = repo_path(path);
+    let for_all = matches!(rel.as_str(), "tmp" | "var/tmp" | "dev/shm");
+    Node {
+        path: rel,
+        kind: NodeKind::Dir,
+        size: 0,
+        mode: if for_all { 0o1777 } else { 0o755 },
+        mtime: 0,
+        mtime_nsec: 0,
+        uid: Some(0),
+        gid: Some(0),
+        ctime_ns: None,
+        chunks: Vec::new(),
+        chunk_sizes: Vec::new(),
+        link_target: None,
+        raw_path,
+        raw_link: None,
+        same_file: None,
+        xattrs: Default::default(),
+    }
+}
+
 type WorkQueue = Arc<Mutex<std_mpsc::Receiver<(PathBuf, Node)>>>;
 
 /// Walk the sources on this thread; read, chunk and seal files on `workers` threads.
@@ -479,7 +515,7 @@ fn scan(
     sources: Vec<Source>,
     dumps: HashSet<String>,
     excludes: GlobSet,
-    one_file_system: bool,
+    borders: Borders,
     parent: Arc<HashMap<String, Node>>,
     shared: Arc<Shared>,
     workers: usize,
@@ -495,7 +531,7 @@ fn scan(
         .collect();
     drop(queue);
 
-    let mut result = walk(sources, dumps, excludes, one_file_system, parent, &shared, &work_tx);
+    let mut result = walk(sources, dumps, excludes, borders, parent, &shared, &work_tx);
     drop(work_tx); // workers stop when the queue is drained
     for h in handles {
         let r = h.join().map_err(|_| anyhow!("chunking thread panicked"))?;
@@ -534,6 +570,18 @@ fn ctime_of(md: &std::fs::Metadata) -> Option<i64> {
     md.ctime().checked_mul(1_000_000_000)?.checked_add(md.ctime_nsec())
 }
 
+/// Names a file that has several names.
+#[cfg(unix)]
+fn same_file(md: &std::fs::Metadata) -> Option<Box<str>> {
+    use std::os::unix::fs::MetadataExt;
+    (md.nlink() > 1).then(|| format!("{:x}:{:x}", md.dev(), md.ino()).into())
+}
+
+#[cfg(not(unix))]
+fn same_file(_md: &std::fs::Metadata) -> Option<Box<str>> {
+    None
+}
+
 #[cfg(not(unix))]
 fn ctime_of(_md: &std::fs::Metadata) -> Option<i64> {
     None
@@ -548,18 +596,29 @@ fn walk(
     sources: Vec<Source>,
     dumps: HashSet<String>,
     excludes: GlobSet,
-    one_file_system: bool,
+    borders: Borders,
     parent: Arc<HashMap<String, Node>>,
     shared: &Shared,
     work: &std_mpsc::SyncSender<(PathBuf, Node)>,
 ) -> Result<()> {
     let mut seen: HashSet<String> = HashSet::new();
     for src in sources {
+        let skipped = std::cell::RefCell::new(Vec::new());
         let walker = WalkDir::new(&src.read)
             .follow_links(false)
-            .same_file_system(one_file_system)
+            .same_file_system(borders.one_file_system)
             .into_iter()
-            .filter_entry(|e| !is_excluded(&excludes, &src.original(e.path())));
+            .filter_entry(|e| {
+                if is_excluded(&excludes, &src.original(e.path())) {
+                    return false;
+                }
+                // Whoever names such a place as a source wants it.
+                let foreign = e.depth() > 0 && borders.foreign.contains(e.path());
+                if foreign && e.file_type().is_dir() {
+                    skipped.borrow_mut().push(mount_point(e.path()));
+                }
+                !foreign
+            });
         for entry in walker {
             let entry = match entry {
                 Ok(e) => e,
@@ -601,6 +660,7 @@ fn walk(
                 link_target: None,
                 raw_path,
                 raw_link: None,
+                same_file: None,
                 xattrs: read_xattrs(path),
             };
             let ft = md.file_type();
@@ -624,6 +684,7 @@ fn walk(
             } else if ft.is_file() {
                 node.size = md.len();
                 node.ctime_ns = ctime_of(&md);
+                node.same_file = same_file(&md);
                 if let Some(prev) = parent.get(&node.path) {
                     if prev.same_metadata(&node) && prev.chunks.iter().all(|c| shared.have_chunk(c)) {
                         node.chunks = prev.chunks.clone();
@@ -635,6 +696,11 @@ fn walk(
                     .map_err(|_| anyhow!("backup aborted"))?;
             }
             // Sockets, FIFOs and device nodes are skipped.
+        }
+        for node in skipped.into_inner() {
+            if seen.insert(node.path.clone()) {
+                shared.send(Msg::Node { node, unchanged: false, scrambled: false })?;
+            }
         }
     }
     Ok(())

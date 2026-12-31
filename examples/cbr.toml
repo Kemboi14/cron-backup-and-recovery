@@ -155,6 +155,14 @@ one_file_system = true
 keep_hourly = 24
 keep_daily = 30
 
+# A whole Linux server. `sudo cbr server` writes a better one, which also saves the disk layout.
+# [jobs.server]
+# repository = "local"
+# sources = ["/"]
+# local_only = true                 # all disks of this computer, no network shares and containers
+# exclude = ["/tmp/*", "/var/tmp/*", "/var/cache/*", "**/.snapshots/*", "/srv/backups/*"]
+# schedule = "0 2 * * *"
+
 [jobs.database]
 repository = "minio"
 sources = ["/var/backups/postgres"]

@@ -69,6 +69,60 @@ fn opts(job: &str, src: &Path) -> BackupOptions {
     }
 }
 
+/// Files with several names stay one file, and get SELinux labels where there are any.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn hard_links_stay_linked() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = std::fs::canonicalize(tmp.path()).unwrap().join("src");
+    write(&src.join("a/one"), &noise(50_000, 7));
+    std::fs::create_dir_all(src.join("b")).unwrap();
+    std::fs::hard_link(src.join("a/one"), src.join("b/two")).unwrap();
+    std::fs::hard_link(src.join("a/one"), src.join("three")).unwrap();
+    write(&src.join("alone"), b"x");
+    let repo = Repo::init("r", fs_op(&tmp.path().join("repo")), None, 4).await.unwrap();
+    let snap = backup(&repo, &opts("j", &src)).await.unwrap();
+    let out = tmp.path().join("out");
+    let o = RestoreOptions { target: out.clone(), overwrite: true, ..Default::default() };
+    let base = out.join(repo_path(&src).0);
+    let id = |p: &str| std::fs::metadata(base.join(p)).unwrap().ino();
+    // The second time over what is there, the third with one name that was replaced.
+    for round in 0..3 {
+        if round == 2 {
+            std::fs::remove_file(base.join("three")).unwrap();
+            write(&base.join("three"), b"something else");
+        }
+        restore(&repo, &snap.id, &o).await.unwrap();
+        assert_same_tree(&src, &out);
+        assert_eq!((id("a/one"), id("a/one")), (id("b/two"), id("three")), "round {round}");
+        assert_ne!(id("alone"), id("three"));
+        assert_eq!(std::fs::metadata(base.join("three")).unwrap().nlink(), 3);
+        assert_eq!(walkdir::WalkDir::new(&base).into_iter().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("cbr-partial")).count(), 0);
+    }
+    // What is there may stay: then nothing may be linked to a file with other content.
+    write(&base.join("a/one"), b"mine");
+    std::fs::remove_file(base.join("b/two")).unwrap();
+    restore(&repo, &snap.id, &RestoreOptions { overwrite: false, ..o }).await.unwrap();
+    assert_eq!(std::fs::read(base.join("a/one")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(base.join("b/two")).unwrap(), noise(50_000, 7));
+}
+
+/// What is mounted from elsewhere is left out, but its folder is there after a restore.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn only_disks_of_this_computer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repo::init("r", fs_op(&tmp.path().join("repo")), None, 4).await.unwrap();
+    // The kernel has other file systems below this one.
+    let snap = backup(&repo, &BackupOptions { local_only: true, ..opts("j", Path::new("/dev")) }).await.unwrap();
+    let tree = repo.load_tree(&snap.id).await.unwrap();
+    let shm: Vec<_> = tree.nodes.iter().filter(|n| n.path.starts_with("dev/shm")).collect();
+    assert_eq!(shm.len(), 1);
+    assert_eq!((shm[0].path.as_str(), shm[0].mode), ("dev/shm", 0o1777));
+    assert!(!tree.nodes.iter().any(|n| n.path.starts_with("dev/pts/")));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn full_lifecycle() {
     let tmp = tempfile::tempdir().unwrap();

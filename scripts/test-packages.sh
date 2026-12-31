@@ -11,15 +11,19 @@ here=$(cd "$(dirname "$0")" && pwd)
 export NAME=admin PASSWORD='only for this test 1'
 echo "== $PRETTY_NAME $arch"
 cd /files
+# since VERSION: this system came later than some releases, which cannot be tried here
+since() {
+  if [ "$(printf '%s\n' "$version" "$1" | sort -V | head -n 1)" != "$1" ]; then
+    echo "versions before $1 do not run here"
+    exit 0
+  fi
+}
 app=(xvfb-run -a cbr-desktop)
 case "$ID ${VERSION_ID:-}" in
-  "ubuntu 20."* | "almalinux "*)
-    app=() # no WebKitGTK 4.1: a server, without the app
-    if [ "$(printf '%s\n' "$version" 0.20 | sort -V | head -n 1)" != 0.20 ]; then
-      echo "versions before 0.20 do not run here"
-      exit 0
-    fi
-    ;;
+  # No WebKitGTK 4.1: a server, without the app.
+  "ubuntu 20."* | "almalinux "*) app=() && since 0.20 ;;
+  "centos 7" | "sles "*) app=() && since 0.21 ;;
+  opensuse*) since 0.21 ;;
 esac
 case $ID in
   debian | ubuntu)
@@ -42,6 +46,19 @@ case $ID in
     dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth "./cbr-$version-1.$arch.rpm" "./cbr-desktop-$version-1.$arch.rpm"
     remove=(dnf remove -y cbr cbr-desktop)
     ;;
+  centos)
+    # Its mirrors are gone, so only what is there.
+    rpm -U "./cbr-$version-1.$arch.rpm"
+    remove=(rpm -e cbr)
+    ;;
+  sles)
+    zypper -n -q install --allow-unsigned-rpm curl diffutils findutils "./cbr-$version-1.$arch.rpm"
+    remove=(zypper -n remove cbr)
+    ;;
+  opensuse*)
+    zypper -n -q install --allow-unsigned-rpm curl diffutils findutils xorg-x11-server-Xvfb xauth which "./cbr-$version-1.$arch.rpm" "./cbr-desktop-$version-1.$arch.rpm"
+    remove=(zypper -n remove cbr cbr-desktop)
+    ;;
   arch)
     pacman -Syu --noconfirm --needed curl xorg-server-xvfb xorg-xauth
     pacman -U --noconfirm "./cbr-$version-1-$arch.pkg.tar.zst" "./cbr-desktop-$version-1-$arch.pkg.tar.zst"
@@ -61,7 +78,8 @@ start() {
   for _ in $(seq 60); do curl -sf http://127.0.0.1:8484/healthz >/dev/null && break; sleep 1; done
 }
 start
-"$here/test-installed.sh" "${app[@]}"
+# Old versions of bash call an empty list unset.
+"$here/test-installed.sh" ${app[@]+"${app[@]}"}
 "$here/test-sign-in.sh"
 
 echo "== stay signed in after a restart"
@@ -125,6 +143,31 @@ if cbr dotfiles --help >/dev/null 2>&1; then
   [ ! -e "$me/.cache" ] && [ ! -e "$me/Documents" ]
   head -n 5 "$work/new/databases/command/programs.txt"
   [ -s "$work/new/databases/command/programs.txt" ]
+fi
+
+if cbr server --help >/dev/null 2>&1; then
+  echo "== the whole server"
+  mkdir -p /opt/cbr-test /opt/cbr-test/.snapshots/1
+  echo linked >/opt/cbr-test/a
+  ln /opt/cbr-test/a /opt/cbr-test/b
+  echo old >/opt/cbr-test/.snapshots/1/a
+  chmod 4711 /opt/cbr-test/a
+  echo x >/dev/shm/cbr-test
+  cbr -c "$work/cbr.toml" server
+  # 3 means that single files could not be read, such as one that has just gone.
+  cbr -c "$work/cbr.toml" run server || [ $? = 3 ]
+  cbr -c "$work/cbr.toml" restore -r r latest --job server -t "$work/server" -i etc -i opt/cbr-test -i proc -i dev -i databases
+  new=$work/server
+  cmp /etc/passwd "$new/etc/passwd"
+  [ "$(stat -c '%a %u %h' "$new/opt/cbr-test/b")" = "4711 0 2" ]
+  [ "$(stat -c %i "$new/opt/cbr-test/a")" = "$(stat -c %i "$new/opt/cbr-test/b")" ]
+  [ -d "$new/opt/cbr-test/.snapshots" ] && [ ! -e "$new/opt/cbr-test/.snapshots/1" ]
+  [ -d "$new/proc" ] && [ ! -e "$new/proc/cpuinfo" ] && [ ! -e "$new/dev/shm/cbr-test" ]
+  grep -q "^NAME=" "$new/databases/command/system.txt"
+  sed -n '/^== Packages/,$p' "$new/databases/command/system.txt" | sed -n 2,4p | tee "$work/packages"
+  # Arch has a list of its own.
+  [ -s "$work/packages" ] && [ "$(wc -l <"$work/packages")" -gt 1 ] || [ "$ID" = arch ]
+  rm -r /opt/cbr-test /dev/shm/cbr-test
 fi
 
 echo "== uninstall"

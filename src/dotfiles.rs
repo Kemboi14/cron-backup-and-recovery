@@ -17,7 +17,7 @@ const AGAIN: [&str; 34] = [
 const CACHES: [&str; 8] = ["node_modules", "Cache", "CachedData", "Code Cache", "GPUCache", "cache2", "Crash Reports", "*.sock"];
 
 /// Make a path a pattern that means only this path.
-fn literal(path: &Path) -> String {
+pub(crate) fn literal(path: &Path) -> String {
     let path = path.to_string_lossy();
     let path = if cfg!(windows) { path.replace('\\', "/") } else { path.into_owned() };
     path.trim_end_matches('/').chars().map(|c| if "*?[]{}\\".contains(c) { format!("[{c}]") } else { c.into() }).collect()
@@ -46,6 +46,7 @@ pub fn list_programs(user: Option<&str>) -> String {
     let tools = [
         ("apt-mark", "apt install", "apt-mark showmanual"),
         ("dnf", "dnf install", r"dnf -q repoquery --userinstalled --qf '%{name}\n'"),
+        ("zypper", "zypper install", "zypper -q --no-refresh packages --userinstalled | awk -F'|' '/^i/ { gsub(/ /, \"\", $3); print $3 }' | sort -u"),
         ("pacman", "pacman -S", "pacman -Qqe"),
         ("apk", "apk add", "cat /etc/apk/world"),
         ("snap", "snap install", "snap list"),

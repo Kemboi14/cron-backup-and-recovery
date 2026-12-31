@@ -483,6 +483,7 @@ async fn run_steps(
             exclude: job.exclude.clone(),
             tags: job.tags.clone(),
             one_file_system: job.one_file_system,
+            local_only: job.local_only,
             extras: job.extras(),
             vss: job.vss,
             watch: job.ransomware_check.unwrap_or(true),

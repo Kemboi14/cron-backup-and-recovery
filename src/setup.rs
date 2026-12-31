@@ -652,6 +652,45 @@ pub fn set_dotfiles(file: &Path, home: &Path, user: Option<&str>, repository: &s
     })
 }
 
+/// Add the job of `cbr server`, or make it new.
+pub fn set_server(file: &Path, stores: &[String], repository: &str, schedule: &str) -> Result<Config> {
+    use crate::{dotfiles, server};
+    edit(file, |doc| {
+        let t = table(doc, &["jobs", server::JOB])?;
+        set(t, "repository", Some(repository));
+        set(t, "sources", texts(&["/".to_string()]));
+        set(t, "local_only", Some(true));
+        set(t, "exclude", texts(&server::exclude(stores)));
+        set(t, "schedule", Some(schedule));
+        set(t, "catch_up", Some(true));
+        let mut list = ArrayOfTables::new();
+        for (name, command) in [("system.txt", server::describe()), ("programs.txt", dotfiles::list_programs(None))] {
+            let mut one = Table::new();
+            set(&mut one, "type", Some("command"));
+            set(&mut one, "name", Some(name));
+            set(&mut one, "command", Some(command));
+            list.push(one);
+        }
+        t.insert("databases", Item::ArrayOfTables(list));
+        // What someone has chosen stays.
+        if !t.contains_key("retries") {
+            set(t, "retries", Some(2));
+        }
+        if !t.contains_key("drill_schedule") {
+            set(t, "drill_schedule", Some("@monthly"));
+            set(t, "drill_include", texts(&["etc".to_string()]));
+        }
+        if !t.contains_key("retention") {
+            set(t, "prune", Some(true));
+            let keep = table(doc, &["jobs", server::JOB, "retention"])?;
+            for (rule, n) in [("keep_daily", 14), ("keep_weekly", 8), ("keep_monthly", 12)] {
+                set(keep, rule, Some(n));
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Stop a job. Its backups stay.
 pub async fn remove_job(runner: &JobRunner, name: &str) -> Result<()> {
     let _one = EDITING.lock().await;
@@ -861,6 +900,19 @@ mod tests {
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
         let (a, b) = (new_password(), new_password());
         assert!(a.len() == 29 && a != b);
+    }
+
+    #[test]
+    fn a_job_for_the_whole_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("cbr.toml");
+        std::fs::write(&file, "[repositories.nas]\nbackend = \"fs\"\noptions = { root = \"/mnt/nas\" }\n[jobs.server]\nrepository = \"old\"\nretries = 0\n[jobs.server.retention]\nkeep_daily = 3\n").unwrap();
+        let c = set_server(&file, &["/mnt/nas".into()], "nas", "0 2 * * *").unwrap();
+        let job = &c.jobs["server"];
+        assert!(job.local_only && job.exclude.contains(&"/mnt/nas/*".to_string()));
+        assert_eq!((job.repository.as_str(), job.retries, job.databases.len()), ("nas", 0, 2));
+        assert_eq!(job.retention.as_ref().unwrap().keep_daily, Some(3), "what someone chose stays");
+        assert_eq!(job.databases[0].command.as_deref(), Some(crate::server::describe().as_str()));
     }
 
     #[test]

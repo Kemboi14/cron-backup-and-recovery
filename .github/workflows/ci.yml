@@ -105,11 +105,44 @@ jobs:
           key: backends-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo build --locked --release
       - run: PATH="$PATH:/usr/sbin" scripts/test-machine.sh
+  # The packages as a release makes them, on the oldest and the newest systems of each kind.
+  packages-build:
+    # Has WebKitGTK 4.1 for the app, and is old.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install stable --profile minimal
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
+      - run: deploy/packages/build-for-old-linux.sh old
+      - run: cargo build --locked --release
+        working-directory: desktop
+      - run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.0
+          PATH="$PATH:$(go env GOPATH)/bin" deploy/packages/build-linux.sh old desktop/target/release out amd64
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-packages
+          path: out/*
+  packages:
+    needs: packages-build
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["centos:7", "almalinux:8", "almalinux:10", "fedora:latest", "registry.suse.com/bci/bci-base:15.7", "opensuse/leap:16.0", "opensuse/tumbleweed", "ubuntu:20.04", "ubuntu:26.04", "debian:13", "archlinux:latest"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: linux-packages
+          path: files
+      - run: docker run --rm -v "$PWD/files:/files:ro" -v "$PWD/scripts:/scripts:ro" "${{ matrix.image }}" bash /scripts/test-packages.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
   # So that the result can be read with git alone.
   macos:
     uses: ./.github/workflows/macos.yml
   report:
-    needs: [test, desktop, backends, databases, windows, machines, macos]
+    needs: [test, desktop, backends, databases, windows, machines, packages, macos]
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:

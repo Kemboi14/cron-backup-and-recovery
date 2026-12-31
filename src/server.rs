@@ -1,0 +1,120 @@
+//! `cbr server`: a job for a whole Linux server, such as Red Hat Enterprise Linux or SUSE: all files on
+//! its own disks, and what is needed to build it again on another machine.
+
+use std::path::Path;
+
+pub const JOB: &str = "server";
+
+/// Comes back by itself, or is a copy of something else. The folders themselves stay, with their
+/// permissions: a system does not work without `/tmp`.
+const AGAIN: [&str; 22] = [
+    "/tmp/*",
+    "/var/tmp/*",
+    "/var/cache/apt/archives/*",
+    "/var/cache/dnf/*",
+    "/var/cache/libdnf5/*",
+    "/var/cache/yum/*",
+    "/var/cache/zypp/*",
+    "/var/cache/PackageKit/*",
+    "/var/cache/pacman/pkg/*",
+    "/var/lib/systemd/coredump/*",
+    "/var/lib/docker/overlay2/*",
+    "/var/lib/docker/btrfs/*",
+    "/var/lib/containerd/*",
+    "/var/lib/containers/storage/overlay/*",
+    "/var/lib/containers/storage/btrfs/*",
+    "/var/lib/kubelet/pods/*",
+    "/swapfile",
+    "/swap.img",
+    "/swap/*",
+    // Snapper keeps older states of the whole system here.
+    "**/.snapshots/*",
+    // SAP HANA changes these all the time: only its own backup can be used.
+    "/hana/data/*",
+    "/hana/log/*",
+];
+
+/// `stores`: folders of repositories on this computer. A backup must not contain itself.
+pub fn exclude(stores: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = AGAIN.map(String::from).to_vec();
+    out.extend(stores.iter().map(|s| crate::dotfiles::literal(Path::new(s))).filter(|s| s.starts_with('/')).map(|s| format!("{s}/*")));
+    out
+}
+
+/// Prints how the server is built: disks, volumes, network, services and where its packages come from.
+/// Tools that are missing or fail are left out.
+pub fn describe() -> String {
+    let parts = [
+        ("System", "cat /etc/os-release; uname -a; hostnamectl"),
+        ("Processor and memory", "lscpu; free -m"),
+        ("Disks", "lsblk -o NAME,SIZE,TYPE,FSTYPE,UUID,LABEL,MOUNTPOINT; blkid"),
+        ("Partitions", "sfdisk -d $(lsblk -dnpo NAME,TYPE | awk '$2 == \"disk\" { print $1 }')"),
+        ("Mounted", "findmnt --real; cat /etc/fstab; df -hT"),
+        ("LVM", "pvs; vgs; lvs -a -o +devices; vgcfgbackup -f /dev/stdout"),
+        ("Software RAID and multipath", "cat /proc/mdstat; mdadm --detail --scan; multipath -ll"),
+        ("Btrfs", "btrfs filesystem show; btrfs subvolume list /; btrfs subvolume get-default /"),
+        ("Start", "cat /proc/cmdline; efibootmgr -v; ls /sys/firmware/efi"),
+        ("Network", "ip address; ip route; nmcli connection show; cat /etc/resolv.conf"),
+        ("Firewall", "firewall-cmd --list-all-zones; nft list ruleset"),
+        ("Services that start by themselves", "systemctl list-unit-files --state=enabled --no-pager --no-legend"),
+        ("SELinux", "sestatus; semanage export"),
+        ("Subscription", "subscription-manager identity; SUSEConnect --status-text"),
+        ("Where packages come from", "dnf -C repolist -v || yum -C repolist -v; zypper --no-refresh lr -u"),
+        ("Packages with versions", "rpm -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\\n' | sort; dpkg-query -W"),
+    ];
+    let mut script = String::from("PATH=\"$PATH:/usr/sbin:/sbin\"\nexport LC_ALL=C SYSTEMD_PAGER=\n");
+    for (title, commands) in parts {
+        script += &format!("echo '== {title}'\n( {commands} ) </dev/null 2>/dev/null\necho\n");
+    }
+    script + "true\n"
+}
+
+/// Databases whose files are here. Copied while they change, these files are of no use.
+pub fn databases(root: &Path) -> Vec<&'static str> {
+    [
+        ("PostgreSQL", &["var/lib/pgsql/data/PG_VERSION", "var/lib/postgresql"][..]),
+        ("MySQL or MariaDB", &["var/lib/mysql/ibdata1"]),
+        ("MongoDB", &["var/lib/mongo/WiredTiger", "var/lib/mongodb/WiredTiger"]),
+        ("SQL Server", &["var/opt/mssql/data/master.mdf"]),
+        ("SAP HANA", &["hana/data", "hana/shared"]),
+        ("Oracle", &["etc/oratab"]),
+    ]
+    .into_iter()
+    .filter(|(_, places)| places.iter().any(|p| root.join(p).exists()))
+    .map(|(name, _)| name)
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_what_a_server_needs() {
+        let set = crate::backup::build_globset(&exclude(&["/mnt/disk/repo [1]".into(), "relative".into()])).unwrap();
+        let out = |p: &str| set.is_match(p) || Path::new(p).file_name().is_some_and(|n| set.is_match(n));
+        for kept in ["/", "/etc/fstab", "/tmp", "/var/tmp", "/var/lib/mysql/ibdata1", "/home/ann/tmp/x", "/.snapshots", "/mnt/disk", "/mnt/disk/repo [1]", "/hana/shared/x", "/boot/vmlinuz"] {
+            assert!(!out(kept), "{kept}");
+        }
+        for left_out in ["/tmp/x", "/.snapshots/1", "/home/.snapshots/7", "/mnt/disk/repo [1]/chunks", "/var/lib/docker/overlay2/ab", "/hana/data/HDB"] {
+            assert!(out(left_out), "{left_out}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_description_works_here() {
+        let out = crate::database::shell_command(&describe()).output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("== Disks") && text.contains("== Packages with versions"), "{text}");
+    }
+
+    #[test]
+    fn finds_databases() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(databases(tmp.path()).is_empty());
+        std::fs::create_dir_all(tmp.path().join("hana/data")).unwrap();
+        assert_eq!(databases(tmp.path()), ["SAP HANA"]);
+    }
+}

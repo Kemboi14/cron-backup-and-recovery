@@ -1,9 +1,25 @@
-**cbr 0.20 asks for just a password.** Set one, continue, and you are in. It also runs on older Linux
-servers now.
+**cbr 0.21 backs up whole Linux servers,** such as Red Hat Enterprise Linux and SUSE, with one command.
 
 cbr backs up files, databases, disks and virtual machines on Linux, Windows and macOS. Backups are
 encrypted, nothing is stored twice, and they go to local disks, servers or cloud storage. You manage it
 in its own app or in the browser.
+
+## New in 0.21
+
+* **`sudo cbr server`** backs up a whole Linux server every night: all files on its own disks, also where
+  `/var` or `/home` are LVM volumes or Btrfs subvolumes. Network shares, containers, Snapper snapshots and
+  caches are left out.
+* **A plan to build it again.** Each backup has the partitions, volumes, network, services, subscription
+  and packages of the server. The steps are in the emergency plan, under *A Linux server is lost*.
+* **SUSE Linux Enterprise and openSUSE,** with `zypper`, and older servers down to RHEL 7 and SLES 12.
+* **SELinux labels and hard links** are kept, from the next backup on.
+
+**Before you update:** nothing changes in your jobs. If one of them has the source `/` and
+`one_file_system = true`, check that `/var` and `/home` are in its backups: on servers where these are
+volumes of their own, they are not. `cbr server` or `local_only = true` includes them.
+
+A running database still needs its own backup. The steps to rebuild a server are not yet tried on real
+hardware: try them once before you depend on them.
 
 ## New in 0.20
 
@@ -114,6 +130,8 @@ stay_signed_in_days = 0    # do not offer "Keep me signed in"; 1 to 365 sets the
 | Debian, Ubuntu | `sudo apt install ./cbr_*.deb ./cbr-desktop_*.deb` |
 | Fedora | `sudo dnf install ./cbr-*.rpm` |
 | RHEL, AlmaLinux, Rocky | `sudo dnf install ./cbr-0*.rpm` |
+| SUSE Linux Enterprise | `sudo zypper install --allow-unsigned-rpm ./cbr-0*.rpm` |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./cbr-*.rpm` |
 | Arch | `sudo pacman -U ./cbr-*.pkg.tar.zst` |
 
 Then open *Backup and Recovery* from the menu. On a new computer, set a password: the

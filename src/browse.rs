@@ -121,6 +121,7 @@ mod tests {
             link_target: None,
             raw_path: None,
             raw_link: None,
+            same_file: None,
             xattrs: Default::default(),
         };
         Tree {

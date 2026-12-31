@@ -498,6 +498,16 @@ enum Command {
         #[arg(long, default_value = "@daily")]
         schedule: String,
     },
+    /// Back up this whole Linux server, such as Red Hat or SUSE: all files on its own disks, its
+    /// packages, and how its disks and network are set up. Adds a job called `server`
+    Server {
+        /// Repository from the config. Not needed if there is only one
+        #[arg(short, long)]
+        repo: Option<String>,
+        /// When to run, as a cron expression
+        #[arg(long, default_value = "0 2 * * *")]
+        schedule: String,
+    },
     /// The dashboard for other computers, encrypted: switch it on or off, and show the fingerprint
     /// that the desktop app asks to compare
     Https {
@@ -615,6 +625,17 @@ fn new_user_password(name: &str) -> Result<String> {
         bail!("passwords do not match");
     }
     Ok(a)
+}
+
+/// The one that is asked for, or the only one there is.
+fn only_repository(config: &Config, asked: Option<String>) -> Result<String> {
+    let known: Vec<&String> = config.repositories.keys().collect();
+    Ok(match (asked, known.as_slice()) {
+        (Some(r), _) => r,
+        (None, [one]) => one.to_string(),
+        (None, []) => bail!("there is no place for backups yet; add storage on the Setup page of the dashboard first"),
+        (None, many) => bail!("say where to: -r {}", many.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(" or -r ")),
+    })
 }
 
 fn ask_new_password(name: &str) -> Result<String> {
@@ -947,7 +968,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             let r = open_repo(&config, &repo.repo, true).await?;
             let snap = backup(
                 &r,
-                &BackupOptions { job, sources: paths, exclude, tags: tag, one_file_system, vss, extras: Vec::new(), watch: true, progress: None },
+                &BackupOptions { job, sources: paths, exclude, tags: tag, one_file_system, local_only: false, vss, extras: Vec::new(), watch: true, progress: None },
             )
             .await?;
             let st = &snap.stats;
@@ -1681,13 +1702,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
         Command::Dotfiles { repo, home, schedule } => {
             use cron_backup_recovery::dotfiles;
             let file = config.file.clone().filter(|f| f.exists()).context("there is no config file yet; run `cbr setup` first and add storage")?;
-            let known: Vec<&String> = config.repositories.keys().collect();
-            let repo = match (repo, known.as_slice()) {
-                (Some(r), _) => r,
-                (None, [one]) => one.to_string(),
-                (None, []) => bail!("there is no place for backups yet; add storage on the Setup page of the dashboard first"),
-                (None, many) => bail!("say where to: -r {}", many.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(" or -r ")),
-            };
+            let repo = only_repository(&config, repo)?;
             let (home, user) = dotfiles::home(home).context("cannot find your home folder; use --home")?;
             let home = std::path::absolute(&home)?;
             if !home.is_dir() {
@@ -1702,6 +1717,28 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             println!("Try it now:             cbr run {}", dotfiles::JOB);
             println!("By itself, {schedule}:   while the cbr service runs. Restart it once to use the new job");
             println!("On a new computer:      cbr restore -r {repo} latest --job {} --target FOLDER", dotfiles::JOB);
+        }
+
+        Command::Server { repo, schedule } => {
+            use cron_backup_recovery::server;
+            if !cfg!(target_os = "linux") {
+                bail!("`cbr server` is for Linux. On other systems, add a job in the dashboard");
+            }
+            let file = config.file.clone().filter(|f| f.exists()).context("there is no config file yet; run `cbr setup` first and add storage")?;
+            let repo = only_repository(&config, repo)?;
+            let stores: Vec<String> = config.repositories.values().filter(|r| r.backend == "fs").filter_map(|r| r.options.get("root").cloned()).collect();
+            let new = cron_backup_recovery::setup::set_server(&file, &stores, &repo, &schedule)?;
+            audit::note(&config, audit::Entry::new(&whoami(), "command line", "back up this server", &repo, true));
+            println!("The job '{}' now backs up this server to '{repo}': its own disks, but no network shares and containers.\n", server::JOB);
+            if new.repository(&repo)?.resolve_password().ok().flatten().is_none() {
+                println!("Careful: no password is set for '{repo}'. If it is not encrypted, whoever can read it has the keys and password hashes of this server.\n");
+            }
+            for name in server::databases(std::path::Path::new("/")) {
+                println!("{name} seems to be here. Its files change while they are copied, so back it up with its own tools too:\n  see Databases in the README, or Setup in the dashboard.\n");
+            }
+            println!("Try it now:           cbr run {}", server::JOB);
+            println!("By itself, {schedule}:   while the cbr service runs. Restart it once to use the new job");
+            println!("After a disaster:     see 'A Linux server is lost' in EMERGENCY.md. Keep a recovery kit elsewhere: cbr recovery-kit");
         }
 
         Command::Undelete { repo, before, dry_run } => {
