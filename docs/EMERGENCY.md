@@ -65,6 +65,38 @@ password that was valid when the kit was made.
 **The password is lost.** The backups cannot be opened. If a computer still has it (in
 `cbr.env`, a password file or `cbr.toml`), copy it from there now. Otherwise start a new repository.
 
+## A Linux server is lost
+
+For a job made with `cbr server`, on Red Hat, SUSE and others. Try this once on a spare or virtual
+machine: it has not been proven on every system.
+
+1. Start the new machine from the installation medium of the **same system and version**, in rescue mode
+   (Red Hat: *Troubleshooting → Rescue*; SUSE: *More → Rescue System*). Choose UEFI or BIOS as before.
+2. Copy `cbr` and the `cbr.toml` of the recovery kit onto it, for example from a USB stick. Get the plan
+   of the old server:
+   `cbr -c cbr.toml cat -r NAME latest databases/command/system.txt --job server`
+3. Make partitions, volumes and file systems like the old ones, and mount them below `/mnt/new`, also
+   `/mnt/new/boot` and `/mnt/new/boot/efi`. With the old UUIDs (`mkfs.xfs -m uuid=…`, `mkfs.ext4 -U …`)
+   the next steps have less to change.
+4. `cbr -c cbr.toml restore -r NAME latest --job server --target /mnt/new`
+5. If disks or network cards differ, change `/mnt/new/etc/fstab` and the network settings.
+6. Make it start:
+   ```sh
+   for d in dev proc sys run; do mount --rbind /$d /mnt/new/$d; done
+   chroot /mnt/new
+   # Red Hat
+   dracut -f --regenerate-all && grub2-mkconfig -o /boot/grub2/grub.cfg
+   grub2-install /dev/sda          # only with BIOS
+   # SUSE
+   mkinitrd || dracut -f --regenerate-all; update-bootloader --reinit
+   # with SELinux: check all labels at the first start
+   touch /.autorelabel
+   ```
+7. Restart. Then restore the databases from their own backups, before anything uses them.
+
+**Only some files or settings?** Install a new system, and restore `/etc` and the data into another folder:
+`cbr restore -r NAME latest --job server --include etc --target /restored`.
+
 ## Without a kit
 
 1. Get `cbr` and create `cbr.toml` with only the `[repositories.NAME]` section: backend, address

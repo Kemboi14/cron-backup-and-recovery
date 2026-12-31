@@ -209,6 +209,40 @@ async fn restore_file(repo: &Repo, node: &Node, dest: PathBuf, opts: &RestoreOpt
     res
 }
 
+/// Give a file that was just restored one more name. False if that does not work here: then it is
+/// restored as a file of its own.
+fn link_file(first: &Path, node: &Node, dest: &Path, overwrite: bool) -> bool {
+    // The first one may have been left as it was, with other content.
+    if !is_unchanged(first, node) {
+        return false;
+    }
+    if std::fs::symlink_metadata(dest).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let id = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()));
+            if id(first) == id(dest) {
+                return true; // renaming would do nothing, and leave the other name behind
+            }
+        }
+        if !overwrite {
+            return false;
+        }
+    }
+    let Some(name) = dest.file_name() else { return false };
+    let mut tmp = std::ffi::OsString::from(".");
+    tmp.push(name);
+    tmp.push(".cbr-partial");
+    let tmp = dest.with_file_name(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let _ = dest.parent().map(std::fs::create_dir_all);
+    let done = std::fs::hard_link(first, &tmp).and_then(|()| std::fs::rename(&tmp, dest));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done.is_ok()
+}
+
 async fn write_file(repo: &Repo, node: &Node, tmp: &Path, dest: &Path, verify: bool) -> Result<FileOutcome> {
     let file = create_private(tmp).with_context(|| format!("creating {}", tmp.display()))?;
     let mut file = tokio::fs::File::from_std(file);
@@ -310,7 +344,22 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
         .map(|(i, n)| Ok((i, safe_join(&opts.target, n)?)))
         .collect::<Result<_>>()?;
     let all = &nodes;
-    let results: Vec<(PathBuf, Result<FileOutcome>)> = futures::stream::iter(files)
+    // Of files with several names, first one, then the other names.
+    let mut firsts: std::collections::HashMap<&str, PathBuf> = Default::default();
+    let mut names = Vec::new();
+    let files: Vec<_> = files
+        .into_iter()
+        .filter(|(i, dest)| {
+            let Some(id) = all[*i].same_file.as_deref() else { return true };
+            if let Some(first) = firsts.get(id) {
+                names.push((*i, first.clone(), dest.clone()));
+                return false;
+            }
+            firsts.insert(id, dest.clone());
+            true
+        })
+        .collect();
+    let mut results: Vec<(PathBuf, Result<FileOutcome>)> = futures::stream::iter(files)
         .map(|(i, dest)| async move {
             let r = restore_file(repo, all[i], dest.clone(), opts).await;
             Ok::<_, anyhow::Error>((dest, r))
@@ -318,6 +367,13 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
         .buffer_unordered(repo.concurrency)
         .try_collect()
         .await?;
+    for (i, first, dest) in names {
+        let r = match link_file(&first, all[i], &dest, opts.overwrite) {
+            true => Ok(FileOutcome::Restored { bytes: 0, attributes_failed: 0 }),
+            false => restore_file(repo, all[i], dest.clone(), opts).await,
+        };
+        results.push((dest, r));
+    }
     for (dest, r) in results {
         match r {
             Ok(FileOutcome::Restored { bytes, attributes_failed }) => {

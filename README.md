@@ -43,7 +43,9 @@ run while it is closed.
 | macOS 11 or newer | `cbr-…-macos.pkg` | Open it, see [On a Mac](#on-a-mac). |
 | Debian, Ubuntu | `cbr_…_amd64.deb`, `cbr-desktop_…_amd64.deb` | `sudo apt install ./cbr_*.deb ./cbr-desktop_*.deb` |
 | Fedora | `cbr-….rpm`, `cbr-desktop-….rpm` | `sudo dnf install ./cbr-*.rpm` |
-| RHEL, AlmaLinux, Rocky 8 or newer | `cbr-0….rpm`, without the app | `sudo dnf install ./cbr-0*.rpm` |
+| RHEL, AlmaLinux, Rocky | `cbr-0….rpm`, without the app | `sudo dnf install ./cbr-0*.rpm`, on version 7 `sudo yum install` |
+| SUSE Linux Enterprise | `cbr-0….rpm`, without the app | `sudo zypper install --allow-unsigned-rpm ./cbr-0*.rpm` |
+| openSUSE | `cbr-….rpm`, `cbr-desktop-….rpm` | `sudo zypper install --allow-unsigned-rpm ./cbr-*.rpm` |
 | Arch | `cbr-….pkg.tar.zst`, `cbr-desktop-….pkg.tar.zst` | `sudo pacman -U ./cbr-*.pkg.tar.zst` |
 
 Then open *Backup and Recovery*, set a password if you have not yet, and continue. On this computer
@@ -56,8 +58,8 @@ The app can also open other computers, under *Computers* at the top; see
   `SHA256SUMS` first.
 * The app shows its pages with the web component of the system (WebView2 on Windows, WebKit on
   macOS, WebKitGTK on Linux), not in your browser. Ubuntu 22.04, Debian 12 or newer have it; RHEL does not.
-* `cbr` itself needs glibc 2.28 or newer: Ubuntu 20.04, Debian 10, RHEL 8 and everything after. Where
-  there is no app, open http://127.0.0.1:8484 in a browser.
+* `cbr` itself needs glibc 2.17 or newer: RHEL 7, SUSE Linux Enterprise 12, Debian 8, Ubuntu 14.04 and
+  everything after. The service needs systemd. Where there is no app, open http://127.0.0.1:8484 in a browser.
 * Without an installer: `cbr-…-windows-x64.zip` with `install-windows.ps1`, or
   `cbr-…-linux-x64.tar.gz` with `install-linux.sh`.
 * From source: see [Development](#development).
@@ -175,6 +177,33 @@ cbr restore -r REPO latest --job dotfiles --target ~/old
 
 `.ssh` and similar folders hold keys, so use a repository with a password. Settings of Mac and Windows
 programs that are not in dot files, in `~/Library` and `AppData`, are not included.
+
+### A whole Linux server
+
+For servers with Red Hat Enterprise Linux, SUSE, and others:
+
+```sh
+sudo cbr server               # -r REPO if there are several, --schedule "0 2 * * *"
+sudo cbr run server           # the first time; later every night by itself
+```
+
+This adds a job called `server` with:
+
+* **All files on the server's own disks,** also where `/var`, `/home` or `/opt` are LVM volumes or Btrfs
+  subvolumes of their own. Left out are network shares, containers, what the kernel makes (`/proc`,
+  `/sys`), Snapper snapshots, caches, temporary files, and repositories on this server.
+* **How it is built,** in `databases/command/system.txt`: partitions, LVM, RAID, multipath, Btrfs, boot,
+  network, firewall, enabled services, SELinux, subscription, package sources and every package with its
+  version. `programs.txt` has the ones that you installed yourself.
+* Owners, permissions, ACLs, capabilities, SELinux labels and hard links.
+* A monthly test that really restores `/etc`.
+
+It does not stop programs or freeze the disks. A database that is running needs its own backup too, see
+[Databases](#databases); `cbr server` names the ones it finds, and leaves out the data files of SAP HANA.
+To rebuild a lost server, see the [emergency plan](docs/EMERGENCY.md#a-linux-server-is-lost).
+
+In a job of your own, use `local_only = true` for the same choice of disks. `one_file_system = true` stays
+on one volume: with the source `/` it misses `/var` and `/home` where these are volumes or subvolumes.
 
 ### Passwords
 
@@ -834,6 +863,7 @@ cbr audit                              # who did what; --verify looks for change
 | `stats -r REPO` | Size, dedup ratio |
 | `validate` | Check the config file |
 | `setup` | Make the dashboard ready for managing `cbr` and print its link |
+| `server [-r REPO] [--schedule CRON]` | Back up a whole Linux server, see [A whole Linux server](#a-whole-linux-server) |
 | `dotfiles [-r REPO] [--home FOLDER] [--schedule CRON]` | Back up dot files and the list of installed programs, see [Dot files](#dot-files) |
 | `undelete -r REPO [--before TIME] [--dry-run]` | Bring back a deleted or overwritten repository from old versions in the bucket |
 | `report [--send]` | Summary of the last 7 days, printed or mailed |
@@ -875,8 +905,8 @@ Locks are renewed while an operation runs. A lock counts as stale once its proce
 ## Limitations
 
 * Databases, disks and machines are read in full each time; only changed data is uploaded.
-* Hard links are restored as separate files, and sparse files are filled in. Restoring
-  ownership, and some attributes, needs root. SELinux labels are not stored.
+* Sparse files are filled in. Restoring ownership, and some attributes such as SELinux labels, needs
+  root. Backups made before 0.21 have no labels, and restore hard links as separate files.
 * A job never runs twice at the same time on one machine, as long as the daemon and
   `cbr run` use the same `state_dir`.
 * The `sftp` backend runs the system `ssh` program, so keys, agents and `~/.ssh/config` work.

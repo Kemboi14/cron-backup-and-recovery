@@ -52,14 +52,18 @@ fn is_of_linux(name: &str) -> bool {
     ["trusted.", "security.", "system."].iter().any(|p| name.starts_with(p))
 }
 
-/// Attributes worth keeping. Others, such as SELinux labels, belong to the system.
+/// Says what programs may do with a file, on systems with SELinux.
+#[cfg(unix)]
+const LABEL: &str = "security.selinux";
+
+/// Attributes worth keeping.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn is_wanted(name: &str) -> bool {
     name.starts_with("user.")
         || name.starts_with("trusted.")
         || matches!(
             name,
-            "security.capability" | "system.posix_acl_access" | "system.posix_acl_default"
+            "security.capability" | LABEL | "system.posix_acl_access" | "system.posix_acl_default"
         )
 }
 
@@ -94,7 +98,8 @@ pub fn write_xattrs(path: &Path, node: &Node) -> u64 {
             .and_then(|v| Ok(xattr::set(path, name, &v)?));
         if let Err(e) = res {
             tracing::debug!("{}: cannot set {name}: {e}", path.display());
-            failed += 1;
+            // The label of another system may mean nothing here, and `restorecon` sets it anyway.
+            failed += u64::from(name != LABEL);
         }
     }
     failed

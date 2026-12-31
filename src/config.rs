@@ -278,6 +278,10 @@ pub struct JobConfig {
     /// Do not cross filesystem boundaries while scanning sources.
     #[serde(default)]
     pub one_file_system: bool,
+    /// Linux: back up all disks of this computer below the sources, but no network shares, containers
+    /// and file systems of the kernel.
+    #[serde(default)]
+    pub local_only: bool,
     /// Windows: read from a shadow copy, so that files in use can be backed up.
     #[serde(default)]
     pub vss: bool,

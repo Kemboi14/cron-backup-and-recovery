@@ -94,6 +94,9 @@ pub struct Node {
     /// The same for `link_target`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_link: Option<String>,
+    /// Files with the same value are one file with several names (hard links).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_file: Option<Box<str>>,
     /// Extended attributes and ACLs, values in hex.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub xattrs: BTreeMap<String, String>,

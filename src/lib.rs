@@ -15,6 +15,8 @@ pub mod database;
 pub mod disk;
 pub mod domains;
 pub mod dotfiles;
+pub mod mounts;
+pub mod server;
 pub mod drill;
 pub mod fleet;
 pub mod guest;
