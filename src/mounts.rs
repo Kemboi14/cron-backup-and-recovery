@@ -17,8 +17,7 @@ fn is_foreign(kind: &str) -> bool {
 }
 
 /// `\040` is a space, and so on.
-fn unescape(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
+fn unescape(bytes: &[u8]) -> Vec<u8> {
     let (mut out, mut i) = (Vec::new(), 0);
     while i < bytes.len() {
         let code = bytes.get(i + 1..i + 4).and_then(|c| std::str::from_utf8(c).ok()).and_then(|c| u8::from_str_radix(c, 8).ok());
@@ -37,12 +36,14 @@ fn unescape(text: &str) -> Vec<u8> {
 }
 
 /// The places in `/proc/self/mountinfo` whose uppermost file system does not belong to this computer.
-fn parse(mountinfo: &str) -> HashSet<PathBuf> {
+fn parse(mountinfo: &[u8]) -> HashSet<PathBuf> {
     let mut out = HashSet::new();
-    for line in mountinfo.lines() {
+    // Bytes, because the name of a place does not have to be UTF-8.
+    for line in mountinfo.split(|b| *b == b'\n') {
         // 36 35 98:0 /root /place rw,noatime master:1 - ext3 /dev/root rw
-        let Some((before, after)) = line.split_once(" - ") else { continue };
-        let (Some(place), Some(kind)) = (before.split(' ').nth(4), after.split(' ').next()) else { continue };
+        let mut words = line.split(|b| *b == b' ');
+        let (Some(place), Some(_)) = (words.nth(4), words.find(|w| *w == b"-")) else { continue };
+        let Some(kind) = words.next().and_then(|k| std::str::from_utf8(k).ok()) else { continue };
         #[cfg(unix)]
         let place = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(unescape(place)));
         #[cfg(not(unix))]
@@ -62,9 +63,8 @@ pub fn foreign() -> anyhow::Result<HashSet<PathBuf>> {
     if !cfg!(target_os = "linux") {
         anyhow::bail!("`local_only` works on Linux only");
     }
-    // Not all of it has to be UTF-8.
     let data = std::fs::read("/proc/self/mountinfo").map_err(|e| anyhow::anyhow!("reading /proc/self/mountinfo: {e}"))?;
-    Ok(parse(&String::from_utf8_lossy(&data)))
+    Ok(parse(&data))
 }
 
 #[cfg(test)]
@@ -87,8 +87,16 @@ mod tests {
 68 60 0:61 / /mnt/sshfs rw - fuse.sshfs me@there: rw
 69 60 8:33 / /mnt/usb rw - fuseblk /dev/sdc1 rw
 broken line";
-        let mut found: Vec<_> = parse(text).into_iter().map(|p| p.display().to_string()).collect();
+        let mut found: Vec<_> = parse(text.as_bytes()).into_iter().map(|p| p.display().to_string()).collect();
         found.sort();
         assert_eq!(found, ["/mnt/my share", "/mnt/sshfs", "/proc", "/var/lib/containers/storage/overlay/1/merged"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_place_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let found = parse(b"64 60 0:50 / /mnt/caf\xe9 rw - nfs4 nas:/x rw\n");
+        assert!(found.contains(std::path::Path::new(std::ffi::OsStr::from_bytes(b"/mnt/caf\xe9"))), "{found:?}");
     }
 }

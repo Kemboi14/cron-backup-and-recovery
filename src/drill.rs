@@ -284,7 +284,8 @@ async fn restore_test(
         }
         false => scratch_dir(config, name),
     };
-    let scratch = Scratch::create(dir, opts.keep)?;
+    // Kept only from when something is in it: an empty folder would be in the way next time.
+    let mut scratch = Scratch::create(dir, false)?;
     if let Some(free) = free_space(&scratch.path) {
         if free < size.saturating_add(SPARE_BYTES) {
             bail!(
@@ -297,6 +298,7 @@ async fn restore_test(
         }
     }
 
+    scratch.keep = opts.keep;
     let started = Instant::now();
     let stats = restore(
         repo,
