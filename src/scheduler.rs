@@ -294,7 +294,7 @@ pub(crate) fn file_safe(name: &str) -> String {
 /// Marks a job as running for every cbr process that uses the same state directory.
 /// The operating system releases the lock when the process ends, even after a crash.
 pub(crate) struct JobLock {
-    _file: std::fs::File,
+    file: std::fs::File,
 }
 
 impl JobLock {
@@ -308,10 +308,18 @@ impl JobLock {
             .write(true)
             .open(dir.join(file_safe(name)))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(JobLock { _file: file })),
+            Ok(()) => Ok(Some(JobLock { file })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(e),
         }
+    }
+}
+
+impl Drop for JobLock {
+    /// Closing the file is not enough: a command that is just being started has a copy of it for a
+    /// moment, and the job would still seem to run.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -1187,6 +1195,8 @@ mod tests {
         let held = JobLock::acquire(&config, "../odd name").unwrap().unwrap();
         assert!(JobLock::acquire(&config, "../odd name").unwrap().is_none());
         assert!(JobLock::acquire(&config, "other").unwrap().is_some());
+        // As in a process that is just being started.
+        let _copy = held.file.try_clone().unwrap();
         drop(held);
         assert!(JobLock::acquire(&config, "../odd name").unwrap().is_some());
     }
