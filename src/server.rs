@@ -48,7 +48,7 @@ pub fn describe() -> String {
         ("System", "cat /etc/os-release; uname -a; hostnamectl"),
         ("Processor and memory", "lscpu; free -m"),
         ("Disks", "lsblk -o NAME,SIZE,TYPE,FSTYPE,UUID,LABEL,MOUNTPOINT; blkid"),
-        ("Partitions", "sfdisk -d $(lsblk -dnpo NAME,TYPE | awk '$2 == \"disk\" { print $1 }')"),
+        ("Partitions", "for d in $(lsblk -dnpo NAME,TYPE | sed -n 's/  *disk *$//p'); do sfdisk -d $d; done"),
         // Only local ones: asking a server that is gone could take forever.
         ("Mounted", "findmnt --real; cat /etc/fstab; df -hlT"),
         // Never with -f /dev/stdout: LVM renames a new file to that name, which replaces the device.

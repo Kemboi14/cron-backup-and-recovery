@@ -48,7 +48,8 @@ pub fn list_programs(user: Option<&str>) -> String {
         ("dnf", "dnf install", r"dnf -q repoquery --userinstalled --qf '%{name}\n'"),
         // Red Hat 7 has no dnf, and does not say what people chose. Newer systems have both names.
         ("yum", "yum install", "command -v dnf >/dev/null || rpm -qa --qf '%{NAME}\\n' | sort -u"),
-        ("zypper", "zypper install", "zypper -q --no-refresh packages --userinstalled | awk -F'|' '/^i/ { gsub(/ /, \"\", $3); print $3 }' | sort -u"),
+        // It notes what came along with something else. Asking zypper itself fails while another one runs.
+        ("zypper", "zypper install", "auto=/var/lib/zypp/AutoInstalled; [ -r $auto ] || auto=/dev/null; rpm -qa --qf '%{NAME}\\n' | sort -u | grep -vxFf $auto"),
         ("pacman", "pacman -S", "pacman -Qqe"),
         ("apk", "apk add", "cat /etc/apk/world"),
         ("snap", "snap install", "snap list"),
@@ -61,7 +62,8 @@ pub fn list_programs(user: Option<&str>) -> String {
     let mut script = String::from("PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin\"\necho 'Programs, by what installs them again'\n");
     for (tool, install, list) in tools {
         // A tool that fails must not end the backup.
-        script += &format!("if command -v {tool} >/dev/null 2>&1; then echo '# {install}'; {list} </dev/null 2>/dev/null; echo; fi\n");
+        // In braces, or a list with a pipe would have its last part read from /dev/null.
+        script += &format!("if command -v {tool} >/dev/null 2>&1; then echo '# {install}'; {{ {list}; }} </dev/null 2>/dev/null; echo; fi\n");
     }
     script + "true\n"
 }
@@ -82,6 +84,15 @@ pub fn home(given: Option<PathBuf>) -> Option<(PathBuf, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn lists_what_comes_through_a_pipe() {
+        let pretend = "zypper() { :; }\nrpm() { printf 'cbr-b\\ncbr-a\\ncbr-b\\n'; }\n";
+        let out = crate::database::shell_command(&format!("{pretend}{}", list_programs(None))).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("# zypper install\ncbr-a\ncbr-b\n\n"), "{text}");
+    }
 
     #[test]
     fn keeps_dot_files_and_nothing_else() {
