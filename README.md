@@ -190,8 +190,9 @@ sudo cbr run server           # the first time; later every night by itself
 This adds a job called `server` with:
 
 * **All files on the server's own disks,** also where `/var`, `/home` or `/opt` are LVM volumes or Btrfs
-  subvolumes of their own. Left out are network shares, containers, what the kernel makes (`/proc`,
-  `/sys`), Snapper snapshots, caches, temporary files, and repositories on this server.
+  subvolumes of their own. Left out are network shares, images and running containers, what the kernel
+  makes (`/proc`, `/sys`), Snapper snapshots, caches, temporary files, and repositories on this server.
+  Volumes of Docker and Podman are included.
 * **How it is built,** in `databases/command/system.txt`: partitions, LVM, RAID, multipath, Btrfs, boot,
   network, firewall, enabled services, SELinux, subscription, package sources and every package with its
   version. `programs.txt` has the ones that you installed yourself.

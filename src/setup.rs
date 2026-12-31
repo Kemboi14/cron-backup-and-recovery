@@ -660,11 +660,28 @@ pub fn set_server(file: &Path, stores: &[String], repository: &str, schedule: &s
         set(t, "repository", Some(repository));
         set(t, "sources", texts(&["/".to_string()]));
         set(t, "local_only", Some(true));
-        set(t, "exclude", texts(&server::exclude(stores)));
+        // It would leave out /var and /home where these are volumes.
+        set(t, "one_file_system", None::<bool>);
+        // What someone has added stays, here and in the databases.
+        let mut exclude = server::exclude(stores);
+        let old = t.get("exclude").and_then(Item::as_array).into_iter().flatten().filter_map(|v| v.as_str());
+        for pattern in old {
+            if !exclude.iter().any(|e| e == pattern) {
+                exclude.push(pattern.into());
+            }
+        }
+        set(t, "exclude", texts(&exclude));
         set(t, "schedule", Some(schedule));
         set(t, "catch_up", Some(true));
         let mut list = ArrayOfTables::new();
-        for (name, command) in [("system.txt", server::describe()), ("programs.txt", dotfiles::list_programs(None))] {
+        let ours = [("system.txt", server::describe()), ("programs.txt", dotfiles::list_programs(None))];
+        let old = t.remove("databases").and_then(|d| d.into_array_of_tables().ok()).unwrap_or_default();
+        for one in old {
+            if !ours.iter().any(|(name, _)| one.get("name").and_then(Item::as_str) == Some(name)) {
+                list.push(one);
+            }
+        }
+        for (name, command) in ours {
             let mut one = Table::new();
             set(&mut one, "type", Some("command"));
             set(&mut one, "name", Some(name));
@@ -913,6 +930,22 @@ mod tests {
         assert_eq!((job.repository.as_str(), job.retries, job.databases.len()), ("nas", 0, 2));
         assert_eq!(job.retention.as_ref().unwrap().keep_daily, Some(3), "what someone chose stays");
         assert_eq!(job.databases[0].command.as_deref(), Some(crate::server::describe().as_str()));
+    }
+
+    #[test]
+    fn a_second_time_keeps_what_was_added_to_the_server_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("cbr.toml");
+        std::fs::write(&file, "[repositories.nas]\nbackend = \"fs\"\noptions = { root = \"/mnt/nas\" }\n[jobs.server]\nrepository = \"nas\"\none_file_system = true\nexclude = [\"/scratch/*\", \"/tmp/*\"]\n[[jobs.server.databases]]\ntype = \"postgresql\"\ndatabase = \"shop\"\n").unwrap();
+        for _ in 0..2 {
+            let c = set_server(&file, &["/mnt/nas".into()], "nas", "0 2 * * *").unwrap();
+            let job = &c.jobs["server"];
+            let count = |p: &str| job.exclude.iter().filter(|e| *e == p).count();
+            assert_eq!((count("/scratch/*"), count("/tmp/*"), count("/mnt/nas/*")), (1, 1, 1));
+            assert_eq!(job.databases.iter().filter(|d| d.database.as_deref() == Some("shop")).count(), 1);
+            assert_eq!(job.databases.len(), 3);
+            assert!(job.local_only && !job.one_file_system);
+        }
     }
 
     #[test]
