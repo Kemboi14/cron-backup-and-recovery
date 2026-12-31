@@ -202,6 +202,16 @@ pub fn known_as(config: &Config, name: &str) -> Result<String> {
     Ok(saved.unwrap_or(name).to_string())
 }
 
+/// The name of the first administrator, unless another one is chosen.
+pub const FIRST: &str = "admin";
+
+/// The name of the only person, who then needs to give just a password. None if there are more or
+/// nobody.
+pub fn only(users: &Users) -> Option<&str> {
+    let mut names = users.keys();
+    names.next().filter(|_| names.next().is_none()).map(String::as_str)
+}
+
 pub fn add(config: &Config, name: &str, role: Role, password: &str) -> Result<()> {
     check_name(name)?;
     check_password(name, password)?;
@@ -836,6 +846,17 @@ mod tests {
         assert!(!text.contains("something else") && !text.contains(&spare[1]));
         std::fs::write(path(&c), "{").unwrap();
         assert!(load(&c).is_err(), "a damaged file is not an empty one");
+    }
+
+    #[test]
+    fn the_only_person() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = config(tmp.path());
+        assert_eq!(only(&load(&c).unwrap()), None);
+        add_first(&c, FIRST, "long enough 1").unwrap();
+        assert_eq!(only(&load(&c).unwrap()), Some(FIRST));
+        add(&c, "bob", Role::Viewer, "long enough 2").unwrap();
+        assert_eq!(only(&load(&c).unwrap()), None);
     }
 
     #[test]

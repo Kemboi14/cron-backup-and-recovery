@@ -16,5 +16,5 @@ if [ -d /run/systemd/system ]; then
   systemctl enable cbr.service
   systemctl restart --no-block cbr.service
 fi
-echo "cbr runs as a service. Create your sign-in: sudo cbr user add NAME --role admin"
-echo "Then open the app 'Backup and Recovery' (package cbr-desktop), or http://127.0.0.1:8484"
+echo "cbr runs as a service. Open the app 'Backup and Recovery' (package cbr-desktop) and set a password."
+echo "Without the app: sudo cbr user password, then http://127.0.0.1:8484"

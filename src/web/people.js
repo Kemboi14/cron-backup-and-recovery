@@ -26,12 +26,14 @@ async function askSignIn(message, { invite, given } = {}) {
     const user = h("input", { type: "text", autocomplete: "username", autocapitalize: "none", spellcheck: false });
     const password = h("input", { type: "password", autocomplete: "current-password" });
     const fresh = secret();
-    const reveal = tick("Show password", false, null, () => { fresh.type = reveal.box.checked ? "text" : "password"; });
+    const reveal = tick("Show password", false, null, () => { fresh.type = password.type = reveal.box.checked ? "text" : "password"; });
+    let named = false; // someone wants to give a name although it is not needed
+    const nameless = () => !named && !invite && (joining ? !!ways.first : !!ways.alone);
     const code = codeInput();
     const codeLabel = h("span", {});
     const userLabel = h("span", {});
     const token = h("input", { type: "password", autocomplete: "off" });
-    const stay = ways.stay_days > 0 && tick("Keep me signed in", false, `For ${plural(ways.stay_days, "day")}. Only on a computer that is yours.`);
+    const stay = ways.stay_days > 0 && tick("Keep me signed in", !!window.cbrDesktop, `For ${plural(ways.stay_days, "day")}. Only on a computer that is yours.`);
     const problem = h("p", { className: "error", role: "alert" }, message);
     const about = h("p", {});
     const button = h("button", { className: "primary" }, "Sign in");
@@ -39,35 +41,47 @@ async function askSignIn(message, { invite, given } = {}) {
       fresh: h("label", {}, "Password, at least 10 characters", fresh), reveal,
       code: h("label", {}, codeLabel, code), token: h("label", {}, "Access token", token), ...(stay && { stay }) };
     const swap = h("button", { type: "button", className: "link", onclick: () => { byToken = !byToken; joining = !byToken && !ways.users; coded = false; problem.textContent = ""; show(); } });
+    const other = h("button", { type: "button", className: "link", onclick: () => { named = true; problem.textContent = ""; show(); } });
+    const forgot = h("details", {}, h("summary", {}, "Forgot your password?"),
+      h("p", { className: "help" }, "Another administrator can give you a new one under Setup. Or set one on the computer that runs cbr. On Linux and Mac:"),
+      h("code", { className: "key" }, "sudo cbr user password"),
+      h("p", { className: "help" }, "On Windows, in PowerShell as administrator:"),
+      h("code", { className: "key" }, "& 'C:\\Program Files\\cbr\\cbr.exe' -c C:\\ProgramData\\cbr\\cbr.toml user password"),
+      h("p", { className: "help" }, "If there are several people, add your name at the end."));
     const later = h("button", { type: "button", className: "link", hidden: !given, onclick: () => done(given) }, "Not now");
     const join = h("button", { type: "button", className: "link", onclick: () => { joining = !joining; invite = null; byToken = coded = mailed = false; problem.textContent = ""; show(); } });
     const show = () => {
       userLabel.textContent = byMail() ? "Your mail address" : "User";
       codeLabel.textContent = mailed ? "Code from the mail" : "Code from the app, or a spare code";
       user.readOnly = mailed;
-      rows.user.hidden = byToken || coded;
+      rows.user.hidden = byToken || coded || nameless();
       rows.password.hidden = byToken || coded || joining;
-      rows.fresh.hidden = reveal.hidden = !joining;
+      rows.fresh.hidden = !joining;
+      reveal.hidden = byToken || coded;
+      forgot.hidden = byToken || coded || joining;
+      other.hidden = byToken || coded || !nameless();
+      other.textContent = joining ? "Choose a name too" : "Sign in as someone else";
       rows.code.hidden = byToken || !(coded || mailed);
       rows.token.hidden = !byToken && !(joining && ways.first && !invite && !given);
       if (stay) stay.hidden = byToken || coded || (joining && !ways.first && !invite && !byMail());
-      heading.textContent = joining ? "Create an account" : "Sign in";
-      button.textContent = byMail() && !mailed ? "Send me a code" : joining ? "Create account" : "Sign in";
+      heading.textContent = joining ? (nameless() ? "Set a password" : "Create an account") : "Sign in";
+      button.textContent = byMail() && !mailed ? "Send me a code" : joining ? (nameless() ? "Continue" : "Create account") : "Sign in";
       swap.textContent = !byToken ? "Use the access token" : ways.users ? "Sign in with a name" : "Create an account";
-      swap.hidden = !!(invite || given) || (!ways.users && !ways.first);
+      const only = nameless() && !joining; // nothing but the password, until it is someone else
+      swap.hidden = only || !!(invite || given) || (!ways.users && !ways.first);
       join.textContent = joining ? "I have an account" : "Create an account";
-      join.hidden = byToken || !(ways.sign_up || (invite && ways.users));
-      about.textContent = byToken ? "Enter the access token that `cbr setup` prints on the server.".replaceAll("`", "") : coded ? `Two-step sign-in for ${user.value.trim()}`
+      join.hidden = only || byToken || !(ways.sign_up || (invite && ways.users));
+      about.textContent = byToken ? "Enter the access token that `cbr setup` prints on the server.".replaceAll("`", "") : coded ? nameless() ? "Two-step sign-in" : `Two-step sign-in for ${user.value.trim()}`
         : joining && invite ? "You are invited. Choose a name and a password, and you are in."
         : mailed ? `A code is on its way to ${user.value.trim()}. Look in the spam folder too.`
         : byMail() ? `For people with a mail address at ${ways.domains.join(" or ")}. You get a code by mail.`
-        : joining && given ? "Welcome. Choose a name and a password: you become the administrator."
-        : joining ? (ways.first ? "You are the first one here, so you become the administrator. The access token shows that this is your server: cbr setup prints it." : "An administrator approves it before you can sign in.") : "";
+        : joining && given ? "Welcome. It protects your backups and their settings. You need it to open this page again."
+        : joining ? (ways.first ? "You are the first one here. The access token shows that this is your server: cbr setup prints it." : "An administrator approves it before you can sign in.") : "";
       about.hidden = !about.textContent;
-      (byToken ? token : coded || mailed ? code : user).focus();
+      (byToken ? token : coded || mailed ? code : !rows.token.hidden ? token : !nameless() ? user : joining ? fresh : password).focus();
     };
     const heading = h("h2", {});
-    const form = h("form", { method: "dialog", noValidate: true }, heading, about, Object.values(rows), problem, button, join, swap, later);
+    const form = h("form", { method: "dialog", noValidate: true }, heading, about, Object.values(rows), problem, button, other, join, swap, later, forgot);
     const dialog = h("dialog", { "aria-label": "Sign in" }, form);
     dialog.addEventListener("cancel", (e) => e.preventDefault()); // nothing to see without signing in
     const done = (value) => {
@@ -86,7 +100,7 @@ async function askSignIn(message, { invite, given } = {}) {
       try {
         if (joining) {
           const res = await fetch("api/signup", { method: "POST", headers: { "X-CBR": "1", "Content-Type": "application/json" },
-            body: JSON.stringify({ user: user.value.trim(), password: fresh.value, invite: invite || null, token: ways.first && !invite ? given || token.value.trim() : null, code: mailed ? code.value.trim() : null, stay: !!stay && stay.box.checked }) });
+            body: JSON.stringify({ user: nameless() ? "" : user.value.trim(), password: fresh.value, invite: invite || null, token: ways.first && !invite ? given || token.value.trim() : null, code: mailed ? code.value.trim() : null, stay: !!stay && stay.box.checked }) });
           const body = await res.json().catch(() => ({}));
           if (!res.ok) return void (problem.textContent = sentence(body.error || `the server answered ${res.status}`));
           if (body.token) return done(body.token);
@@ -103,7 +117,7 @@ async function askSignIn(message, { invite, given } = {}) {
           return;
         }
         const res = await fetch("api/login", { method: "POST", headers: { "X-CBR": "1", "Content-Type": "application/json" },
-          body: JSON.stringify({ user: user.value.trim(), password: password.value, code: coded ? code.value.trim() : null, stay: !!stay && stay.box.checked }) });
+          body: JSON.stringify({ user: nameless() ? "" : user.value.trim(), password: password.value, code: coded ? code.value.trim() : null, stay: !!stay && stay.box.checked }) });
         const body = await res.json().catch(() => ({}));
         if (res.ok) return done(body.token);
         if (body.needs_code) coded = true;
@@ -235,7 +249,7 @@ async function renderAccount() {
   const again = () => { delete box.dataset.open; return renderAccount(); };
   if (!a.person) {
     return box.replaceChildren(...title("Account", localStorage.getItem(TOKEN) ? "You are signed in with the access token. Everyone who has it can do everything, and the audit log cannot tell them apart." : "Nobody needs to sign in here, because only this computer can open the page."),
-      overview.manage ? h("a", { className: "button primary", href: "#setup/person" }, "Add a person") : h("p", { className: "muted" }, "Add people on the server with: cbr user add NAME --role admin"));
+      overview.manage ? h("a", { className: "button primary", href: "#setup/person" }, "Add a person") : h("p", { className: "muted" }, "Add people on the server with: cbr user password"));
   }
   const current = secret({ autocomplete: "current-password" }), first = secret(), second = secret();
   const passwords = formOf([group("Password", null, field("Current password", current), field("New password", first, "At least 10 characters."), field("New password again", second))],

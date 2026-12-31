@@ -33,7 +33,8 @@ enum Ask {
     Remove { address: String },
     Local,
     Start,
-    Account { name: String, password: String },
+    /// The first password on this computer.
+    Password { password: String },
 }
 
 enum Message {
@@ -76,7 +77,6 @@ fn show(computers: &Computers, state: &local::State, problem: Option<String>) ->
         "computers": computers.list,
         "local": state.kind,
         "address": state.address,
-        "windows": cfg!(windows),
         "problem": problem,
     }))
 }
@@ -214,8 +214,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(()) => first(false),
                     Err(e) => failed(e),
                 }),
-                Ask::Account { name, password } => work(&proxy, move || match local::add_account(&name, &password) {
-                    Ok(()) => first(false),
+                Ask::Password { password } => work(&proxy, move || match local::set_password(&password) {
+                    Ok(url) => Message::Go(url),
                     Err(e) => failed(e),
                 }),
             },

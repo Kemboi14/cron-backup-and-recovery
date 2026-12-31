@@ -39,21 +39,25 @@ run while it is closed.
 
 | System | Files | Then |
 |---|---|---|
-| Windows 10, 11, Server | `cbr-…-windows-x64-setup.exe` | Open it. It asks for a name and password for the app. |
+| Windows 10, 11, Server | `cbr-…-windows-x64-setup.exe` | Open it and set a password for the app. |
 | macOS 11 or newer | `cbr-…-macos.pkg` | Open it, see [On a Mac](#on-a-mac). |
 | Debian, Ubuntu | `cbr_…_amd64.deb`, `cbr-desktop_…_amd64.deb` | `sudo apt install ./cbr_*.deb ./cbr-desktop_*.deb` |
-| Fedora, RHEL | `cbr-….rpm`, `cbr-desktop-….rpm` | `sudo dnf install ./cbr-*.rpm` |
+| Fedora | `cbr-….rpm`, `cbr-desktop-….rpm` | `sudo dnf install ./cbr-*.rpm` |
+| RHEL, AlmaLinux, Rocky 8 or newer | `cbr-0….rpm`, without the app | `sudo dnf install ./cbr-0*.rpm` |
 | Arch | `cbr-….pkg.tar.zst`, `cbr-desktop-….pkg.tar.zst` | `sudo pacman -U ./cbr-*.pkg.tar.zst` |
 
-On Linux and macOS, open *Backup and Recovery*; the first time it asks for a name and password.
-A server without a screen needs only the `cbr` package: `sudo cbr user add NAME --role admin`.
+Then open *Backup and Recovery*, set a password if you have not yet, and continue. On this computer
+the password is all it asks for. A server without a screen needs only the `cbr` package:
+`sudo cbr user password`.
 The app can also open other computers, under *Computers* at the top; see
 [Other computers](#other-computers).
 
 * The Windows program is not signed, so Windows may warn: *More info → Run anyway*. Compare
   `SHA256SUMS` first.
 * The app shows its pages with the web component of the system (WebView2 on Windows, WebKit on
-  macOS, WebKitGTK on Linux), not in your browser. Ubuntu 22.04, Debian 12 or newer have it; RHEL may not.
+  macOS, WebKitGTK on Linux), not in your browser. Ubuntu 22.04, Debian 12 or newer have it; RHEL does not.
+* `cbr` itself needs glibc 2.28 or newer: Ubuntu 20.04, Debian 10, RHEL 8 and everything after. Where
+  there is no app, open http://127.0.0.1:8484 in a browser.
 * Without an installer: `cbr-…-windows-x64.zip` with `install-windows.ps1`, or
   `cbr-…-linux-x64.tar.gz` with `install-linux.sh`.
 * From source: see [Development](#development).
@@ -680,7 +684,7 @@ Security defaults:
 computer with the backups:
 
 ```sh
-cbr user add maria --role admin   # someone who can sign in, if there is nobody yet
+cbr user password                 # an administrator who can sign in, if there is nobody yet
 cbr https --on                    # port 8485; prints the address and a fingerprint
 ```
 
@@ -777,8 +781,12 @@ cbr audit                              # who did what; --verify looks for change
 * **Invite someone:** Setup → People → *Invite someone*, or `cbr user invite --role ROLE`, makes a link
   for one person. Whoever opens it chooses a name and a password and is in at once. It works once,
   within 7 days, and as long as the one who made it is an administrator. You can take it back.
-* **The first person** opens the link of `cbr setup`, chooses a name and a password and becomes the
-  administrator.
+* **The first person** only sets a password: in the setup program, in the app, with the link of
+  `cbr setup`, or with `cbr user password`. That makes the administrator `admin`; the link also lets you
+  choose a name. While there is only one person, the password is enough on this computer. From other
+  computers the name is needed too, so that strangers learn nothing.
+* **Forgot the password?** On the computer that runs `cbr`: `sudo cbr user password`, on Windows as
+  shown under [Other computers](#other-computers). With several people, add the name.
 * **Create an account:** people can also ask for one on the sign-in page. It opens nothing until an
   administrator approves it and picks a role, under Setup → People or with `cbr user approve NAME
   --role ROLE`. Requests end after 14 days. `sign_up = false` in `[web]` switches requests off.

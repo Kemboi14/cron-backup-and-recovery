@@ -300,6 +300,17 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
+fn known_host(st: &AppState, headers: &HeaderMap) -> bool {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    st.allowed_hosts.iter().any(|h| h == host)
+}
+
+/// Whether the password alone is enough to say who it is: only on this computer. From elsewhere a
+/// name is needed, so that strangers learn nothing and cannot make the only person wait.
+fn nameless(st: &AppState, headers: &HeaderMap) -> bool {
+    st.local && known_host(st, headers)
+}
+
 /// Find out who it is. `Err` is the answer when nobody is signed in.
 async fn identify(st: &AppState, headers: &HeaderMap, from: String) -> std::result::Result<Who, Response> {
     let given = bearer(headers);
@@ -317,8 +328,7 @@ async fn identify(st: &AppState, headers: &HeaderMap, from: String) -> std::resu
         }
     }
     if st.token.is_none() && users.is_empty() && st.local {
-        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-        if !st.allowed_hosts.iter().any(|h| h == host) {
+        if !known_host(st, headers) {
             return Err(error(StatusCode::FORBIDDEN, "unexpected Host header; set a [web] token to use another host name"));
         }
         return Ok(Who { name: "anyone on this computer".into(), role: Role::Admin, person: false, two_step: false, from, session: None, stay: false });
@@ -423,10 +433,12 @@ async fn at_least(role: Role, req: Request, next: Next) -> Response {
 // ---- signing in and people ------------------------------------------------
 
 /// Whether the sign-in asks for a name or only for the token, and how long one can stay.
-async fn ways_in(State(st): State<AppState>) -> Response {
+async fn ways_in(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let config = st.runner.config();
     match users::load(&config) {
         Ok(u) => Json(json!({ "users": !u.is_empty(), "stay_days": config.web.stay_days(),
+            // There is one person, whose name need not be asked.
+            "alone": nameless(&st, &headers) && users::only(&u).is_some(),
             // The first person needs the access token, all others an administrator.
             "first": u.is_empty() && st.token.is_some(), "sign_up": !u.is_empty() && config.web.sign_up.unwrap_or(true),
             "domains": config.web.sign_up_domains.iter().map(|d| domains::tidy(d)).collect::<Vec<_>>() }))
@@ -437,6 +449,8 @@ async fn ways_in(State(st): State<AppState>) -> Response {
 
 #[derive(Deserialize)]
 struct SignIn {
+    /// May be empty on this computer if there is only one person.
+    #[serde(default)]
     user: String,
     password: String,
     code: Option<String>,
@@ -469,7 +483,12 @@ async fn sign_in(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
         return error(StatusCode::FORBIDDEN, "missing X-CBR header");
     }
     let from = addr.ip().to_canonical().to_string();
-    let name = match users::known_as(&st.runner.config(), form.user.trim()) {
+    let name = match form.user.trim() {
+        "" if nameless(&st, &headers) => users::load(&st.runner.config()).map(|u| users::only(&u).unwrap_or_default().to_string()),
+        given => users::known_as(&st.runner.config(), given),
+    };
+    let name = match name {
+        Ok(name) if name.is_empty() => return error(StatusCode::UNAUTHORIZED, "enter your name too"),
         Ok(name) => name,
         Err(e) => return internal(e),
     };
@@ -481,6 +500,7 @@ async fn sign_in(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
         return error(StatusCode::UNAUTHORIZED, "wrong user name or password");
     }
     let (config, user, coded) = (st.runner.config(), name.clone(), form.code.is_some());
+    let named = !form.user.trim().is_empty();
     let days = config.web.stay_days();
     let stay = form.stay && days > 0;
     let checked = tokio::task::spawn_blocking(move || {
@@ -502,7 +522,7 @@ async fn sign_in(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
             warn!("wrong sign-in as '{}' from {from}", name.escape_debug());
             st.audit(audit::Entry::new(&name, &from, "sign in", if blocked { "wrong too often, has to wait" } else { "" }, false)).await;
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            error(StatusCode::UNAUTHORIZED, if coded { "wrong password or code. Each code works once" } else { "wrong user name or password" })
+            error(StatusCode::UNAUTHORIZED, if coded { "wrong password or code. Each code works once" } else if !named { "wrong password" } else { "wrong user name or password" })
         }
         Err(e) => internal(e),
     }
@@ -511,6 +531,8 @@ async fn sign_in(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SignUp {
+    /// The first person may leave it out.
+    #[serde(default)]
     user: String,
     password: String,
     /// The access token, for the first person.
@@ -566,6 +588,7 @@ async fn sign_up(State(st): State<AppState>, ConnectInfo(addr): ConnectInfo<Sock
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             return error(StatusCode::UNAUTHORIZED, "that is not the access token");
         }
+        let name = if name.is_empty() { users::FIRST.to_string() } else { name };
         let user = name.clone();
         let made = st.apart(move |c| {
             users::add_first(c, &user, &form.password)?;

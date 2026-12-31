@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # In a fresh container, as root: install the packages of a release from /files, sign in, open the
-# app, back up and restore a file, and uninstall. Used by .github/workflows/release.yml and installs.yml.
+# app where the system has what it needs, back up and restore a file, and uninstall. Used by .github/workflows/release.yml and installs.yml.
 #   test-packages.sh VERSION
 set -euo pipefail
 version=$1
@@ -8,16 +8,35 @@ arch=$(uname -m)
 here=$(cd "$(dirname "$0")" && pwd)
 . /etc/os-release
 # Not before: that file has a NAME too.
-export NAME=ci-admin PASSWORD='only for this test 1'
+export NAME=admin PASSWORD='only for this test 1'
 echo "== $PRETTY_NAME $arch"
 cd /files
+app=(xvfb-run -a cbr-desktop)
+case "$ID ${VERSION_ID:-}" in
+  "ubuntu 20."* | "almalinux "*)
+    app=() # no WebKitGTK 4.1: a server, without the app
+    if [ "$(printf '%s\n' "$version" 0.20 | sort -V | head -n 1)" != 0.20 ]; then
+      echo "versions before 0.20 do not run here"
+      exit 0
+    fi
+    ;;
+esac
 case $ID in
   debian | ubuntu)
     export DEBIAN_FRONTEND=noninteractive
     deb=$(dpkg --print-architecture)
     apt-get update -q
-    apt-get install -y -q curl xvfb xauth "./cbr_${version}_$deb.deb" "./cbr-desktop_${version}_$deb.deb"
-    remove=(apt-get remove -y cbr cbr-desktop)
+    if [ ${#app[@]} = 0 ]; then
+      apt-get install -y -q curl "./cbr_${version}_$deb.deb"
+      remove=(apt-get remove -y cbr)
+    else
+      apt-get install -y -q curl xvfb xauth "./cbr_${version}_$deb.deb" "./cbr-desktop_${version}_$deb.deb"
+      remove=(apt-get remove -y cbr cbr-desktop)
+    fi
+    ;;
+  almalinux)
+    dnf install -y -q diffutils findutils "./cbr-$version-1.$arch.rpm"
+    remove=(dnf remove -y cbr)
     ;;
   fedora)
     dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth "./cbr-$version-1.$arch.rpm" "./cbr-desktop-$version-1.$arch.rpm"
@@ -33,7 +52,8 @@ esac
 [ "$(cbr --version)" = "cbr $version" ]
 
 echo "== sign in and open the app"
-echo "$PASSWORD" | cbr user add "$NAME" --role admin
+# Versions before 0.20 need the name.
+echo "$PASSWORD" | cbr user password || echo "$PASSWORD" | cbr user add "$NAME" --role admin
 # A container has no systemd that would start the service.
 start() {
   CBR_STATE_DIR=/var/lib/cbr cbr -c /etc/cbr/cbr.toml daemon &
@@ -41,7 +61,7 @@ start() {
   for _ in $(seq 60); do curl -sf http://127.0.0.1:8484/healthz >/dev/null && break; sleep 1; done
 }
 start
-"$here/test-installed.sh" xvfb-run -a cbr-desktop
+"$here/test-installed.sh" "${app[@]}"
 "$here/test-sign-in.sh"
 
 echo "== stay signed in after a restart"

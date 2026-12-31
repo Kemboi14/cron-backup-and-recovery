@@ -5,12 +5,13 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 version=$2
-export NAME=ci-admin PASSWORD='only for this test 1'
+export NAME=admin PASSWORD='only for this test 1'
 echo "== macOS $(sw_vers -productVersion) $(uname -m)"
 trap 'code=$?; if [ $code != 0 ]; then echo "--- log"; sudo tail -40 /var/log/cbr.log /var/log/install.log; fi; exit $code' EXIT
 sudo installer -pkg "$1" -target /
 [ "$(/usr/local/bin/cbr --version)" = "cbr $version" ]
-echo "$PASSWORD" | sudo /usr/local/bin/cbr user add "$NAME" --role admin
+# Versions before 0.20 need the name.
+echo "$PASSWORD" | sudo /usr/local/bin/cbr user password || echo "$PASSWORD" | sudo /usr/local/bin/cbr user add "$NAME" --role admin
 "$here/test-installed.sh" "/Applications/Backup and Recovery.app/Contents/MacOS/cbr-desktop"
 "$here/test-sign-in.sh"
 

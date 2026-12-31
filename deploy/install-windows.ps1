@@ -4,13 +4,14 @@ Install cbr as a background task that starts with Windows. Run as administrator:
   powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Cbr .\cbr.exe
   powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Uninstall
 
-With a name in CBR_NEW_ADMIN and a password in CBR_NEW_PASSWORD it also creates that sign-in.
-The setup program uses this script too.
+With a password in CBR_NEW_PASSWORD it also makes the administrator, called admin or as
+CBR_NEW_ADMIN says. It ends with 3 if cbr is installed but did not accept them.
+The setup program uses this script too. -WebView only installs what the app needs from Microsoft.
 
 Program: %ProgramFiles%\cbr. Config, log and history: %ProgramData%\cbr, which only
 administrators can open. Uninstalling keeps that folder and all backups.
 #>
-param([string]$Cbr = '.\cbr.exe', [switch]$Uninstall, [switch]$Stop)
+param([string]$Cbr = '.\cbr.exe', [switch]$Uninstall, [switch]$Stop, [switch]$WebView)
 $ErrorActionPreference = 'Stop'
 $task = 'Cron Backup and Recovery'
 $app = Join-Path $env:ProgramFiles 'cbr'
@@ -23,6 +24,25 @@ function Stop-Cbr {
   if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName $task }
   # Stopping the task ends its shell only.
   Get-Process cbr -ErrorAction SilentlyContinue | Where-Object Path -eq "$app\cbr.exe" | Stop-Process -Force
+}
+
+if ($WebView) {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  $ProgressPreference = 'SilentlyContinue' # it makes downloads very slow
+  # A new folder that others cannot write to, as this runs as administrator.
+  $folder = Join-Path $env:SystemRoot "Temp\cbr-$([guid]::NewGuid())"
+  $null = New-Item -ItemType Directory $folder
+  icacls $folder /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
+  if ($LASTEXITCODE) { throw "Cannot protect $folder" }
+  try {
+    $file = "$folder\webview2.exe"
+    Invoke-WebRequest -UseBasicParsing 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $file
+    $signed = Get-AuthenticodeSignature $file
+    if ($signed.Status -ne 'Valid' -or $signed.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'The download is not from Microsoft.' }
+    $done = Start-Process $file '/silent /install' -Wait -PassThru
+    if ($done.ExitCode) { throw "The setup of WebView2 ended with $($done.ExitCode)." }
+  } finally { Remove-Item -Recurse -Force $folder }
+  return
 }
 
 if ($Stop) { Stop-Cbr; Start-Sleep -Seconds 1; return }
@@ -74,12 +94,14 @@ listen = "127.0.0.1:8484"
 
 # An access token, and the right to change settings and restore in the dashboard.
 $setup = @('-c', "$data\cbr.toml", 'setup')
+if ($env:CBR_NEW_PASSWORD -and !$env:CBR_NEW_ADMIN) { $env:CBR_NEW_ADMIN = 'admin' }
 if ($env:CBR_NEW_ADMIN) { $setup += '--admin', $env:CBR_NEW_ADMIN }
 $ErrorActionPreference = 'Continue'
 $said = & "$app\cbr.exe" @setup 2>&1 | Out-String
 $ErrorActionPreference = 'Stop'
 $env:CBR_NEW_PASSWORD = $null
-if ($LASTEXITCODE) { Write-Warning "The dashboard is not set up: $said" }
+$refused = $LASTEXITCODE -ne 0
+if ($refused) { Write-Warning "The dashboard is not set up: $said" }
 
 $command = "/D /S /C `"`"$app\cbr.exe`" -c `"$data\cbr.toml`" daemon >> `"$data\cbr.log`" 2>&1`""
 $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument $command
@@ -90,5 +112,6 @@ $user = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount 
 $null = Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings -Principal $user -Force
 Start-ScheduledTask -TaskName $task
 "Installed and started. Settings: $data\cbr.toml    Log: $data\cbr.log"
+if ($refused) { exit 3 }
 if ($env:CBR_NEW_ADMIN) { "Sign in as $env:CBR_NEW_ADMIN at http://127.0.0.1:8484" }
-else { "Create a sign-in: & '$app\cbr.exe' -c '$data\cbr.toml' user add NAME --role admin    Then open http://127.0.0.1:8484" }
+else { "Set a password: & '$app\cbr.exe' -c '$data\cbr.toml' user password    Then open http://127.0.0.1:8484" }

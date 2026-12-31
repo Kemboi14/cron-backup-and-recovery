@@ -126,20 +126,82 @@ fn as_admin(program: &str, args: &[&str], input: &str) -> Result<(), String> {
     Err(if matches!(out.status.code(), Some(126 | 127)) || text.is_empty() { "That was not allowed. The password of an administrator is needed.".into() } else { text.to_string() })
 }
 
+/// The first administrator. Older versions of cbr need the name and the role.
+const FIRST: [&str; 5] = ["user", "add", "admin", "--role", "admin"];
+
+/// Make the first administrator and sign in. Returns where to go then.
+pub fn set_password(password: &str) -> Result<String, String> {
+    if password.contains(['\n', '\r']) {
+        return Err("Choose another password.".into());
+    }
+    add_first(password)?;
+    let address = state().address;
+    // Without the token the page asks for the password once more, which is no reason to fail.
+    Ok(sign_in(&address, password).map_or(format!("http://{address}/"), |token| format!("http://{address}/#token={token}")))
+}
+
 #[cfg(not(windows))]
-pub fn add_account(name: &str, password: &str) -> Result<(), String> {
-    if name.starts_with('-') || password.contains(['\n', '\r']) {
-        return Err("Choose another name or password.".into());
-    }
+fn add_first(password: &str) -> Result<(), String> {
     if !Path::new(SYSTEM_CBR).is_file() {
-        return Err("Run in a terminal: cbr user add NAME --role admin".into());
+        return Err("Run in a terminal: cbr user password".into());
     }
-    as_admin(SYSTEM_CBR, &["-c", SYSTEM_CONFIG, "user", "add", name, "--role", "admin"], &format!("{password}\n"))
+    as_admin(SYSTEM_CBR, &[&["-c", SYSTEM_CONFIG][..], &FIRST[..]].concat(), &format!("{password}\n"))
+}
+
+/// Windows asks whether this is allowed. A program started that way gets no input from this one, so
+/// the password goes through a file in the private folder of this user.
+#[cfg(windows)]
+fn add_first(password: &str) -> Result<(), String> {
+    let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).ok_or(format!("{name} is not set"));
+    let cbr = folder("ProgramFiles")?.join("cbr\\cbr.exe");
+    let config = folder("ProgramData")?.join("cbr\\cbr.toml");
+    if !cbr.is_file() {
+        return Err("Run in a terminal: cbr user password".into());
+    }
+    let mut noise = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut noise).map_err(|_| "no random numbers")?;
+    let file = std::env::temp_dir().join(format!("cbr-{:032x}", u128::from_ne_bytes(noise)));
+    let saved = std::fs::OpenOptions::new().write(true).create_new(true).open(&file).and_then(|mut f| f.write_all(format!("{password}\r\n").as_bytes()));
+    let done = saved.and_then(|()| quiet("powershell.exe").args(["-NoProfile", "-Command", &elevated(&cbr, &config, &file)]).status());
+    let _ = std::fs::remove_file(&file);
+    match done.map_err(|e| e.to_string())?.code() {
+        Some(0) => Ok(()),
+        Some(NOT_ALLOWED) => Err("That was not allowed. An administrator is needed.".into()),
+        _ => Err("cbr did not accept this password. Choose another one.".into()),
+    }
 }
 
 #[cfg(windows)]
-pub fn add_account(_: &str, _: &str) -> Result<(), String> {
-    Err("Run the installer again: it asks for a name and password.".into())
+const NOT_ALLOWED: i32 = 200;
+
+/// PowerShell that runs cbr as administrator with a file as its input, and ends with its result.
+#[cfg(windows)]
+fn elevated(cbr: &std::path::Path, config: &std::path::Path, input: &std::path::Path) -> String {
+    let command = format!("/D /S /C \"\"{}\" -c \"{}\" {} < \"{}\"\"", cbr.display(), config.display(), FIRST.join(" "), input.display());
+    let command = command.replace('\'', "''");
+    format!("try {{ $p = Start-Process \"$env:SystemRoot\\System32\\cmd.exe\" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop -ArgumentList '{command}' }} catch {{ exit {NOT_ALLOWED} }}; exit $p.ExitCode")
+}
+
+/// Sign in on this computer, so that nobody has to enter a password that was just chosen.
+fn sign_in(address: &str, password: &str) -> Option<String> {
+    let to: SocketAddr = address.parse().ok()?;
+    let body = serde_json::json!({ "user": FIRST[2], "password": password, "stay": true }).to_string();
+    let mut s = TcpStream::connect_timeout(&to, Duration::from_secs(2)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(15))).ok()?;
+    write!(s, "POST /api/login HTTP/1.1\r\nHost: {address}\r\nX-CBR: 1\r\nUser-Agent: AppleWebKit/ {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", system(), body.len()).ok()?;
+    let mut answer = String::new();
+    s.take(10_000).read_to_string(&mut answer).ok()?;
+    let token = serde_json::from_str::<serde_json::Value>(answer.split_once("\r\n\r\n")?.1.trim()).ok()?["token"].as_str()?.to_string();
+    token.bytes().all(|b| b.is_ascii_hexdigit()).then_some(token)
+}
+
+/// As browsers say it, so that the list of devices shows "App on Windows".
+fn system() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "Mac OS X",
+        _ => "Linux",
+    }
 }
 
 fn wait_for_it() -> Result<(), String> {
@@ -200,5 +262,58 @@ pub fn alarm(text: &str) {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         // SAFETY: both texts end with a zero and live until the call returns.
         unsafe { MessageBoxW(std::ptr::null(), wide(text).as_ptr(), wide("Backup and Recovery").as_ptr(), 0x10) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dashboard that answers once. Returns its address and what it was asked.
+    fn answers(with: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let asked = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (mut text, mut part) = (String::new(), [0; 1000]);
+            while !text.ends_with('}') {
+                let n = s.read(&mut part).unwrap();
+                text.push_str(std::str::from_utf8(&part[..n]).unwrap());
+            }
+            write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{with}").unwrap();
+            text
+        });
+        (address, asked)
+    }
+
+    #[test]
+    fn signs_in_after_choosing_a_password() {
+        let (address, asked) = answers("{\"token\":\"0a1b\"}");
+        assert_eq!(sign_in(&address, "pass \"word\" ü").as_deref(), Some("0a1b"));
+        let asked = asked.join().unwrap();
+        let (head, body) = asked.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("X-CBR: 1") && head.contains(&format!("Content-Length: {}", body.len())), "{head}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap()["password"], "pass \"word\" ü");
+        // It becomes part of an address.
+        let (address, _asked) = answers("{\"token\":\"1#x\"}");
+        assert_eq!(sign_in(&address, "x"), None);
+    }
+
+    /// Without -Verb, which would ask the person at the screen.
+    #[cfg(windows)]
+    #[test]
+    fn the_password_reaches_cbr_on_windows() {
+        let dir = std::env::temp_dir().join(format!("cbr it's a test {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cbr, config, input, out) = (dir.join("cbr.cmd"), dir.join("cbr.toml"), dir.join("input"), dir.join("out"));
+        std::fs::write(&cbr, "@set /p line=\r\n@>\"%~dp0out\" echo %* %line%\r\n@exit 7\r\n").unwrap();
+        std::fs::write(&input, "long enough 1\r\n").unwrap();
+        let script = elevated(&cbr, &config, &input);
+        assert!(script.contains("-Verb RunAs"));
+        let done = quiet("powershell.exe").args(["-NoProfile", "-Command", &script.replace("-Verb RunAs", "")]).status().unwrap();
+        let said = std::fs::read_to_string(&out).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(done.code(), Some(7));
+        assert!(said.contains("cbr.toml\" user add admin --role admin long enough 1"), "{said}");
     }
 }

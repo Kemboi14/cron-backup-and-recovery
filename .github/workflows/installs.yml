@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
-        image: ["debian:12", "debian:13", "ubuntu:22.04", "ubuntu:24.04", "fedora:latest", "archlinux:latest"]
+        image: ["debian:12", "debian:13", "ubuntu:20.04", "ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "fedora:latest", "almalinux:8", "almalinux:9", "almalinux:10", "archlinux:latest"]
         exclude:
           # Arch itself is only made for x86_64.
           - { runner: ubuntu-24.04-arm, image: "archlinux:latest" }
@@ -42,8 +42,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [windows-2022, windows-2025]
+        # On ARM, Windows translates the program. That is only tried: no release waits for it.
+        runner: [windows-2022, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.runner == 'windows-11-arm' }}
     defaults:
       run:
         shell: bash

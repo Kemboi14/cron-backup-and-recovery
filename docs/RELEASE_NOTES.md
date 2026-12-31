@@ -1,8 +1,27 @@
-**cbr 0.19 runs on Macs and keeps your dot files,** so that a new computer can feel like the old one.
+**cbr 0.20 asks for just a password.** Set one, continue, and you are in. It also runs on older Linux
+servers now.
 
 cbr backs up files, databases, disks and virtual machines on Linux, Windows and macOS. Backups are
 encrypted, nothing is stored twice, and they go to local disks, servers or cloud storage. You manage it
 in its own app or in the browser.
+
+## New in 0.20
+
+* **Set a password and continue.** The first time, the Windows setup, the app and the link of `cbr setup`
+  ask only for a password. You can show it while you type.
+* **The password is enough on this computer,** as long as you are the only person there. From other
+  computers cbr still asks for your name too.
+* **One password less.** The app on Linux, macOS and Windows signs you in with the password that you have
+  just set, and offers to keep you signed in. On Windows you no longer have to run the setup again if you
+  skipped the password.
+* **Forgot it?** `sudo cbr user password` sets a new one. The sign-in page shows the command for each system.
+* **Older Linux servers.** cbr runs on Ubuntu 20.04, RHEL, AlmaLinux and Rocky 8 and newer. The app still
+  needs Ubuntu 22.04, Debian 12, or a current Fedora or Arch; elsewhere use a browser.
+* **Windows without WebView2,** such as Windows Server: the setup offers to install it for you.
+
+**Before you update:** names, passwords, roles and settings stay as they are. If you are the only person,
+the sign-in page now asks for the password alone. The first administrator is called `admin` from now on,
+unless you choose a name.
 
 ## New in 0.19
 
@@ -94,10 +113,12 @@ stay_signed_in_days = 0    # do not offer "Keep me signed in"; 1 to 365 sets the
 | Windows | Open `cbr-…-windows-x64-setup.exe` |
 | Debian, Ubuntu | `sudo apt install ./cbr_*.deb ./cbr-desktop_*.deb` |
 | Fedora | `sudo dnf install ./cbr-*.rpm` |
+| RHEL, AlmaLinux, Rocky | `sudo dnf install ./cbr-0*.rpm` |
 | Arch | `sudo pacman -U ./cbr-*.pkg.tar.zst` |
 
-Then open *Backup and Recovery* from the menu. On a new computer, choose a name and password: the
-Windows setup asks for them, and on Linux the app does when it first opens.
+Then open *Backup and Recovery* from the menu. On a new computer, set a password: the
+Windows setup asks for it, and on Linux and macOS the app does when it first opens. On a server without
+the app, run `sudo cbr user password`.
 
 The programs are not signed, so Windows may warn you before the setup starts: choose *More info → Run
 anyway*. To check your download first, compare it with `SHA256SUMS`.

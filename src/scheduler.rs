@@ -994,7 +994,7 @@ pub async fn daemon(config: Arc<Config>, web: Option<String>) -> Result<()> {
         }
         if let Some(addr) = encrypted {
             if !closed {
-                bail!("HTTPS for the dashboard needs people who can sign in: cbr user add NAME --role admin");
+                bail!("HTTPS for the dashboard needs people who can sign in: cbr user password");
             }
             let listener = crate::web::bind(&addr, closed).await?;
             let identity = crate::https::identity(&config)?;

@@ -104,8 +104,12 @@ enum UserCommand {
         #[arg(value_enum)]
         role: Role,
     },
-    /// Set a new password, which also signs this person out everywhere
-    Password { name: String },
+    /// Set a new password, which also signs this person out everywhere. The first time, this makes
+    /// the administrator
+    Password {
+        /// Not needed if there is only one person
+        name: Option<String>,
+    },
     /// Switch two-step sign-in off for someone who lost the phone and the spare codes
     ResetTwoStep { name: String },
     /// Delete someone
@@ -1354,7 +1358,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                         println!("{name} asked for an account on {} from {}: cbr user approve {name} --role ROLE", local(r.asked), r.from);
                     }
                     if all.is_empty() {
-                        println!("nobody yet; add someone with `cbr user add NAME --role admin`");
+                        println!("nobody yet; set a password for the administrator with `cbr user password`");
                         return Ok(0);
                     }
                     println!("{:<24} {:<10} {:<9} LAST SIGN-IN", "NAME", "ROLE", "TWO-STEP");
@@ -1399,6 +1403,18 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
                     ("change a user", format!("{name}: role {role}"))
                 }
                 UserCommand::Password { name } => {
+                    let all = users::load(&config)?;
+                    if all.is_empty() {
+                        let name = name.unwrap_or_else(|| users::FIRST.into());
+                        users::add(&config, &name, Role::Admin, &new_user_password(&name)?)?;
+                        println!("{name} can sign in to the dashboard as administrator. On this computer the password is enough");
+                        audit::note(&config, audit::Entry::new(&whoami(), "command line", "add a user", &format!("{name} as admin"), true));
+                        return Ok(0);
+                    }
+                    let name = match name.or_else(|| users::only(&all).map(Into::into)) {
+                        Some(n) => n,
+                        None => bail!("say whose: {}", all.keys().map(String::as_str).collect::<Vec<_>>().join(", ")),
+                    };
                     users::set_password(&config, &name, &new_user_password(&name)?)?;
                     println!("the password of {name} is changed");
                     ("change a user", format!("{name}: new password"))
@@ -1616,7 +1632,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
         Command::Https { on, off } => {
             let config = if on.is_some() || off {
                 if on.is_some() && config.web.token.is_none() && users::load(&config)?.is_empty() {
-                    bail!("nobody can sign in yet. First: cbr user add NAME --role admin");
+                    bail!("nobody can sign in yet. First: cbr user password");
                 }
                 let file = config.file.clone().context("cbr runs without a config file; run `cbr setup` first")?;
                 let new = cron_backup_recovery::setup::set_https(&file, on.as_deref())?;

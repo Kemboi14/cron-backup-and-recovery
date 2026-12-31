@@ -328,6 +328,41 @@ async fn people_see_and_end_their_sign_ins() {
     assert!(!saved().contains("\"ann\"") && saved().contains("\"bob\""));
 }
 
+/// On this computer a password is enough, as long as there is only one person.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_is_enough_for_the_only_person() {
+    const TOKEN: &str = "sesame-sesame-sesame";
+    let s = start_with(Some(TOKEN), |c| c.web.token = Some(TOKEN.into())).await;
+    let sign_up = |body: Value| s.http.post(format!("{}/api/signup", s.base)).header("X-CBR", "1").json(&body).send();
+    assert_eq!(s.json("/api/login").await["alone"], false);
+    assert_eq!(sign_in(&s, json!({ "password": "correct horse" })).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(sign_up(json!({ "password": "correct horse" })).await.unwrap().status(), StatusCode::FORBIDDEN, "still needs the token");
+    let made = sign_up(json!({ "password": "correct horse", "token": TOKEN })).await.unwrap();
+    assert_eq!(made.status(), StatusCode::OK);
+
+    assert_eq!(s.json("/api/login").await["alone"], true);
+    assert_eq!(sign_in(&s, json!({ "password": "wrong horse" })).await.0, StatusCode::UNAUTHORIZED);
+    let (status, v) = sign_in(&s, json!({ "user": "", "password": "correct horse" })).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let admin = Person { s: &s, token: v["token"].as_str().unwrap().into() };
+    let me = admin.call("GET", "account", Value::Null).await.1;
+    assert_eq!((&me["name"], &me["role"]), (&"admin".into(), &"admin".into()));
+
+    // Not under another address, such as that of a proxy.
+    let there = |r: reqwest::RequestBuilder| r.header("Host", "backup.example").header("X-CBR", "1").send();
+    let ways: Value = there(s.http.get(format!("{}/api/login", s.base))).await.unwrap().json().await.unwrap();
+    assert_eq!(ways["alone"], false);
+    let form = json!({ "password": "correct horse" });
+    assert_eq!(there(s.http.post(format!("{}/api/login", s.base)).json(&form)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    // With two people it must be clear who it is.
+    assert_eq!(sign_up(json!({ "user": "bob", "password": "battery staple" })).await.unwrap().status(), StatusCode::ACCEPTED);
+    assert_eq!(s.json("/api/login").await["alone"], true, "bob is not in yet");
+    let approve = s.http.post(format!("{}/api/requests/bob", s.base)).header("X-CBR", "1").bearer_auth(TOKEN).json(&json!({ "role": "viewer" })).send().await.unwrap();
+    // Approving needs `manage`, which is off here.
+    assert_eq!(approve.status(), StatusCode::FORBIDDEN);
+}
+
 /// The first account with the access token, all others with approval.
 #[tokio::test(flavor = "multi_thread")]
 async fn people_can_sign_up() {

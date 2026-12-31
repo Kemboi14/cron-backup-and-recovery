@@ -32,7 +32,9 @@ install -d -m 700 "$root/etc/cbr"
 install -m 755 "$program" "$root/usr/local/bin/cbr.new"
 mv -f "$root/usr/local/bin/cbr.new" "$root/usr/local/bin/cbr"
 install -m 644 "$here/cbr.service" "$unit"
+new=0
 if [ ! -e "$root/etc/cbr/cbr.toml" ]; then
+  new=1
   umask 077
   cat >"$root/etc/cbr/cbr.toml" <<'TOML'
 [web]
@@ -56,9 +58,18 @@ listen = "127.0.0.1:8484"
 TOML
 fi
 if [ -z "$root" ]; then
+  cbr="$root/usr/local/bin/cbr"
+  # The first time: an access token, so that storage and jobs can be added in the dashboard.
+  if [ "$new" = 1 ]; then CBR_STATE_DIR=/var/lib/cbr "$cbr" -c /etc/cbr/cbr.toml setup >/dev/null; fi
   systemctl daemon-reload
   systemctl enable cbr.service
   systemctl restart cbr.service
+  if [ "$new" = 1 ] && [ -t 0 ]; then
+    echo "Choose a password for the dashboard, at least 10 characters."
+    "$cbr" -c /etc/cbr/cbr.toml user password || echo "Try again with: sudo cbr user password"
+  elif [ "$new" = 1 ]; then
+    echo "Set a password for the dashboard: sudo cbr user password"
+  fi
 fi
-echo "installed. Edit $root/etc/cbr/cbr.toml, then: cbr validate && systemctl restart cbr"
+echo "installed. Settings: $root/etc/cbr/cbr.toml"
 echo "dashboard: http://127.0.0.1:8484"
