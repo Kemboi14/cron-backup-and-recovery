@@ -1726,8 +1726,7 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             }
             let file = config.file.clone().filter(|f| f.exists()).context("there is no config file yet; run `cbr setup` first and add storage")?;
             let repo = only_repository(&config, repo)?;
-            let stores: Vec<String> = config.repositories.values().filter(|r| r.backend == "fs").filter_map(|r| r.options.get("root").cloned()).collect();
-            let new = cron_backup_recovery::setup::set_server(&file, &stores, &repo, &schedule)?;
+            let new = cron_backup_recovery::setup::set_server(&file, &server::stores(&config, &repo)?, &repo, &schedule)?;
             audit::note(&config, audit::Entry::new(&whoami(), "command line", "back up this server", &repo, true));
             println!("The job '{}' now backs up this server to '{repo}': its own disks, but no network shares and containers.\n", server::JOB);
             if new.repository(&repo)?.resolve_password().ok().flatten().is_none() {

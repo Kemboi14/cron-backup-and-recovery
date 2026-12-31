@@ -1,6 +1,8 @@
 //! `cbr server`: a job for a whole Linux server, such as Red Hat Enterprise Linux or SUSE: all files on
 //! its own disks, and what is needed to build it again on another machine.
 
+use crate::config::{expand_env, Config};
+use anyhow::{Context, Result};
 use std::path::Path;
 
 pub const JOB: &str = "server";
@@ -33,6 +35,24 @@ const AGAIN: [&str; 22] = [
     "/hana/data/*",
     "/hana/log/*",
 ];
+
+/// The folders of all repositories on this computer, and of `repo`, which may be a path that is not in
+/// the config. Of links also the place where the files really are.
+pub fn stores(config: &Config, repo: &str) -> Result<Vec<String>> {
+    let chosen = config.repository(repo)?;
+    let mut out = Vec::new();
+    for r in config.repositories.values().chain([&chosen]) {
+        let (true, Some(root)) = (crate::storage::is_local(&r.backend), r.options.get("root")) else { continue };
+        // Without knowing where it is, it could end up in its own backup.
+        let root = expand_env(root).with_context(|| format!("where is the repository in {root}?"))?;
+        let root = std::path::absolute(&root)?;
+        out.extend(root.canonicalize().ok().map(|p| p.display().to_string()));
+        out.push(root.display().to_string());
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
 
 /// `stores`: folders of repositories on this computer. A backup must not contain itself.
 pub fn exclude(stores: &[String]) -> Vec<String> {
@@ -111,6 +131,25 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("== Disks") && text.contains("== Packages with versions"), "{text}");
         assert!(!describe().contains("/dev/stdout"), "LVM would replace it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_repository_is_in_its_own_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(base.join("real")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        std::env::set_var("CBR_TEST_STORE", &base);
+        let config: Config = toml::from_str(
+            "[repositories.a]\nbackend = \"FS\"\noptions = { root = \"${CBR_TEST_STORE}/link\" }\n[repositories.b]\nbackend = \"s3\"\noptions = { root = \"/in/the/cloud\" }\n",
+        )
+        .unwrap();
+        let place = |name: &str| base.join(name).display().to_string();
+        assert_eq!(stores(&config, "a").unwrap(), [place("link"), place("real")]);
+        assert_eq!(stores(&config, &place("other")).unwrap(), [place("link"), place("other"), place("real")]);
+        let unknown: Config = toml::from_str("[repositories.a]\nbackend = \"fs\"\noptions = { root = \"${CBR_TEST_NOT_SET}/x\" }\n").unwrap();
+        assert!(stores(&unknown, "a").is_err());
     }
 
     #[test]
