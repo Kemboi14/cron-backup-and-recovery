@@ -9,7 +9,7 @@ pub const JOB: &str = "server";
 
 /// Comes back by itself, or is a copy of something else. The folders themselves stay, with their
 /// permissions: a system does not work without `/tmp`.
-const AGAIN: [&str; 22] = [
+const AGAIN: [&str; 23] = [
     "/tmp/*",
     "/var/tmp/*",
     "/var/cache/apt/archives/*",
@@ -31,6 +31,8 @@ const AGAIN: [&str; 22] = [
     "/swap/*",
     // Snapper keeps older states of the whole system here.
     "**/.snapshots/*",
+    // What a restore drill has just restored, to delete it again.
+    "**/cbr-drill-*/*",
     // SAP HANA changes these all the time: only its own backup can be used.
     "/hana/data/*",
     "/hana/log/*",
@@ -118,7 +120,7 @@ mod tests {
         for kept in ["/", "/etc/fstab", "/tmp", "/var/tmp", "/var/lib/mysql/ibdata1", "/home/ann/tmp/x", "/.snapshots", "/mnt/disk", "/mnt/disk/repo [1]", "/hana/shared/x", "/boot/vmlinuz"] {
             assert!(!out(kept), "{kept}");
         }
-        for left_out in ["/tmp/x", "/.snapshots/1", "/home/.snapshots/7", "/mnt/disk/repo [1]/chunks", "/var/lib/docker/overlay2/ab", "/hana/data/HDB"] {
+        for left_out in ["/tmp/x", "/var/lib/cbr/drill/cbr-drill-web/etc", "/.snapshots/1", "/home/.snapshots/7", "/mnt/disk/repo [1]/chunks", "/var/lib/docker/overlay2/ab", "/hana/data/HDB"] {
             assert!(out(left_out), "{left_out}");
         }
     }
