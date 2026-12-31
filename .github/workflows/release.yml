@@ -71,6 +71,8 @@ jobs:
           mv files "$dir"
           7z a "out/$dir.zip" "$dir"
       - name: Install it, sign in, open the app, uninstall
+        # Takes half a minute. If it hangs, end it while there is still a log.
+        timeout-minutes: 10
         env:
           MSYS2_ARG_CONV_EXCL: "/S"
         run: |
