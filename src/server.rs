@@ -49,8 +49,10 @@ pub fn describe() -> String {
         ("Processor and memory", "lscpu; free -m"),
         ("Disks", "lsblk -o NAME,SIZE,TYPE,FSTYPE,UUID,LABEL,MOUNTPOINT; blkid"),
         ("Partitions", "sfdisk -d $(lsblk -dnpo NAME,TYPE | awk '$2 == \"disk\" { print $1 }')"),
-        ("Mounted", "findmnt --real; cat /etc/fstab; df -hT"),
-        ("LVM", "pvs; vgs; lvs -a -o +devices; vgcfgbackup -f /dev/stdout"),
+        // Only local ones: asking a server that is gone could take forever.
+        ("Mounted", "findmnt --real; cat /etc/fstab; df -hlT"),
+        // Never with -f /dev/stdout: LVM renames a new file to that name, which replaces the device.
+        ("LVM", "pvs; vgs; lvs -a -o +devices; vgcfgbackup >&2; cat /etc/lvm/backup/*"),
         ("Software RAID and multipath", "cat /proc/mdstat; mdadm --detail --scan; multipath -ll"),
         ("Btrfs", "btrfs filesystem show; btrfs subvolume list /; btrfs subvolume get-default /"),
         ("Start", "cat /proc/cmdline; efibootmgr -v; ls /sys/firmware/efi"),
@@ -108,6 +110,7 @@ mod tests {
         assert!(out.status.success());
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("== Disks") && text.contains("== Packages with versions"), "{text}");
+        assert!(!describe().contains("/dev/stdout"), "LVM would replace it");
     }
 
     #[test]
