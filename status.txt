@@ -1,0 +1,39 @@
+Installs main ca441b38c63f2c7bc64150227a4cdbe843051145 2026-12-31T22:16:05Z
+https://github.com/Kemboi14/cron-backup-and-recovery/actions/runs/53046655530
+windows (windows-11-arm): success
+linux (ubuntu-24.04-arm, fedora:latest): success
+linux (ubuntu-latest, debian:13): success
+linux (ubuntu-latest, almalinux:8): success
+linux (ubuntu-latest, debian:12): success
+linux (ubuntu-24.04-arm, almalinux:9): success
+linux (ubuntu-latest, ubuntu:26.04): success
+linux (ubuntu-latest, archlinux:latest): success
+windows (windows-2025): success
+linux (ubuntu-latest, almalinux:9): success
+linux (ubuntu-latest, opensuse/leap:16.0): success
+linux (ubuntu-latest, ubuntu:24.04): success
+macos (macos-15): success
+linux (ubuntu-24.04-arm, opensuse/tumbleweed): success
+linux (ubuntu-latest, fedora:latest): success
+linux (ubuntu-24.04-arm, ubuntu:22.04): success
+linux (ubuntu-latest, ubuntu:22.04): success
+linux (ubuntu-24.04-arm, opensuse/leap:16.0): success
+macos (macos-15-intel): success
+linux (ubuntu-24.04-arm, ubuntu:20.04): success
+linux (ubuntu-latest, ubuntu:20.04): success
+linux (ubuntu-latest, opensuse/tumbleweed): success
+linux (ubuntu-latest, registry.suse.com/bci/bci-base:15.7): success
+linux (ubuntu-24.04-arm, debian:12): success
+linux (ubuntu-latest, almalinux:10): success
+linux (ubuntu-24.04-arm, almalinux:10): success
+linux (ubuntu-latest, centos:7): success
+macos (macos-26-intel): success
+windows (windows-2022): success
+macos (macos-26): success
+linux (ubuntu-24.04-arm, registry.suse.com/bci/bci-base:15.7): success
+linux (ubuntu-24.04-arm, debian:13): success
+linux (ubuntu-24.04-arm, ubuntu:26.04): success
+linux (ubuntu-24.04-arm, almalinux:8): success
+linux (ubuntu-24.04-arm, ubuntu:24.04): success
+newest-only: success
+report: in_progress
