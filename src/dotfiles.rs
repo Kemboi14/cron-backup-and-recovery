@@ -46,6 +46,8 @@ pub fn list_programs(user: Option<&str>) -> String {
     let tools = [
         ("apt-mark", "apt install", "apt-mark showmanual"),
         ("dnf", "dnf install", r"dnf -q repoquery --userinstalled --qf '%{name}\n'"),
+        // Red Hat 7 has no dnf, and does not say what people chose. Newer systems have both names.
+        ("yum", "yum install", "command -v dnf >/dev/null || rpm -qa --qf '%{NAME}\\n' | sort -u"),
         ("zypper", "zypper install", "zypper -q --no-refresh packages --userinstalled | awk -F'|' '/^i/ { gsub(/ /, \"\", $3); print $3 }' | sort -u"),
         ("pacman", "pacman -S", "pacman -Qqe"),
         ("apk", "apk add", "cat /etc/apk/world"),
@@ -55,7 +57,8 @@ pub fn list_programs(user: Option<&str>) -> String {
         ("brew", "brew install --cask", &format!("{own}brew list --cask -1")),
         ("code", "code --install-extension", &format!("{own}code --list-extensions")),
     ];
-    let mut script = String::from("PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin\"\n");
+    // The first line is always there, because an empty list would count as a failed backup.
+    let mut script = String::from("PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin\"\necho 'Programs, by what installs them again'\n");
     for (tool, install, list) in tools {
         // A tool that fails must not end the backup.
         script += &format!("if command -v {tool} >/dev/null 2>&1; then echo '# {install}'; {list} </dev/null 2>/dev/null; echo; fi\n");

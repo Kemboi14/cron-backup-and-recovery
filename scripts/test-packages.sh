@@ -23,7 +23,8 @@ case "$ID ${VERSION_ID:-}" in
   # No WebKitGTK 4.1: a server, without the app.
   "ubuntu 20."* | "almalinux "*) app=() && since 0.20 ;;
   "centos 7" | "sles "*) app=() && since 0.21 ;;
-  opensuse*) since 0.21 ;;
+  # It has no xvfb-run.
+  opensuse*) app=(env DISPLAY=:99 cbr-desktop) && since 0.21 ;;
 esac
 case $ID in
   debian | ubuntu)
@@ -43,7 +44,7 @@ case $ID in
     remove=(dnf remove -y cbr)
     ;;
   fedora)
-    dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth "./cbr-$version-1.$arch.rpm" "./cbr-desktop-$version-1.$arch.rpm"
+    dnf install -y -q diffutils xorg-x11-server-Xvfb xorg-x11-xauth "./cbr-$version-1.$arch.rpm" "./cbr-desktop-$version-1.$arch.rpm"
     remove=(dnf remove -y cbr cbr-desktop)
     ;;
   centos)
@@ -56,11 +57,12 @@ case $ID in
     remove=(zypper -n remove cbr)
     ;;
   opensuse*)
-    zypper -n -q install --allow-unsigned-rpm curl diffutils findutils xorg-x11-server-Xvfb xauth which "./cbr-$version-1.$arch.rpm" "./cbr-desktop-$version-1.$arch.rpm"
+    zypper -n -q install --allow-unsigned-rpm curl diffutils findutils xorg-x11-server-Xvfb "./cbr-$version-1.$arch.rpm" "./cbr-desktop-$version-1.$arch.rpm"
+    Xvfb :99 >/dev/null 2>&1 &
     remove=(zypper -n remove cbr cbr-desktop)
     ;;
   arch)
-    pacman -Syu --noconfirm --needed curl xorg-server-xvfb xorg-xauth
+    pacman -Syu --noconfirm --needed curl diffutils xorg-server-xvfb xorg-xauth
     pacman -U --noconfirm "./cbr-$version-1-$arch.pkg.tar.zst" "./cbr-desktop-$version-1-$arch.pkg.tar.zst"
     remove=(pacman -R --noconfirm cbr cbr-desktop)
     ;;
@@ -139,10 +141,15 @@ if cbr dotfiles --help >/dev/null 2>&1; then
   cbr -c "$work/cbr.toml" run dotfiles
   cbr -c "$work/cbr.toml" restore -r r latest --job dotfiles -t "$work/new"
   me="$work/new$work/me"
-  cmp "$work/me/.bashrc" "$me/.bashrc" && cmp "$work/me/.config/x/x.conf" "$me/.config/x/x.conf"
-  [ ! -e "$me/.cache" ] && [ ! -e "$me/Documents" ]
+  # One check in each line: bash goes on when the first part of "a && b" fails.
+  cmp "$work/me/.bashrc" "$me/.bashrc"
+  cmp "$work/me/.config/x/x.conf" "$me/.config/x/x.conf"
+  [ ! -e "$me/.cache" ]
+  [ ! -e "$me/Documents" ]
   head -n 5 "$work/new/databases/command/programs.txt"
-  [ -s "$work/new/databases/command/programs.txt" ]
+  # A tool that installs, and at least one program.
+  grep -A1 '^# .* \(install\|-S\)$' "$work/new/databases/command/programs.txt" >"$work/programs"
+  grep -q '^[a-zA-Z0-9]' "$work/programs"
 fi
 
 if cbr server --help >/dev/null 2>&1; then
@@ -161,8 +168,11 @@ if cbr server --help >/dev/null 2>&1; then
   cmp /etc/passwd "$new/etc/passwd"
   [ "$(stat -c '%a %u %h' "$new/opt/cbr-test/b")" = "4711 0 2" ]
   [ "$(stat -c %i "$new/opt/cbr-test/a")" = "$(stat -c %i "$new/opt/cbr-test/b")" ]
-  [ -d "$new/opt/cbr-test/.snapshots" ] && [ ! -e "$new/opt/cbr-test/.snapshots/1" ]
-  [ -d "$new/proc" ] && [ ! -e "$new/proc/cpuinfo" ] && [ ! -e "$new/dev/shm/cbr-test" ]
+  [ -d "$new/opt/cbr-test/.snapshots" ]
+  [ ! -e "$new/opt/cbr-test/.snapshots/1" ]
+  [ -d "$new/proc" ]
+  [ ! -e "$new/proc/cpuinfo" ]
+  [ ! -e "$new/dev/shm/cbr-test" ]
   grep -q "^NAME=" "$new/databases/command/system.txt"
   sed -n '/^== Packages/,$p' "$new/databases/command/system.txt" | sed -n 2,4p | tee "$work/packages"
   # Arch has a list of its own.
@@ -172,6 +182,7 @@ fi
 
 echo "== uninstall"
 "${remove[@]}"
-[ ! -e /usr/bin/cbr ] && [ ! -e /usr/bin/cbr-desktop ]
+[ ! -e /usr/bin/cbr ]
+[ ! -e /usr/bin/cbr-desktop ]
 [ -e /etc/cbr/cbr.toml ]
 echo "== all fine on $PRETTY_NAME $arch"

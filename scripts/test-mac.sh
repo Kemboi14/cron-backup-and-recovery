@@ -51,7 +51,8 @@ echo setting | tee "$work/me/.zshrc" "$work/me/.config/x" "$work/me/Documents/x"
 cbr dotfiles --home "$work/me"
 cbr run dotfiles
 cbr restore -r r latest --job dotfiles -t "$work/new"
-cmp "$work/me/.zshrc" "$work/new$work/me/.zshrc" && cmp "$work/me/.config/x" "$work/new$work/me/.config/x"
+cmp "$work/me/.zshrc" "$work/new$work/me/.zshrc"
+cmp "$work/me/.config/x" "$work/new$work/me/.config/x"
 [ ! -e "$work/new$work/me/Documents" ]
 grep '^# brew' "$work/new/databases/command/programs.txt"
 
@@ -66,7 +67,9 @@ grep -q macOS "$work/list"
 
 echo "== uninstall"
 sudo /Library/cbr/uninstall.sh
-[ ! -e /usr/local/bin/cbr ] && [ ! -e /Library/cbr ] && [ ! -e "/Applications/Backup and Recovery.app" ]
+[ ! -e /usr/local/bin/cbr ]
+[ ! -e /Library/cbr ]
+[ ! -e "/Applications/Backup and Recovery.app" ]
 if curl -sf http://127.0.0.1:8484/healthz; then echo "FAILED: still running"; exit 1; fi
 sudo test -e /etc/cbr/cbr.toml
 echo "== all fine"
