@@ -1,12 +1,12 @@
 //! Repository maintenance: forget (retention), prune (garbage collection), check (verify).
 
 use crate::config::Retention;
-use crate::repo::{ChunkError, Repo};
+use crate::repo::{ChunkError, LockGuard, Repo};
 use crate::retention::{self, Decision};
 use anyhow::Result;
 use futures::{StreamExt, TryStreamExt};
 use rand::seq::SliceRandom;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tracing::{info, warn};
 
 /// Apply a retention policy, deleting snapshot headers + trees (data is removed by prune).
@@ -55,15 +55,15 @@ pub async fn forget_ids(repo: &Repo, ids: &[String]) -> Result<()> {
 /// Chunk ids referenced by every snapshot.
 pub async fn referenced_chunks(repo: &Repo) -> Result<HashSet<String>> {
     let ids = repo.snapshot_ids().await?;
-    let trees: Vec<_> = futures::stream::iter(ids)
+    let mut trees = futures::stream::iter(ids)
         .map(|id| async move { repo.load_tree(&id).await })
-        .buffer_unordered(repo.concurrency)
-        .try_collect()
-        .await?;
-    Ok(trees
-        .into_iter()
-        .flat_map(|t| t.nodes.into_iter().flat_map(|n| n.chunks))
-        .collect())
+        .buffer_unordered(repo.concurrency);
+    // One listing after the other: all of them together may not fit into memory.
+    let mut out = HashSet::new();
+    while let Some(tree) = trees.try_next().await? {
+        out.extend(tree.nodes.into_iter().flat_map(|n| n.chunks));
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Default)]
@@ -78,14 +78,17 @@ pub struct PruneReport {
 /// Delete data no snapshot refers to. Takes an exclusive lock.
 pub async fn prune(repo: &Repo, dry_run: bool) -> Result<PruneReport> {
     let lock = repo.lock(true, "prune").await?;
-    let res = prune_inner(repo, dry_run).await;
+    let res = prune_inner(repo, dry_run, &lock).await;
     if let Err(e) = repo.unlock(lock).await {
         warn!("could not remove lock: {e:#}");
     }
     res
 }
 
-async fn prune_inner(repo: &Repo, dry_run: bool) -> Result<PruneReport> {
+/// Chunks deleted before prune looks again whether the repository is still its own.
+const DELETE_AT_ONCE: usize = 1000;
+
+async fn prune_inner(repo: &Repo, dry_run: bool, lock: &LockGuard) -> Result<PruneReport> {
     let live: HashSet<String> = repo.snapshot_ids().await?.into_iter().collect();
     let orphans: Vec<String> =
         repo.tree_ids().await?.into_iter().filter(|t| !live.contains(t)).collect();
@@ -99,7 +102,12 @@ async fn prune_inner(repo: &Repo, dry_run: bool) -> Result<PruneReport> {
         removed_trees: orphans.len(),
     };
     if !dry_run {
-        repo.delete_chunks(unused).await?;
+        // After a long sleep of this computer the lock may be gone, and a new backup may use these.
+        for some in unused.chunks(DELETE_AT_ONCE) {
+            repo.ensure_locked(lock).await?;
+            repo.delete_chunks(some.to_vec()).await?;
+        }
+        repo.ensure_locked(lock).await?;
         for id in &orphans {
             repo.delete_tree(id).await?;
         }
@@ -183,15 +191,23 @@ pub async fn check_with(repo: &Repo, percent: u8, repair: bool) -> Result<CheckR
 async fn check_inner(repo: &Repo, percent: u8) -> Result<CheckReport> {
     // Snapshots first: chunks of a backup finishing meanwhile must not look missing.
     let (snaps, damaged_headers) = repo.load_snapshots().await?;
-    let mut trees = Vec::new();
+    // The snapshots that need each chunk. The listings themselves may not fit into memory together.
+    let mut needed: HashMap<String, Vec<usize>> = HashMap::new();
     let mut report = CheckReport {
         snapshots: snaps.len() + damaged_headers.len(),
         broken_snapshots: damaged_headers,
         ..Default::default()
     };
-    for s in &snaps {
+    for (i, s) in snaps.iter().enumerate() {
         match repo.load_tree(&s.id).await {
-            Ok(tree) => trees.push((s.short_id(), tree)),
+            Ok(tree) => {
+                for c in tree.nodes.into_iter().flat_map(|n| n.chunks) {
+                    let users = needed.entry(c).or_default();
+                    if users.last() != Some(&i) {
+                        users.push(i);
+                    }
+                }
+            }
             // Removed by a retention run since we listed it.
             Err(_) if !repo.has_snapshot(&s.id).await? => report.snapshots -= 1,
             Err(e) => {
@@ -202,19 +218,14 @@ async fn check_inner(repo: &Repo, percent: u8) -> Result<CheckReport> {
     }
     let stored = repo.list_chunks().await?;
     report.stored_chunks = stored.len();
-    let mut referenced = HashSet::new();
-    for (snap, tree) in trees {
-        for c in tree.nodes.into_iter().flat_map(|n| n.chunks) {
-            if !stored.contains(&c) {
-                report.missing.push((snap.to_string(), c.clone()));
-            }
-            referenced.insert(c);
-        }
+    report.referenced_chunks = needed.len();
+    for (c, users) in needed.iter().filter(|(c, _)| !stored.contains(*c)) {
+        report.missing.extend(users.iter().map(|i| (snaps[*i].short_id().to_string(), c.clone())));
     }
-    report.referenced_chunks = referenced.len();
+    report.missing.sort();
     if percent > 0 {
         let mut to_read: Vec<String> =
-            referenced.into_iter().filter(|c| stored.contains(c)).collect();
+            needed.into_keys().filter(|c| stored.contains(c)).collect();
         if percent < 100 {
             to_read.shuffle(&mut rand::thread_rng());
             to_read.truncate((to_read.len() * usize::from(percent)).div_ceil(100));
@@ -238,4 +249,24 @@ async fn check_inner(repo: &Repo, percent: u8) -> Result<CheckReport> {
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prune_deletes_nothing_without_its_lock() {
+        let op = opendal::Operator::new(opendal::services::Memory::default()).unwrap().finish();
+        let repo = Repo::init("mem", op, None, 2).await.unwrap();
+        repo.put_chunk(&"ab".repeat(32), vec![1]).await.unwrap();
+        let lock = repo.lock(true, "prune").await.unwrap();
+        // As another computer does when it takes this one for dead.
+        repo.remove_locks(true).await.unwrap();
+        assert!(prune_inner(&repo, false, &lock).await.is_err());
+        assert_eq!(repo.list_chunks().await.unwrap().len(), 1);
+        drop(lock);
+        assert_eq!(prune(&repo, false).await.unwrap().removed_chunks, 1);
+        assert!(repo.list_chunks().await.unwrap().is_empty());
+    }
 }

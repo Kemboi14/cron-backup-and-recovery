@@ -253,8 +253,8 @@ async fn full_lifecycle() {
     let off_dir = tmp.path().join("offsite");
     let offsite = Repo::init("offsite", fs_op(&off_dir), None, 4).await.unwrap();
     let copied = copy::copy(&repo, &offsite, Some("files")).await.unwrap();
-    assert_eq!(copied, vec![s2.id.clone()]);
-    assert!(copy::copy(&repo, &offsite, Some("files")).await.unwrap().is_empty(), "copy is incremental");
+    assert_eq!(copied.snapshots, vec![s2.id.clone()]);
+    assert!(copy::copy(&repo, &offsite, Some("files")).await.unwrap().snapshots.is_empty(), "copy is incremental");
     assert!(maintenance::check(&offsite, true).await.unwrap().ok());
     let out4 = tmp.path().join("restore4");
     restore(&offsite, &s2.id, &RestoreOptions { target: out4.clone(), overwrite: true, ..Default::default() })

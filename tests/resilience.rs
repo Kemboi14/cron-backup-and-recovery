@@ -77,6 +77,31 @@ async fn copy_replaces_chunks_the_destination_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_snapshot_does_not_hold_up_copies_of_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, root) = (tmp.path().join("src"), tmp.path().join("repo"));
+    std::fs::create_dir(&src).unwrap();
+    let (repo, dst) = (init(&root).await, init(&tmp.path().join("dst")).await);
+    let mut ids = Vec::new();
+    for content in ["lost chunk", "lost listing", "fine"] {
+        std::fs::write(src.join("a"), content).unwrap();
+        std::fs::write(src.join("b"), "in all of them").unwrap();
+        ids.push(backup(&repo, &job(&src)).await.unwrap().id);
+    }
+    let first = repo.load_tree(&ids[0]).await.unwrap();
+    let chunk = &first.nodes.iter().find(|n| n.path.ends_with("/a")).unwrap().chunks[0];
+    std::fs::remove_file(root.join("data").join(&chunk[..2]).join(chunk)).unwrap();
+    std::fs::write(root.join("trees").join(&ids[1]), "rot").unwrap();
+
+    let report = maintenance::check(&repo, false).await.unwrap();
+    assert_eq!(report.missing, [(ids[0][..8].to_string(), chunk.clone())]);
+    let copied = copy::copy(&repo, &dst, None).await.unwrap();
+    assert_eq!((copied.snapshots.as_slice(), copied.damaged.as_slice()), (&ids[2..], &ids[..2]));
+    assert!(copied.problem("r").unwrap().contains(&ids[0][..8]));
+    assert!(maintenance::check(&dst, true).await.unwrap().ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn check_reports_broken_snapshots_and_prune_cleans_leftovers() {
     let tmp = tempfile::tempdir().unwrap();
     let (src, root) = (tmp.path().join("src"), tmp.path().join("repo"));

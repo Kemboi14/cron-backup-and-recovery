@@ -4,13 +4,34 @@
 //! destination keys, so the two repositories can have different passwords and backends.
 
 use crate::repo::Repo;
-use anyhow::Result;
+use anyhow::{Error, Result};
 use futures::{StreamExt, TryStreamExt};
 use std::collections::{HashMap, HashSet};
 use tracing::{info, warn};
 
-/// Copy snapshots missing from `dst`. Returns the ids of the copied snapshots.
-pub async fn copy(src: &Repo, dst: &Repo, job: Option<&str>) -> Result<Vec<String>> {
+#[derive(Debug, Default)]
+pub struct Copied {
+    /// Ids of the copied snapshots.
+    pub snapshots: Vec<String>,
+    /// Ids of those that the source cannot read any more. They do not hold up the others.
+    pub damaged: Vec<String>,
+}
+
+impl Copied {
+    /// For people, if something could not be copied.
+    pub fn problem(&self, from: &str) -> Option<String> {
+        let ids: Vec<&str> = self.damaged.iter().map(|id| &id[..8.min(id.len())]).collect();
+        (!ids.is_empty()).then(|| format!("not copied, because they are damaged in '{from}': {} (see `cbr check -r {from} --read-data`)", ids.join(", ")))
+    }
+}
+
+/// Whether the data itself is lost or wrong. Otherwise the connection may be to blame.
+fn is_damage(e: &Error) -> bool {
+    e.downcast_ref::<opendal::Error>().is_none_or(|e| e.kind() == opendal::ErrorKind::NotFound)
+}
+
+/// Copy snapshots missing from `dst`.
+pub async fn copy(src: &Repo, dst: &Repo, job: Option<&str>) -> Result<Copied> {
     let src_lock = src.lock(false, "copy (source)").await?;
     let dst_lock = match dst.lock(false, "copy").await {
         Ok(l) => l,
@@ -20,7 +41,7 @@ pub async fn copy(src: &Repo, dst: &Repo, job: Option<&str>) -> Result<Vec<Strin
         }
     };
 
-    let result: Result<Vec<String>> = async {
+    let result: Result<Copied> = async {
         let existing: HashSet<String> = dst.snapshot_ids().await?.into_iter().collect();
         let todo: Vec<_> = src
             .list_snapshots()
@@ -30,15 +51,25 @@ pub async fn copy(src: &Repo, dst: &Repo, job: Option<&str>) -> Result<Vec<Strin
             .filter(|s| !existing.contains(&s.id))
             .collect();
         if todo.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Copied::default());
         }
         let mut dst_known = dst.list_chunks().await?;
         let mut mapping = seed_mapping(src, dst, &existing, job).await;
         // Never rely on a chunk the destination has lost; copy it again instead.
         mapping.retain(|_, d| dst_known.contains(d));
-        let mut copied = Vec::new();
+        let mut copied = Copied::default();
         for snap in todo {
-            let mut tree = src.load_tree(&snap.id).await?;
+            let mut tree = match src.load_tree(&snap.id).await {
+                Ok(tree) => tree,
+                // Removed by a retention run since we listed it.
+                Err(e) if is_damage(&e) && !src.has_snapshot(&snap.id).await? => continue,
+                Err(e) if is_damage(&e) => {
+                    warn!("cannot copy snapshot {}: {e:#}", snap.short_id());
+                    copied.damaged.push(snap.id);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let needed: HashSet<String> = tree
                 .nodes
                 .iter()
@@ -47,23 +78,38 @@ pub async fn copy(src: &Repo, dst: &Repo, job: Option<&str>) -> Result<Vec<Strin
                 .cloned()
                 .collect();
             let known = &dst_known;
-            let results: Vec<(String, String, bool)> = futures::stream::iter(needed)
+            // The inner error is damage in the source.
+            let results: Vec<Result<(String, String, bool)>> = futures::stream::iter(needed)
                 .map(|sid| async move {
-                    let data = src.get_chunk(&sid).await?;
+                    let data = match src.get_chunk(&sid).await {
+                        Err(e) if is_damage(&e) => return Ok(Err(e)),
+                        data => data?,
+                    };
                     let did = dst.keys.chunk_id(&data);
                     let upload = !known.contains(&did);
                     if upload {
                         dst.put_chunk(&did, dst.keys.seal(&data)?).await?;
                     }
-                    Ok::<_, anyhow::Error>((sid, did, upload))
+                    Ok::<_, Error>(Ok((sid, did, upload)))
                 })
                 .buffer_unordered(src.concurrency)
                 .try_collect()
                 .await?;
-            let uploaded = results.iter().filter(|r| r.2).count();
-            for (s, d, _) in results {
-                dst_known.insert(d.clone());
-                mapping.insert(s, d);
+            let (mut uploaded, mut damage) = (0, None);
+            for r in results {
+                match r {
+                    Ok((s, d, new)) => {
+                        uploaded += usize::from(new);
+                        dst_known.insert(d.clone());
+                        mapping.insert(s, d);
+                    }
+                    Err(e) => damage = Some(e),
+                }
+            }
+            if let Some(e) = damage {
+                warn!("cannot copy snapshot {}: {e:#}", snap.short_id());
+                copied.damaged.push(snap.id);
+                continue;
             }
             for node in tree.nodes.iter_mut() {
                 for c in node.chunks.iter_mut() {
@@ -78,7 +124,7 @@ pub async fn copy(src: &Repo, dst: &Repo, job: Option<&str>) -> Result<Vec<Strin
                 dst.name,
                 uploaded
             );
-            copied.push(snap.id);
+            copied.snapshots.push(snap.id);
         }
         Ok(copied)
     }
