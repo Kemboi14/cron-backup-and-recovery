@@ -4,6 +4,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// The type of a place where systemd mounts something as soon as someone looks there.
+pub const ON_DEMAND: &str = "autofs of systemd";
+
 /// Made by the kernel or in memory, of containers, on images, or on other computers.
 fn is_foreign(kind: &str) -> bool {
     const FOREIGN: [&str; 40] = [
@@ -49,9 +52,11 @@ fn parse(mountinfo: &[u8]) -> HashMap<PathBuf, String> {
         let place = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(unescape(place)));
         #[cfg(not(unix))]
         let place = PathBuf::from(String::from_utf8_lossy(&unescape(place)).into_owned());
+        // The program autofs has the same type. Its places are for shares.
+        let by_systemd = kind == "autofs" && words.next().is_some_and(|source| source.starts_with(b"systemd-"));
         // A later line covers an earlier one at the same place.
         if is_foreign(kind) {
-            out.insert(place, kind.to_string());
+            out.insert(place, if by_systemd { ON_DEMAND } else { kind }.to_string());
         } else {
             out.remove(&place);
         }
@@ -68,17 +73,31 @@ pub fn foreign() -> anyhow::Result<HashMap<PathBuf, String>> {
     Ok(parse(&data))
 }
 
-/// The disk of this computer that systemd mounts at `place` as soon as someone looks there. Until then
-/// it seems to be no disk at all.
-pub fn idle_disk(place: &Path) -> Option<String> {
-    let out = std::process::Command::new("systemctl").args(["show", "-p", "What", "-p", "Type", "--"]).arg(place).output().ok()?;
-    local_disk(&String::from_utf8_lossy(&out.stdout))
+/// What systemd mounts at a place on demand. Until then it seems to be no disk at all.
+#[derive(Debug, PartialEq)]
+pub enum Idle {
+    /// A disk of this computer.
+    Disk(String),
+    /// A share, or something else that does not belong to this computer.
+    Foreign,
+    /// It may be a disk.
+    Unknown,
 }
 
-fn local_disk(unit: &str) -> Option<String> {
+pub fn idle(place: &Path) -> Idle {
+    match std::process::Command::new("systemctl").args(["show", "-p", "What", "-p", "Type", "--"]).arg(place).output() {
+        Ok(out) => idle_unit(&String::from_utf8_lossy(&out.stdout)),
+        Err(_) => Idle::Unknown,
+    }
+}
+
+fn idle_unit(unit: &str) -> Idle {
     let get = |key: &str| unit.lines().find_map(|l| l.strip_prefix(key)).unwrap_or_default();
-    let disk = get("What=");
-    (disk.starts_with("/dev/") && !is_foreign(get("Type="))).then(|| disk.to_string())
+    match get("What=") {
+        "" => Idle::Unknown,
+        disk if disk.starts_with("/dev/") && !is_foreign(get("Type=")) => Idle::Disk(disk.to_string()),
+        _ => Idle::Foreign,
+    }
 }
 
 #[cfg(test)]
@@ -108,11 +127,15 @@ broken line";
 
     #[test]
     fn knows_disks_that_are_mounted_on_demand() {
-        let disk = local_disk("What=/dev/disk/by-uuid/12-34\nType=xfs\n");
-        assert_eq!(disk.as_deref(), Some("/dev/disk/by-uuid/12-34"));
-        for other in ["What=nas:/x\nType=nfs4\n", "What=/dev/sr0\nType=iso9660\n", "What=binfmt_misc\nType=binfmt_misc\n", "What=\nType=\n", ""] {
-            assert_eq!(local_disk(other), None, "{other}");
+        assert_eq!(idle_unit("What=/dev/disk/by-uuid/12-34\nType=xfs\n"), Idle::Disk("/dev/disk/by-uuid/12-34".into()));
+        for other in ["What=nas:/x\nType=nfs4\n", "What=/dev/sr0\nType=iso9660\n", "What=binfmt_misc\nType=binfmt_misc\n"] {
+            assert_eq!(idle_unit(other), Idle::Foreign, "{other}");
         }
+        for silent in ["What=\nType=\n", ""] {
+            assert_eq!(idle_unit(silent), Idle::Unknown);
+        }
+        let found = parse(b"65 60 0:51 / /data rw - autofs systemd-1 rw\n66 60 0:52 / /net rw - autofs /etc/auto.net rw\n");
+        assert_eq!((found[Path::new("/data")].as_str(), found[Path::new("/net")].as_str()), (ON_DEMAND, "autofs"));
     }
 
     #[cfg(unix)]

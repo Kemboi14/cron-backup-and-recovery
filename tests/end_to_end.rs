@@ -121,6 +121,19 @@ async fn only_disks_of_this_computer() {
     assert_eq!(shm.len(), 1);
     assert_eq!((shm[0].path.as_str(), shm[0].mode), ("dev/shm", 0o1777));
     assert!(!tree.nodes.iter().any(|n| n.path.starts_with("dev/pts/")));
+
+    use std::os::unix::fs::PermissionsExt;
+    // The folder is made once. Later a share may be mounted there, which a restore must not change.
+    let out = tmp.path().join("out");
+    let o = RestoreOptions { target: out.clone(), include: vec!["dev/shm".into()], overwrite: true, ..Default::default() };
+    let place = out.join("dev/shm");
+    let mode = || std::fs::metadata(&place).unwrap().permissions().mode() & 0o7777;
+    restore(&repo, &snap.id, &o).await.unwrap();
+    assert_eq!(mode(), 0o1777);
+    std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let time = std::fs::metadata(&place).unwrap().modified().unwrap();
+    assert_eq!(restore(&repo, &snap.id, &o).await.unwrap().errors, 0);
+    assert_eq!((mode(), std::fs::metadata(&place).unwrap().modified().unwrap()), (0o750, time));
 }
 
 #[tokio::test(flavor = "multi_thread")]

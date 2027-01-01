@@ -608,10 +608,18 @@ fn device_of(_path: &Path) -> Option<u64> {
 /// Have a disk of this computer mounted that is mounted only on demand. Shares stay as they are.
 fn wake(place: &Path, borders: &mut Borders, excludes: &GlobSet, shared: &Shared) -> Result<()> {
     // With a pattern like `/disk/*`, nothing of it is wanted.
-    if borders.foreign.get(place).map(String::as_str) != Some("autofs") || is_excluded(excludes, &place.join("any")) {
+    if borders.foreign.get(place).map(String::as_str) != Some(crate::mounts::ON_DEMAND) || is_excluded(excludes, &place.join("any")) {
         return Ok(());
     }
-    let Some(disk) = crate::mounts::idle_disk(place) else { return Ok(()) };
+    let disk = match crate::mounts::idle(place) {
+        crate::mounts::Idle::Disk(disk) => disk,
+        crate::mounts::Idle::Foreign => return Ok(()),
+        // Not mounted: it could be a share whose server is gone.
+        crate::mounts::Idle::Unknown => {
+            let text = format!("{}: systemd does not say what it mounts there. If it is a disk, its files are not in this backup. If it is not needed, exclude it", place.display());
+            return shared.send(Msg::Problem(Problem { text, incomplete: true }));
+        }
+    };
     let looked = std::fs::read_dir(place).map(drop);
     borders.foreign = crate::mounts::foreign()?;
     if borders.foreign.contains_key(place) {

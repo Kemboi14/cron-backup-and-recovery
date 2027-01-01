@@ -162,6 +162,17 @@ fn is_unchanged(dest: &Path, node: &Node) -> bool {
     }
 }
 
+/// Whether something else is there. Asks the folder around it, which does not touch a share in it.
+fn is_no_folder(path: &Path) -> bool {
+    let around = path.parent().and_then(|p| std::fs::read_dir(p).ok());
+    let found = around.into_iter().flatten().flatten().find(|e| Some(e.file_name().as_os_str()) == path.file_name());
+    match found.and_then(|e| e.file_type().ok()) {
+        Some(kind) if kind.is_symlink() => !path.is_dir(),
+        Some(kind) => !kind.is_dir(),
+        None => false,
+    }
+}
+
 /// Make a folder to mount something in. One that is there may have a share in it right now: that is
 /// not ours to change, and even looking at it could wait forever.
 fn restore_placeholder(dest: &Path, node: &Node, made: &mut u64, errors: &mut u64) -> u64 {
@@ -174,7 +185,7 @@ fn restore_placeholder(dest: &Path, node: &Node, made: &mut u64, errors: &mut u6
             *made += 1;
             return set_metadata(dest, node);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !is_no_folder(dest) => {}
         Err(e) => {
             warn!("{}: {e}", dest.display());
             *errors += 1;
@@ -509,6 +520,11 @@ mod tests {
         }
         restore_placeholder(&dest, &node, &mut made, &mut errors);
         assert_eq!((made, errors), (1, 0));
+        // A file is no place for a share.
+        std::fs::remove_dir(&dest).unwrap();
+        std::fs::write(&dest, "x").unwrap();
+        restore_placeholder(&dest, &node, &mut made, &mut errors);
+        assert_eq!((made, errors), (1, 1));
     }
 
     #[test]
