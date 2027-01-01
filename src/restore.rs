@@ -162,6 +162,27 @@ fn is_unchanged(dest: &Path, node: &Node) -> bool {
     }
 }
 
+/// Make a folder to mount something in. One that is there may have a share in it right now: that is
+/// not ours to change, and even looking at it could wait forever.
+fn restore_placeholder(dest: &Path, node: &Node, made: &mut u64, errors: &mut u64) -> u64 {
+    if let Some(parent) = dest.parent() {
+        // If this fails, so does the next step.
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::create_dir(dest) {
+        Ok(()) => {
+            *made += 1;
+            return set_metadata(dest, node);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            warn!("{}: {e}", dest.display());
+            *errors += 1;
+        }
+    }
+    0
+}
+
 enum FileOutcome {
     Restored { bytes: u64, attributes_failed: u64 },
     Skipped,
@@ -327,6 +348,11 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
     // 1. directories
     for n in nodes.iter().filter(|n| n.kind == NodeKind::Dir) {
         let dest = safe_join(&opts.target, n)?;
+        if n.placeholder {
+            let failed = restore_placeholder(&dest, n, &mut stats.dirs, &mut stats.errors);
+            stats.attributes_failed += failed;
+            continue;
+        }
         match std::fs::create_dir_all(&dest) {
             Ok(()) => stats.dirs += 1,
             Err(e) => {
@@ -432,7 +458,7 @@ pub async fn restore(repo: &Repo, snapshot_id: &str, opts: &RestoreOptions) -> R
     }
 
     // 4. directory metadata, deepest first (writing files changes dir mtimes)
-    let mut dirs: Vec<&&Node> = nodes.iter().filter(|n| n.kind == NodeKind::Dir).collect();
+    let mut dirs: Vec<&&Node> = nodes.iter().filter(|n| n.kind == NodeKind::Dir && !n.placeholder).collect();
     dirs.sort_by_key(|n| std::cmp::Reverse(n.path.matches('/').count()));
     for n in dirs {
         let dest = safe_join(&opts.target, n)?;
@@ -462,6 +488,27 @@ mod tests {
         for raw in [&b"../\xff"[..], b"/etc/\xff"] {
             assert!(safe_join(t, &node("harmless", Some(raw))).is_err());
         }
+    }
+
+    #[test]
+    fn a_folder_with_a_share_stays_as_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let node: Node = serde_json::from_value(serde_json::json!({"path": "srv/share", "kind": "dir", "mode": 0o755, "placeholder": true})).unwrap();
+        let dest = tmp.path().join("srv/share");
+        let (mut made, mut errors) = (0, 0);
+        restore_placeholder(&dest, &node, &mut made, &mut errors);
+        assert!(dest.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = || std::fs::metadata(&dest).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode(), 0o755);
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o2770)).unwrap();
+            restore_placeholder(&dest, &node, &mut made, &mut errors);
+            assert_eq!(mode(), 0o2770);
+        }
+        restore_placeholder(&dest, &node, &mut made, &mut errors);
+        assert_eq!((made, errors), (1, 0));
     }
 
     #[test]

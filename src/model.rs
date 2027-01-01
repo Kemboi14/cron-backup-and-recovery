@@ -97,6 +97,9 @@ pub struct Node {
     /// Files with the same value are one file with several names (hard links).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_file: Option<Box<str>>,
+    /// A folder where something was mounted that is not in the backup. Its metadata is made up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placeholder: bool,
     /// Extended attributes and ACLs, values in hex.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub xattrs: BTreeMap<String, String>,

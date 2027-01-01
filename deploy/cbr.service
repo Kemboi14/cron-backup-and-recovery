@@ -28,10 +28,10 @@ UMask=0077
 
 # Backups must read everything and hooks may do anything, so file access stays open.
 # (NoNewPrivileges is left out on purpose: it would break sudo in hooks.)
+# Two more are left out on purpose, because backups of a whole server would miss things without an error:
+# ProtectKernelModules hides /usr/lib/modules, and ProtectClock denies access to all disks.
 ProtectControlGroups=yes
-ProtectKernelModules=yes
 ProtectKernelTunables=yes
-ProtectClock=yes
 LockPersonality=yes
 RestrictRealtime=yes
 

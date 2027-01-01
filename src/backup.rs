@@ -12,6 +12,7 @@ use crate::image::{DiskConfig, MachineConfig};
 use crate::meta::{encode_name, read_xattrs};
 use crate::model::{Node, NodeKind, Snapshot, SnapshotStats, Tree};
 use crate::repo::{hostname, ChunkerParams, LockGuard, Repo};
+use crate::walk::Walk;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use futures::stream::FuturesUnordered;
@@ -25,7 +26,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Default)]
 pub struct BackupOptions {
@@ -285,7 +285,7 @@ async fn backup_inner(repo: &Repo, opts: &BackupOptions, lock: &LockGuard) -> Re
         .unwrap_or(2)
         .clamp(1, 8);
     debug!("using {workers} chunking threads");
-    let foreign = if opts.local_only { crate::mounts::foreign()? } else { HashSet::new() };
+    let foreign = if opts.local_only { crate::mounts::foreign()? } else { HashMap::new() };
     let borders = Borders { one_file_system: opts.one_file_system, foreign };
     let scan_sources = sources.clone();
     let extras = opts.extras.clone();
@@ -465,6 +465,7 @@ fn dump_extras(extras: &[Extra], shared: &Shared) -> Result<HashSet<String>> {
                     raw_path: None,
                     raw_link: None,
                     same_file: None,
+                    placeholder: false,
                     xattrs: Default::default(),
                 },
                 unchanged: false,
@@ -479,8 +480,8 @@ fn dump_extras(extras: &[Extra], shared: &Shared) -> Result<HashSet<String>> {
 /// Where to stop while walking down from a source.
 struct Borders {
     one_file_system: bool,
-    /// Places where file systems are mounted that do not belong to this computer.
-    foreign: HashSet<PathBuf>,
+    /// Places where file systems are mounted that do not belong to this computer, and their type.
+    foreign: HashMap<PathBuf, String>,
 }
 
 /// The folder where something is mounted that is not in the backup: the system needs it to exist. Made
@@ -504,6 +505,7 @@ fn mount_point(path: &Path) -> Node {
         raw_path,
         raw_link: None,
         same_file: None,
+        placeholder: true,
         xattrs: Default::default(),
     }
 }
@@ -592,42 +594,75 @@ fn owner_of(_md: &std::fs::Metadata) -> (Option<u32>, Option<u32>) {
     (None, None)
 }
 
+/// On Windows, other file systems in a folder look like links, which are not followed anyway.
+#[cfg(unix)]
+fn device_of(path: &Path) -> Option<u64> {
+    std::fs::symlink_metadata(path).ok().map(|md| std::os::unix::fs::MetadataExt::dev(&md))
+}
+
+#[cfg(not(unix))]
+fn device_of(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Have a disk of this computer mounted that is mounted only on demand. Shares stay as they are.
+fn wake(place: &Path, borders: &mut Borders, excludes: &GlobSet, shared: &Shared) -> Result<()> {
+    // With a pattern like `/disk/*`, nothing of it is wanted.
+    if borders.foreign.get(place).map(String::as_str) != Some("autofs") || is_excluded(excludes, &place.join("any")) {
+        return Ok(());
+    }
+    let Some(disk) = crate::mounts::idle_disk(place) else { return Ok(()) };
+    let looked = std::fs::read_dir(place).map(drop);
+    borders.foreign = crate::mounts::foreign()?;
+    if borders.foreign.contains_key(place) {
+        let why = looked.err().map(|e| format!(" ({e})")).unwrap_or_default();
+        let text = format!("{}: {disk} could not be mounted{why}, so its files are not in this backup. If it is not needed, exclude it", place.display());
+        shared.send(Msg::Problem(Problem { text, incomplete: true }))?;
+    }
+    Ok(())
+}
+
 fn walk(
     sources: Vec<Source>,
     dumps: HashSet<String>,
     excludes: GlobSet,
-    borders: Borders,
+    mut borders: Borders,
     parent: Arc<HashMap<String, Node>>,
     shared: &Shared,
     work: &std_mpsc::SyncSender<(PathBuf, Node)>,
 ) -> Result<()> {
     let mut seen: HashSet<String> = HashSet::new();
     for src in sources {
-        let skipped = std::cell::RefCell::new(Vec::new());
-        let walker = WalkDir::new(&src.read)
-            .follow_links(false)
-            .same_file_system(borders.one_file_system)
-            .into_iter()
-            .filter_entry(|e| {
-                if is_excluded(&excludes, &src.original(e.path())) {
-                    return false;
-                }
-                // Whoever names such a place as a source wants it.
-                let foreign = e.depth() > 0 && borders.foreign.contains(e.path());
-                if foreign && e.file_type().is_dir() {
-                    skipped.borrow_mut().push(mount_point(e.path()));
-                }
-                !foreign
-            });
-        for entry in walker {
-            let entry = match entry {
+        let mut skipped = Vec::new();
+        let device = device_of(&src.read);
+        let mut walker = Walk::new(&src.read);
+        while let Some(found) = walker.next() {
+            let entry = match found {
                 Ok(e) => e,
-                Err(err) => {
-                    shared.send(Msg::Error(format!("scan error: {err}")))?;
+                Err((path, err)) => {
+                    shared.send(Msg::Error(format!("scan error: {}: {err}", path.display())))?;
                     continue;
                 }
             };
-            let path = entry.path();
+            let path = entry.path.as_path();
+            if is_excluded(&excludes, &src.original(path)) {
+                continue;
+            }
+            // Whoever names such a place as a source wants it.
+            if !entry.is_root && borders.foreign.contains_key(path) {
+                wake(path, &mut borders, &excludes, shared)?;
+                if borders.foreign.contains_key(path) {
+                    if entry.kind.is_dir() {
+                        skipped.push(mount_point(path));
+                    }
+                    continue;
+                }
+            }
+            if entry.is_dir() && (entry.is_root || !borders.one_file_system || device_of(path) == device) {
+                if let Err(err) = walker.enter(path) {
+                    shared.send(Msg::Error(format!("scan error: {}: {err}", path.display())))?;
+                }
+            }
             let (rel, raw_path) = repo_path(&src.original(path));
             if dumps.contains(&rel) {
                 shared.send(Msg::Error(format!("{}: a database or image has the same path", path.display())))?;
@@ -661,6 +696,7 @@ fn walk(
                 raw_path,
                 raw_link: None,
                 same_file: None,
+                placeholder: false,
                 xattrs: read_xattrs(path),
             };
             let ft = md.file_type();
@@ -697,7 +733,7 @@ fn walk(
             }
             // Sockets, FIFOs and device nodes are skipped.
         }
-        for node in skipped.into_inner() {
+        for node in skipped {
             if seen.insert(node.path.clone()) {
                 shared.send(Msg::Node { node, unchanged: false, scrambled: false })?;
             }

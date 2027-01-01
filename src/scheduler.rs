@@ -483,12 +483,16 @@ async fn run_steps(
     progress.enter("backup");
     let repo = Arc::new(open_repo(config, &job.repository, false).await?);
     info!("job '{name}': backing up to '{}'", job.repository);
+    let mut exclude = job.exclude.clone();
+    if job.local_only {
+        exclude.extend(crate::server::exclude_stores(config, job));
+    }
     let snap = backup(
         &repo,
         &BackupOptions {
             job: name.into(),
             sources: job.sources.clone(),
-            exclude: job.exclude.clone(),
+            exclude,
             tags: job.tags.clone(),
             one_file_system: job.one_file_system,
             local_only: job.local_only,

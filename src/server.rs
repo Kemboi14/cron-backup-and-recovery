@@ -1,11 +1,13 @@
 //! `cbr server`: a job for a whole Linux server, such as Red Hat Enterprise Linux or SUSE: all files on
 //! its own disks, and what is needed to build it again on another machine.
 
-use crate::config::{expand_env, Config};
+use crate::config::{expand_env, Config, JobConfig, RepoConfig};
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const JOB: &str = "server";
+/// Every night, if nobody says otherwise.
+pub const SCHEDULE: &str = "0 2 * * *";
 
 /// Comes back by itself, or is a copy of something else. The folders themselves stay, with their
 /// permissions: a system does not work without `/tmp`.
@@ -44,22 +46,54 @@ pub fn stores(config: &Config, repo: &str) -> Result<Vec<String>> {
     let chosen = config.repository(repo)?;
     let mut out = Vec::new();
     for r in config.repositories.values().chain([&chosen]) {
-        let (true, Some(root)) = (crate::storage::is_local(&r.backend), r.options.get("root")) else { continue };
-        // Without knowing where it is, it could end up in its own backup.
-        let root = expand_env(root).with_context(|| format!("where is the repository in {root}?"))?;
-        let root = std::path::absolute(&root)?;
-        out.extend(root.canonicalize().ok().map(|p| p.display().to_string()));
-        out.push(root.display().to_string());
+        out.extend(places(r)?);
     }
     out.sort();
     out.dedup();
     Ok(out)
 }
 
+/// Where a repository is, if it is on this computer.
+fn places(r: &RepoConfig) -> Result<Vec<String>> {
+    let (true, Some(root)) = (crate::storage::is_local(&r.backend), r.options.get("root")) else { return Ok(Vec::new()) };
+    // Without knowing where it is, it could end up in its own backup.
+    let root = expand_env(root).with_context(|| format!("where is the repository in {root}?"))?;
+    let root = std::path::absolute(&root)?;
+    Ok(vec![real_place(&root).display().to_string(), root.display().to_string()])
+}
+
+/// Without links, also if the last folders are not there yet.
+fn real_place(path: &Path) -> PathBuf {
+    let found = path.ancestors().find_map(|a| Some(a.canonicalize().ok()?.join(path.strip_prefix(a).ok()?)));
+    // Joining nothing adds a slash at the end, which this removes.
+    found.map_or_else(|| path.to_path_buf(), |p| p.components().collect())
+}
+
+/// Patterns for the repositories on this computer as they are now: some were added after the job was
+/// made. One that a source of the job names is wanted.
+pub fn exclude_stores(config: &Config, job: &JobConfig) -> Vec<String> {
+    let named = std::iter::once(&job.repository).chain(&job.copy_to).filter_map(|r| config.repository(r).ok());
+    let mut out = Vec::new();
+    for r in config.repositories.values().cloned().chain(named) {
+        match places(&r) {
+            Ok(found) => out.extend(found),
+            Err(e) => tracing::warn!("a repository may be in this backup: {e:#}"),
+        }
+    }
+    out.retain(|store| !job.sources.iter().any(|s| s.starts_with(store) || real_place(s).starts_with(store)));
+    out.sort();
+    out.dedup();
+    patterns(&out)
+}
+
+fn patterns(stores: &[String]) -> Vec<String> {
+    stores.iter().map(|s| crate::dotfiles::literal(Path::new(s))).filter(|s| s.starts_with('/')).map(|s| format!("{s}/*")).collect()
+}
+
 /// `stores`: folders of repositories on this computer. A backup must not contain itself.
 pub fn exclude(stores: &[String]) -> Vec<String> {
     let mut out: Vec<String> = AGAIN.map(String::from).to_vec();
-    out.extend(stores.iter().map(|s| crate::dotfiles::literal(Path::new(s))).filter(|s| s.starts_with('/')).map(|s| format!("{s}/*")));
+    out.extend(patterns(stores));
     out
 }
 
@@ -150,6 +184,12 @@ mod tests {
         let place = |name: &str| base.join(name).display().to_string();
         assert_eq!(stores(&config, "a").unwrap(), [place("link"), place("real")]);
         assert_eq!(stores(&config, &place("other")).unwrap(), [place("link"), place("other"), place("real")]);
+        // Its folder is made later.
+        assert_eq!(stores(&config, &place("link/new/repo")).unwrap(), [place("link"), place("link/new/repo"), place("real"), place("real/new/repo")]);
+        // One that came after the job.
+        let job = |sources: &str| -> JobConfig { toml::from_str(&format!("repository = \"b\"\nsources = [\"{sources}\"]\ncopy_to = [\"{}\"]", place("copy"))).unwrap() };
+        assert_eq!(exclude_stores(&config, &job("/")), [place("copy/*"), place("link/*"), place("real/*")]);
+        assert_eq!(exclude_stores(&config, &job(&place("link"))), [place("copy/*")]);
         let unknown: Config = toml::from_str("[repositories.a]\nbackend = \"fs\"\noptions = { root = \"${CBR_TEST_NOT_SET}/x\" }\n").unwrap();
         assert!(stores(&unknown, "a").is_err());
     }

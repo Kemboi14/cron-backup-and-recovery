@@ -105,6 +105,21 @@ jobs:
           key: backends-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo build --locked --release
       - run: PATH="$PATH:/usr/sbin" scripts/test-machine.sh
+  # What the service can see is less than what root can see.
+  service:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - run: sudo apt-get update && sudo apt-get install -y bindfs
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: backends-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --locked --release
+      - run: sudo scripts/test-service.sh target/release/cbr
   # The packages as a release makes them, on the oldest and the newest systems of each kind.
   packages-build:
     # Has WebKitGTK 4.1 for the app, and is old.
@@ -142,7 +157,7 @@ jobs:
   macos:
     uses: ./.github/workflows/macos.yml
   report:
-    needs: [test, desktop, backends, databases, windows, machines, packages, macos]
+    needs: [test, desktop, backends, databases, windows, machines, service, packages, macos]
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
