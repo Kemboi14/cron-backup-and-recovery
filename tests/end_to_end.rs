@@ -122,6 +122,11 @@ async fn only_disks_of_this_computer() {
     assert_eq!((shm[0].path.as_str(), shm[0].mode), ("dev/shm", 0o1777));
     assert!(!tree.nodes.iter().any(|n| n.path.starts_with("dev/pts/")));
 
+    // Whoever names it as a source too gets its files and its real metadata.
+    let both = BackupOptions { local_only: true, sources: vec!["/dev".into(), "/dev/shm".into()], ..opts("both", Path::new("/dev")) };
+    let tree = repo.load_tree(&backup(&repo, &both).await.unwrap().id).await.unwrap();
+    assert!(!tree.nodes.iter().find(|n| n.path == "dev/shm").unwrap().placeholder);
+
     use std::os::unix::fs::PermissionsExt;
     // The folder is made once. Later a share may be mounted there, which a restore must not change.
     let out = tmp.path().join("out");

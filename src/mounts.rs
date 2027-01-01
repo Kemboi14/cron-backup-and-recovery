@@ -9,11 +9,11 @@ pub const ON_DEMAND: &str = "autofs of systemd";
 
 /// Made by the kernel or in memory, of containers, on images, or on other computers.
 fn is_foreign(kind: &str) -> bool {
-    const FOREIGN: [&str; 40] = [
+    const FOREIGN: &[&str] = &[
         "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "ramfs", "cgroup", "cgroup2", "securityfs", "selinuxfs", "pstore", "bpf",
         "tracefs", "debugfs", "configfs", "fusectl", "mqueue", "hugetlbfs", "autofs", "rpc_pipefs", "nfsd", "binfmt_misc", "efivarfs",
         "nsfs", "overlay", "aufs", "squashfs", "iso9660", "udf", "nfs", "nfs4", "cifs", "smb3", "smbfs", "ceph", "glusterfs", "lustre",
-        "afs", "9p", "virtiofs",
+        "afs", "9p", "virtiofs", "beegfs", "gpfs", "orangefs", "pvfs2", "panfs", "wekafs", "cvfs", "coda", "ncpfs", "vboxsf", "vmhgfs", "prl_fs",
     ];
     // "fuseblk" is a local disk, such as one with NTFS.
     FOREIGN.contains(&kind) || kind == "fuse" || kind.starts_with("fuse.")
@@ -54,8 +54,10 @@ fn parse(mountinfo: &[u8]) -> HashMap<PathBuf, String> {
         let place = PathBuf::from(String::from_utf8_lossy(&unescape(place)).into_owned());
         // The program autofs has the same type. Its places are for shares.
         let by_systemd = kind == "autofs" && words.next().is_some_and(|source| source.starts_with(b"systemd-"));
+        // Systems that cannot be written to have one at /etc or /usr. Those of containers are further down.
+        let of_system = kind == "overlay" && place.components().count() == 2;
         // A later line covers an earlier one at the same place.
-        if is_foreign(kind) {
+        if is_foreign(kind) && !of_system {
             out.insert(place, if by_systemd { ON_DEMAND } else { kind }.to_string());
         } else {
             out.remove(&place);
@@ -116,13 +118,15 @@ mod tests {
 64 60 0:50 / /mnt/my\\040share rw - nfs4 nas:/x rw
 65 60 0:51 / /data rw - autofs systemd-1 rw
 66 65 8:17 / /data rw - xfs /dev/sdb1 rw
+70 60 0:62 / /etc rw - overlay overlay rw,upperdir=/var/lib/overlay/2/etc
+71 60 0:63 / /data/gpfs rw - gpfs gpfs1 rw
 67 61 0:60 / /var/lib/containers/storage/overlay/1/merged rw - overlay overlay rw
 68 60 0:61 / /mnt/sshfs rw - fuse.sshfs me@there: rw
 69 60 8:33 / /mnt/usb rw - fuseblk /dev/sdc1 rw
 broken line";
         let mut found: Vec<_> = parse(text.as_bytes()).into_keys().map(|p| p.display().to_string()).collect();
         found.sort();
-        assert_eq!(found, ["/mnt/my share", "/mnt/sshfs", "/proc", "/var/lib/containers/storage/overlay/1/merged"]);
+        assert_eq!(found, ["/data/gpfs", "/mnt/my share", "/mnt/sshfs", "/proc", "/var/lib/containers/storage/overlay/1/merged"]);
     }
 
     #[test]

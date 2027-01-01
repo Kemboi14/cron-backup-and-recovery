@@ -55,7 +55,12 @@ fn selected(include: &Option<GlobSet>, path: &str) -> bool {
 pub fn selection(tree: &Tree, include: &[String]) -> Result<(u64, u64)> {
     let include = if include.is_empty() { None } else { Some(build_globset(include)?) };
     let files = tree.nodes.iter().filter(|n| n.kind == NodeKind::File && selected(&include, &n.path));
-    Ok(files.fold((0, 0), |(n, size), f| (n + 1, size + f.size)))
+    // A file with several names needs its space once.
+    let mut seen = std::collections::HashSet::new();
+    Ok(files.fold((0, 0), |(n, size), f| {
+        let first = f.same_file.as_deref().is_none_or(|id| seen.insert(id));
+        (n + 1, if first { size + f.size } else { size })
+    }))
 }
 
 /// Join a repository path onto the target, refusing anything that escapes it.
@@ -525,6 +530,16 @@ mod tests {
         std::fs::write(&dest, "x").unwrap();
         restore_placeholder(&dest, &node, &mut made, &mut errors);
         assert_eq!((made, errors), (1, 1));
+    }
+
+    #[test]
+    fn a_file_with_two_names_needs_its_space_once() {
+        let node = |path: &str, same: Option<&str>| -> Node {
+            serde_json::from_value(serde_json::json!({"path": path, "kind": "file", "size": 10, "same_file": same})).unwrap()
+        };
+        let tree = Tree { nodes: vec![node("a", Some("1:2")), node("b", Some("1:2")), node("c", Some("1:3")), node("d", None), node("e", None)] };
+        assert_eq!(selection(&tree, &[]).unwrap(), (5, 40));
+        assert_eq!(selection(&tree, &["b".into()]).unwrap(), (1, 10));
     }
 
     #[test]

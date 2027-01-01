@@ -8,7 +8,8 @@ in its own app or in the browser.
 
 * **`sudo cbr server`** backs up a whole Linux server every night: all files on its own disks, also where
   `/var` or `/home` are LVM volumes or Btrfs subvolumes. Network shares, containers, Snapper snapshots and
-  caches are left out.
+  caches are left out. Volumes of containers are included, and the emergency plan says how to make the
+  containers again.
 * **A plan to build it again.** Each backup has the partitions, volumes, network, services, subscription
   and packages of the server. The steps are in the emergency plan, under *A Linux server is lost*.
 * **SUSE Linux Enterprise and openSUSE,** with `zypper`, and older servers down to RHEL 7 and SLES 12.
