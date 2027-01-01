@@ -105,7 +105,7 @@ async fn prune_inner(repo: &Repo, dry_run: bool, lock: &LockGuard) -> Result<Pru
         // After a long sleep of this computer the lock may be gone, and a new backup may use these.
         for some in unused.chunks(DELETE_AT_ONCE) {
             repo.ensure_locked(lock).await?;
-            repo.delete_chunks(some.to_vec()).await?;
+            repo.delete_chunks(some.to_vec(), lock).await?;
         }
         repo.ensure_locked(lock).await?;
         for id in &orphans {
@@ -177,7 +177,7 @@ pub async fn check_with(repo: &Repo, percent: u8, repair: bool) -> Result<CheckR
     let res = async {
         let mut report = check_inner(repo, 100).await?;
         repo.ensure_locked(&lock).await?;
-        repo.delete_chunks(report.damaged.clone()).await?;
+        repo.delete_chunks(report.damaged.clone(), &lock).await?;
         report.removed_chunks = report.damaged.len();
         Ok(report)
     }

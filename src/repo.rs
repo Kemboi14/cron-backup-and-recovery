@@ -16,7 +16,7 @@ use futures::{StreamExt, TryStreamExt};
 use opendal::{ErrorKind, Operator, Scheme};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use tracing::{info, warn};
@@ -142,7 +142,23 @@ pub(crate) use crate::windows::process_exists;
 pub struct LockGuard {
     pub lock: Lock,
     lost: Arc<AtomicBool>,
+    /// When the lock was last written, in seconds since 1970.
+    renewed: Arc<AtomicI64>,
     refresher: tokio::task::JoinHandle<()>,
+}
+
+impl LockGuard {
+    /// Whether the lock still counts, as far as this process knows. Others ignore an exclusive lock that
+    /// has expired, and may leave it where it is: that it still exists says nothing. An expired shared
+    /// lock is removed by whoever ignores it.
+    pub fn is_held(&self) -> bool {
+        !self.lost.load(Ordering::SeqCst) && !(self.lock.exclusive && expired(self.renewed.load(Ordering::SeqCst)))
+    }
+}
+
+/// An hour early, as the clocks of two computers differ.
+fn expired(renewed: i64) -> bool {
+    Utc::now().timestamp() - renewed > (LOCK_EXPIRY_HOURS - 1) * 3600
 }
 
 impl Drop for LockGuard {
@@ -454,9 +470,13 @@ impl Repo {
         Ok(data)
     }
 
-    pub async fn delete_chunks(&self, ids: Vec<String>) -> Result<()> {
+    /// Stops when the lock is lost: then a new backup may count on these chunks.
+    pub async fn delete_chunks(&self, ids: Vec<String>, lock: &LockGuard) -> Result<()> {
         futures::stream::iter(ids)
             .map(|id| async move {
+                if !lock.is_held() {
+                    bail!("the lock on repository '{}' was lost while deleting; please run again", self.name);
+                }
                 match self.op.delete(&Self::chunk_path(&id)).await {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -738,14 +758,15 @@ impl Repo {
         }
 
         let lost = Arc::new(AtomicBool::new(false));
-        let refresher = tokio::spawn(refresh_lock(self.op.clone(), lock.clone(), lost.clone()));
-        Ok(Ok(LockGuard { lock, lost, refresher }))
+        let renewed = Arc::new(AtomicI64::new(lock.time.timestamp()));
+        let refresher = tokio::spawn(refresh_lock(self.op.clone(), lock.clone(), lost.clone(), renewed.clone()));
+        Ok(Ok(LockGuard { lock, lost, renewed, refresher }))
     }
 
     /// Fail if the lock was removed while we worked: a prune may have deleted data.
     pub async fn ensure_locked(&self, guard: &LockGuard) -> Result<()> {
         let path = format!("locks/{}", guard.lock.id);
-        if guard.lost.load(Ordering::SeqCst) || !self.op.exists(&path).await? {
+        if !guard.is_held() || !self.op.exists(&path).await? {
             bail!("the lock on repository '{}' was lost while working; please run again", self.name);
         }
         Ok(())
@@ -774,10 +795,16 @@ impl Repo {
     }
 }
 
-async fn refresh_lock(op: Operator, mut lock: Lock, lost: Arc<AtomicBool>) {
+async fn refresh_lock(op: Operator, mut lock: Lock, lost: Arc<AtomicBool>, renewed: Arc<AtomicI64>) {
     let path = format!("locks/{}", lock.id);
     loop {
         tokio::time::sleep(LOCK_REFRESH).await;
+        if lock.exclusive && expired(renewed.load(Ordering::SeqCst)) {
+            // This computer slept. To renew the lock now would hide that others worked meanwhile.
+            warn!("the lock for '{}' has expired", lock.operation);
+            lost.store(true, Ordering::SeqCst);
+            return;
+        }
         match op.exists(&path).await {
             Ok(true) => {}
             Ok(false) => {
@@ -792,8 +819,9 @@ async fn refresh_lock(op: Operator, mut lock: Lock, lost: Arc<AtomicBool>) {
         }
         lock.time = Utc::now();
         let Ok(body) = serde_json::to_vec(&lock) else { return };
-        if let Err(e) = crate::storage::put(&op, &path, body).await {
-            warn!("could not refresh the repository lock: {e}");
+        match crate::storage::put(&op, &path, body).await {
+            Ok(()) => renewed.store(lock.time.timestamp(), Ordering::SeqCst),
+            Err(e) => warn!("could not refresh the repository lock: {e}"),
         }
     }
 }
@@ -851,6 +879,23 @@ mod tests {
         let prune = repo.lock(true, "prune").await.unwrap();
         assert!(repo.ensure_locked(&slow).await.is_err());
         repo.unlock(prune).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prune_notices_that_it_slept_too_long() {
+        let repo = memory_repo().await;
+        let id = "ab".repeat(32);
+        repo.put_chunk(&id, vec![1]).await.unwrap();
+        let (prune, old) = (repo.lock(true, "prune").await.unwrap(), Utc::now() - Duration::hours(LOCK_EXPIRY_HOURS + 1));
+        prune.renewed.store(old.timestamp(), Ordering::SeqCst);
+        plant(&repo, &Lock { time: old, ..prune.lock.clone() }).await;
+        // A backup ignores the lock, but leaves it there.
+        let backup = repo.lock(false, "backup").await.unwrap();
+        assert_eq!(repo.list_locks().await.unwrap().len(), 2);
+        assert!(repo.ensure_locked(&prune).await.is_err());
+        assert!(repo.delete_chunks(vec![id], &prune).await.is_err());
+        assert_eq!(repo.list_chunks().await.unwrap().len(), 1);
+        repo.ensure_locked(&backup).await.unwrap();
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

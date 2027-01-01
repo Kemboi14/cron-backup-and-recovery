@@ -608,12 +608,12 @@ fn owner_of(_md: &std::fs::Metadata) -> (Option<u32>, Option<u32>) {
 
 /// On Windows, other file systems in a folder look like links, which are not followed anyway.
 #[cfg(unix)]
-fn device_of(path: &Path) -> Option<u64> {
+pub(crate) fn device_of(path: &Path) -> Option<u64> {
     std::fs::symlink_metadata(path).ok().map(|md| std::os::unix::fs::MetadataExt::dev(&md))
 }
 
 #[cfg(not(unix))]
-fn device_of(_path: &Path) -> Option<u64> {
+pub(crate) fn device_of(_path: &Path) -> Option<u64> {
     None
 }
 
@@ -671,8 +671,8 @@ fn walk(
         while let Some(found) = walker.next() {
             let entry = match found {
                 Ok(e) => e,
-                Err((path, err)) if path != src.read && was_deleted(&path, None, &err) => continue,
-                Err((path, err)) => {
+                Err((path, err, device)) if path != src.read && was_deleted(&path, device, &err) => continue,
+                Err((path, err, _)) => {
                     shared.send(Msg::Error(format!("scan error: {}: {err}", path.display())))?;
                     continue;
                 }
@@ -694,7 +694,7 @@ fn walk(
             }
             if entry.is_dir() && (entry.is_root || !borders.one_file_system || device_of(path) == device) {
                 if let Err(err) = walker.enter(path) {
-                    if !entry.is_root && was_deleted(path, None, &err) {
+                    if !entry.is_root && was_deleted(path, entry.device, &err) {
                         continue;
                     }
                     shared.send(Msg::Error(format!("scan error: {}: {err}", path.display())))?;
@@ -710,7 +710,7 @@ fn walk(
             }
             let md = match entry.metadata() {
                 Ok(m) => m,
-                Err(err) if !entry.is_root && was_deleted(path, None, &err) => continue,
+                Err(err) if !entry.is_root && was_deleted(path, entry.device, &err) => continue,
                 Err(err) => {
                     shared.send(Msg::Error(format!("{}: {err}", path.display())))?;
                     continue;
@@ -749,7 +749,7 @@ fn walk(
                         node.link_target = Some(text);
                         node.raw_link = raw;
                     }
-                    Err(err) if was_deleted(path, None, &err) => continue,
+                    Err(err) if was_deleted(path, entry.device, &err) => continue,
                     Err(err) => {
                         shared.send(Msg::Error(format!("{}: {err}", path.display())))?;
                         continue;
@@ -838,6 +838,18 @@ mod tests {
         assert!(!was_deleted(&file, device.map(|d| d + 1), &open(&file)), "something else is mounted now");
         let deeper = tmp.path().join("gone/file");
         assert!(!was_deleted(&deeper, device, &open(&deeper)));
+
+        // The same for files that are gone when their turn comes.
+        let (tx, mut rx) = mpsc::channel(8);
+        let shared = Shared { keys: Keys::generate(false), chunker: ChunkerParams::default(), known: Default::default(), uploaded: Default::default(), tx };
+        let (work, queue) = std_mpsc::channel();
+        for path in [&file, &deeper] {
+            work.send((path.clone(), mount_point(path), device)).unwrap();
+        }
+        drop(work);
+        chunk_worker(Arc::new(Mutex::new(queue)), Arc::new(shared)).unwrap();
+        assert!(matches!(rx.blocking_recv(), Some(Msg::Error(e)) if e.contains(&deeper.display().to_string())));
+        assert!(rx.blocking_recv().is_none());
     }
 
     #[test]

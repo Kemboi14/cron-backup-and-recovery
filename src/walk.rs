@@ -12,7 +12,7 @@ type Names = Box<dyn Iterator<Item = io::Result<DirEntry>>>;
 
 pub struct Walk {
     root: Option<PathBuf>,
-    open: Vec<(PathBuf, Names)>,
+    open: Vec<(PathBuf, Names, Option<u64>)>,
 }
 
 pub struct Found {
@@ -20,6 +20,8 @@ pub struct Found {
     pub kind: FileType,
     /// It is where the walk began.
     pub is_root: bool,
+    /// Device of the folder around it, when that was opened.
+    pub device: Option<u64>,
     entry: Option<DirEntry>,
 }
 
@@ -47,34 +49,34 @@ impl Walk {
     pub fn enter(&mut self, dir: &Path) -> io::Result<()> {
         let names = std::fs::read_dir(dir)?;
         let names: Names = if self.open.len() < OPEN { Box::new(names) } else { Box::new(names.collect::<Vec<_>>().into_iter()) };
-        self.open.push((dir.to_path_buf(), names));
+        self.open.push((dir.to_path_buf(), names, crate::backup::device_of(dir)));
         Ok(())
     }
 }
 
 impl Iterator for Walk {
-    /// Or the place where something went wrong.
-    type Item = Result<Found, (PathBuf, io::Error)>;
+    /// Or the place where something went wrong, and the device of the folder around it.
+    type Item = Result<Found, (PathBuf, io::Error, Option<u64>)>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(path) = self.root.take() {
             return Some(match std::fs::symlink_metadata(&path) {
-                Ok(md) => Ok(Found { kind: md.file_type(), path, is_root: true, entry: None }),
-                Err(e) => Err((path, e)),
+                Ok(md) => Ok(Found { kind: md.file_type(), path, is_root: true, device: None, entry: None }),
+                Err(e) => Err((path, e, None)),
             });
         }
         loop {
-            let (dir, names) = self.open.last_mut()?;
+            let (dir, names, device) = self.open.last_mut()?;
             match names.next() {
                 None => {
                     self.open.pop();
                 }
-                Some(Err(e)) => return Some(Err((dir.clone(), e))),
+                Some(Err(e)) => return Some(Err((dir.clone(), e, *device))),
                 Some(Ok(entry)) => {
                     let path = entry.path();
                     return Some(match entry.file_type() {
-                        Ok(kind) => Ok(Found { path, kind, is_root: false, entry: Some(entry) }),
-                        Err(e) => Err((path, e)),
+                        Ok(kind) => Ok(Found { path, kind, is_root: false, device: *device, entry: Some(entry) }),
+                        Err(e) => Err((path, e, *device)),
                     });
                 }
             }

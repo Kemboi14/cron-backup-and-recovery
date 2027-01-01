@@ -54,8 +54,8 @@ fn parse(mountinfo: &[u8]) -> HashMap<PathBuf, String> {
         let place = PathBuf::from(String::from_utf8_lossy(&unescape(place)).into_owned());
         // The program autofs has the same type. Its places are for shares.
         let by_systemd = kind == "autofs" && words.next().is_some_and(|source| source.starts_with(b"systemd-"));
-        // Systems that cannot be written to have one at /etc or /usr. Those of containers are further down.
-        let of_system = kind == "overlay" && place.components().count() == 2;
+        // Systems that cannot be written to have one here, and so do extensions of systemd.
+        let of_system = kind == "overlay" && ["/etc", "/usr", "/opt"].iter().any(|p| place == Path::new(p));
         // A later line covers an earlier one at the same place.
         if is_foreign(kind) && !of_system {
             out.insert(place, if by_systemd { ON_DEMAND } else { kind }.to_string());
@@ -119,6 +119,7 @@ mod tests {
 65 60 0:51 / /data rw - autofs systemd-1 rw
 66 65 8:17 / /data rw - xfs /dev/sdb1 rw
 70 60 0:62 / /etc rw - overlay overlay rw,upperdir=/var/lib/overlay/2/etc
+72 60 0:64 / /merged rw - overlay overlay rw
 71 60 0:63 / /data/gpfs rw - gpfs gpfs1 rw
 67 61 0:60 / /var/lib/containers/storage/overlay/1/merged rw - overlay overlay rw
 68 60 0:61 / /mnt/sshfs rw - fuse.sshfs me@there: rw
@@ -126,7 +127,7 @@ mod tests {
 broken line";
         let mut found: Vec<_> = parse(text.as_bytes()).into_keys().map(|p| p.display().to_string()).collect();
         found.sort();
-        assert_eq!(found, ["/data/gpfs", "/mnt/my share", "/mnt/sshfs", "/proc", "/var/lib/containers/storage/overlay/1/merged"]);
+        assert_eq!(found, ["/data/gpfs", "/merged", "/mnt/my share", "/mnt/sshfs", "/proc", "/var/lib/containers/storage/overlay/1/merged"]);
     }
 
     #[test]
