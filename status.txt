@@ -1,0 +1,27 @@
+CI main 9044e3d43f36b0561a78cb888ee13321d9b1b781 2027-01-01T13:12:16Z
+https://github.com/Kemboi14/cron-backup-and-recovery/actions/runs/53140237267
+windows: success
+databases: success
+test: success
+service: success
+desktop: success
+machines: success
+backends: success
+packages-build: success
+macos / build: success
+packages (opensuse/leap:16.0): success
+packages (debian:13): success
+packages (archlinux:latest): success
+packages (fedora:latest): success
+packages (ubuntu:20.04): success
+packages (almalinux:8): success
+packages (ubuntu:26.04): success
+packages (almalinux:10): success
+packages (registry.suse.com/bci/bci-base:15.7): success
+packages (centos:7): success
+packages (opensuse/tumbleweed): success
+macos / try (macos-15): success
+macos / try (macos-15-intel): success
+macos / try (macos-26-intel): success
+macos / try (macos-26): success
+report: in_progress
