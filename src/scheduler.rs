@@ -10,7 +10,7 @@ use chrono::{DateTime, Local, Utc};
 use cron::Schedule;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -568,7 +568,10 @@ async fn run_steps(
         let result: Result<()> = async {
             let dst = open_repo(config, target, false).await?;
             let copied = copy::copy(&repo, &dst, Some(name)).await?;
-            run.copied.extend(copied.iter().map(|id| format!("{target}:{}", &id[..8])));
+            run.copied.extend(copied.snapshots.iter().map(|id| format!("{target}:{}", &id[..8])));
+            if let Some(problem) = copied.problem(&job.repository) {
+                run.warn(format!("copy to '{target}': {problem}"));
+            }
             if let Some(policy) = retention {
                 let (forgotten, pruned) = apply_retention(&dst, policy, name, job.prune, run).await;
                 run.forgotten_snapshots += forgotten;
@@ -654,11 +657,18 @@ pub(crate) fn record_history(config: &Config, run: &JobRun) -> Result<()> {
     let path = history_path(config);
     let mut line = serde_json::to_string(run)?;
     line.push('\n');
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?
-        .write_all(line.as_bytes())?;
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&path)?;
+    // A line cut short by a crash or a full disk must not swallow this one.
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut end = [0];
+        file.read_exact(&mut end)?;
+        if end[0] != b'\n' {
+            line.insert(0, '\n');
+        }
+    }
+    file.write_all(line.as_bytes())?;
+    drop(file);
     if std::fs::metadata(&path)?.len() > HISTORY_MAX_BYTES {
         trim_history(&path, HISTORY_KEEP)?;
     }
@@ -1189,6 +1199,11 @@ mod tests {
         assert_eq!(names, ["j7", "j8", "j9"]);
         assert_eq!(read_history(&config, 100).unwrap().len(), 10);
         trim_history(&path, 4).unwrap();
+        assert_eq!(read_history(&config, 100).unwrap().len(), 4);
+        // The last line was cut short: the next run is still readable.
+        let raw = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &raw[..raw.len() - 20]).unwrap();
+        record_history(&config, &JobRun::new(&config, "j9")).unwrap();
         assert_eq!(read_history(&config, 100).unwrap().len(), 4);
     }
 

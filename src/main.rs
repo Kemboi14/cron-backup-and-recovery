@@ -1593,7 +1593,11 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             let src = open_repo(&config, &from, true).await?;
             let dst = open_repo(&config, &to, true).await?;
             let copied = copy::copy(&src, &dst, job.as_deref()).await?;
-            println!("copied {} snapshot(s) from '{from}' to '{to}'", copied.len());
+            println!("copied {} snapshot(s) from '{from}' to '{to}'", copied.snapshots.len());
+            if let Some(problem) = copied.problem(&from) {
+                println!("{problem}");
+                return Ok(1);
+            }
         }
 
         Command::Stats { repo } => {

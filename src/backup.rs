@@ -510,7 +510,9 @@ fn mount_point(path: &Path) -> Node {
     }
 }
 
-type WorkQueue = Arc<Mutex<std_mpsc::Receiver<(PathBuf, Node)>>>;
+/// A file to read, and the device it was found on.
+type Work = (PathBuf, Node, Option<u64>);
+type WorkQueue = Arc<Mutex<std_mpsc::Receiver<Work>>>;
 
 /// Walk the sources on this thread; read, chunk and seal files on `workers` threads.
 fn scan(
@@ -522,7 +524,7 @@ fn scan(
     shared: Arc<Shared>,
     workers: usize,
 ) -> Result<()> {
-    let (work_tx, work_rx) = std_mpsc::sync_channel::<(PathBuf, Node)>(workers * 4);
+    let (work_tx, work_rx) = std_mpsc::sync_channel::<Work>(workers * 4);
     let queue: WorkQueue = Arc::new(Mutex::new(work_rx));
     let handles: Vec<_> = (0..workers)
         .map(|_| {
@@ -547,7 +549,7 @@ fn scan(
 fn chunk_worker(queue: WorkQueue, shared: Arc<Shared>) -> Result<()> {
     loop {
         let next = queue.lock().unwrap().recv();
-        let Ok((path, mut node)) = next else { return Ok(()) };
+        let Ok((path, mut node, device)) = next else { return Ok(()) };
         match chunk_file(&path, &shared) {
             Ok(Chunks { ids, size, scrambled, .. }) => {
                 node.chunks = ids;
@@ -555,9 +557,19 @@ fn chunk_worker(queue: WorkQueue, shared: Arc<Shared>) -> Result<()> {
                 node.size = size;
                 shared.send(Msg::Node { node, unchanged: false, scrambled })?;
             }
+            Err(err) if err.downcast_ref().is_some_and(|e| was_deleted(&path, device, e)) => {
+                debug!("{}: deleted during the backup", path.display());
+            }
             Err(err) => shared.send(Msg::Error(format!("{}: {err:#}", path.display())))?,
         }
     }
+}
+
+/// Whether someone deleted this since it was found, which is normal on a busy computer. If the folder
+/// around it is gone too, or on another device than before, it may be a disk that was taken away.
+fn was_deleted(path: &Path, device: Option<u64>, err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
+        && path.parent().is_some_and(|p| p.is_dir() && (device.is_none() || device_of(p) == device))
 }
 
 #[cfg(unix)]
@@ -605,6 +617,16 @@ fn device_of(_path: &Path) -> Option<u64> {
     None
 }
 
+#[cfg(unix)]
+fn device_in(md: &std::fs::Metadata) -> Option<u64> {
+    Some(std::os::unix::fs::MetadataExt::dev(md))
+}
+
+#[cfg(not(unix))]
+fn device_in(_md: &std::fs::Metadata) -> Option<u64> {
+    None
+}
+
 /// Have a disk of this computer mounted that is mounted only on demand. Shares stay as they are.
 fn wake(place: &Path, borders: &mut Borders, excludes: &GlobSet, shared: &Shared) -> Result<()> {
     // With `one_file_system` or a pattern like `/disk/*`, nothing of it is wanted.
@@ -638,7 +660,7 @@ fn walk(
     mut borders: Borders,
     parent: Arc<HashMap<String, Node>>,
     shared: &Shared,
-    work: &std_mpsc::SyncSender<(PathBuf, Node)>,
+    work: &std_mpsc::SyncSender<Work>,
 ) -> Result<()> {
     let mut seen: HashSet<String> = HashSet::new();
     let named: HashSet<PathBuf> = sources.iter().map(|s| s.read.clone()).collect();
@@ -649,6 +671,7 @@ fn walk(
         while let Some(found) = walker.next() {
             let entry = match found {
                 Ok(e) => e,
+                Err((path, err)) if path != src.read && was_deleted(&path, None, &err) => continue,
                 Err((path, err)) => {
                     shared.send(Msg::Error(format!("scan error: {}: {err}", path.display())))?;
                     continue;
@@ -671,6 +694,9 @@ fn walk(
             }
             if entry.is_dir() && (entry.is_root || !borders.one_file_system || device_of(path) == device) {
                 if let Err(err) = walker.enter(path) {
+                    if !entry.is_root && was_deleted(path, None, &err) {
+                        continue;
+                    }
                     shared.send(Msg::Error(format!("scan error: {}: {err}", path.display())))?;
                 }
             }
@@ -684,6 +710,7 @@ fn walk(
             }
             let md = match entry.metadata() {
                 Ok(m) => m,
+                Err(err) if !entry.is_root && was_deleted(path, None, &err) => continue,
                 Err(err) => {
                     shared.send(Msg::Error(format!("{}: {err}", path.display())))?;
                     continue;
@@ -722,6 +749,7 @@ fn walk(
                         node.link_target = Some(text);
                         node.raw_link = raw;
                     }
+                    Err(err) if was_deleted(path, None, &err) => continue,
                     Err(err) => {
                         shared.send(Msg::Error(format!("{}: {err}", path.display())))?;
                         continue;
@@ -739,7 +767,7 @@ fn walk(
                         continue;
                     }
                 }
-                work.send((path.to_path_buf(), node))
+                work.send((path.to_path_buf(), node, device_in(&md)))
                     .map_err(|_| anyhow!("backup aborted"))?;
             }
             // Sockets, FIFOs and device nodes are skipped.
@@ -797,6 +825,20 @@ fn chunk_reader(input: impl std::io::Read, shared: &Shared) -> Result<Chunks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deleted_file_is_no_problem_but_a_lost_disk_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let device = device_of(tmp.path());
+        let open = |p: &Path| std::fs::File::open(p).unwrap_err();
+        let file = tmp.path().join("session");
+        assert!(was_deleted(&file, device, &open(&file)));
+        assert!(!was_deleted(&file, device, &std::io::ErrorKind::PermissionDenied.into()));
+        #[cfg(unix)]
+        assert!(!was_deleted(&file, device.map(|d| d + 1), &open(&file)), "something else is mounted now");
+        let deeper = tmp.path().join("gone/file");
+        assert!(!was_deleted(&deeper, device, &open(&deeper)));
+    }
 
     #[test]
     fn windows_paths() {

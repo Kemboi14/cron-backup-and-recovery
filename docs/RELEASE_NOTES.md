@@ -14,6 +14,12 @@ in its own app or in the browser.
   and packages of the server. The steps are in the emergency plan, under *A Linux server is lost*.
 * **SUSE Linux Enterprise and openSUSE,** with `zypper`, and older servers down to RHEL 7 and SLES 12.
 * **SELinux labels and hard links** are kept, from the next backup on.
+* **Fewer false warnings.** A file that is deleted while the backup runs no longer counts as one that could
+  not be read. A disk that is taken away meanwhile still does.
+* **One damaged backup no longer stops copies of the others** to a second place. cbr copies the rest and
+  names the damaged one.
+* **Less memory** for `prune` and `check` in repositories with many files and backups. `prune` also stops if
+  another computer has taken over the repository, such as after a laptop slept for a day.
 
 **Before you update:** nothing changes in your jobs. If one of them has the source `/` and
 `one_file_system = true`, check that `/var` and `/home` are in its backups: on servers where these are
