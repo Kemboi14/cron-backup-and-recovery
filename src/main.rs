@@ -504,9 +504,9 @@ enum Command {
         /// Repository from the config. Not needed if there is only one
         #[arg(short, long)]
         repo: Option<String>,
-        /// When to run, as a cron expression
-        #[arg(long, default_value = "0 2 * * *")]
-        schedule: String,
+        /// When to run, as a cron expression. New jobs run every night at 2
+        #[arg(long)]
+        schedule: Option<String>,
     },
     /// The dashboard for other computers, encrypted: switch it on or off, and show the fingerprint
     /// that the desktop app asks to compare
@@ -1726,7 +1726,8 @@ async fn real_main(cli: Cli, config: Config) -> Result<i32> {
             }
             let file = config.file.clone().filter(|f| f.exists()).context("there is no config file yet; run `cbr setup` first and add storage")?;
             let repo = only_repository(&config, repo)?;
-            let new = cron_backup_recovery::setup::set_server(&file, &server::stores(&config, &repo)?, &repo, &schedule)?;
+            let new = cron_backup_recovery::setup::set_server(&file, &server::stores(&config, &repo)?, &repo, schedule.as_deref())?;
+            let schedule = new.job(server::JOB)?.schedule.clone().unwrap_or_default();
             audit::note(&config, audit::Entry::new(&whoami(), "command line", "back up this server", &repo, true));
             println!("The job '{}' now backs up this server to '{repo}': its own disks, but no network shares and containers.\n", server::JOB);
             if new.repository(&repo)?.resolve_password().ok().flatten().is_none() {

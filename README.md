@@ -193,6 +193,7 @@ This adds a job called `server` with:
   subvolumes of their own. Left out are network shares, images and running containers, what the kernel
   makes (`/proc`, `/sys`), Snapper snapshots, caches, temporary files, and repositories on this server.
   Volumes of Docker and Podman are included.
+  Disks that systemd mounts on demand are mounted for the backup. If one cannot be, the run has a warning.
 * **How it is built,** in `databases/command/system.txt`: partitions, LVM, RAID, multipath, Btrfs, boot,
   network, firewall, enabled services, SELinux, subscription, package sources and every package with its
   version. `programs.txt` has the ones that you installed yourself.
@@ -201,6 +202,7 @@ This adds a job called `server` with:
 
 It does not stop programs or freeze the disks. A database that is running needs its own backup too, see
 [Databases](#databases); `cbr server` names the ones it finds, and leaves out the data files of SAP HANA.
+Running `cbr server` again brings the job up to date and keeps your schedule, sources and exclusions.
 To rebuild a lost server, see the [emergency plan](docs/EMERGENCY.md#a-linux-server-is-lost).
 
 In a job of your own, use `local_only = true` for the same choice of disks. `one_file_system = true` stays

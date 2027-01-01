@@ -251,7 +251,7 @@ mod tests {
         let disk = |round: &str, new: usize| Node {
             path: "hyperv/web/web.vhdx".into(), kind: NodeKind::File, size: 100 << 20, mode: 0, mtime: 0, mtime_nsec: 0, uid: None, gid: None, ctime_ns: None,
             chunks: (0..100).map(|i| if i < 100 - new { format!("{i}") } else { format!("{round}-{i}") }).collect(),
-            chunk_sizes: vec![1 << 20; 100], link_target: None, raw_path: None, raw_link: None, same_file: None, xattrs: Default::default(),
+            chunk_sizes: vec![1 << 20; 100], link_target: None, raw_path: None, raw_link: None, same_file: None, placeholder: false, xattrs: Default::default(),
         };
         let earlier = Snapshot {
             id: Repo::new_snapshot_id(), time: chrono::Utc::now(), hostname: "h".into(), job: "j".into(), paths: vec![], tags: vec![], parent: None,

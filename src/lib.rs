@@ -43,6 +43,7 @@ pub mod users;
 pub mod vsphere;
 pub mod web;
 mod vma;
+mod walk;
 mod xfs;
 #[cfg(windows)]
 mod windows;

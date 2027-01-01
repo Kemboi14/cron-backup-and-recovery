@@ -652,13 +652,23 @@ pub fn set_dotfiles(file: &Path, home: &Path, user: Option<&str>, repository: &s
     })
 }
 
-/// Add the job of `cbr server`, or make it new.
-pub fn set_server(file: &Path, stores: &[String], repository: &str, schedule: &str) -> Result<Config> {
+/// What the description of a server is called in its backup. Only `cbr server` makes it.
+const PLAN: &str = "system.txt";
+
+/// Add the job of `cbr server`, or bring it up to date. What someone has changed stays.
+pub fn set_server(file: &Path, stores: &[String], repository: &str, schedule: Option<&str>) -> Result<Config> {
     use crate::{dotfiles, server};
     edit(file, |doc| {
+        let there = doc.get("jobs").and_then(|j| j.get(server::JOB)).is_some();
         let t = table(doc, &["jobs", server::JOB])?;
+        let plan = |d: &Table| d.get("name").and_then(Item::as_str) == Some(PLAN);
+        if there && !t.get("databases").and_then(Item::as_array_of_tables).is_some_and(|d| d.iter().any(plan)) {
+            bail!("there is a job called '{}' already that `cbr server` has not made. Give it another name in the config file first", server::JOB);
+        }
         set(t, "repository", Some(repository));
-        set(t, "sources", texts(&["/".to_string()]));
+        if !t.contains_key("sources") {
+            set(t, "sources", texts(&["/".to_string()]));
+        }
         set(t, "local_only", Some(true));
         // It would leave out /var and /home where these are volumes.
         set(t, "one_file_system", None::<bool>);
@@ -671,10 +681,14 @@ pub fn set_server(file: &Path, stores: &[String], repository: &str, schedule: &s
             }
         }
         set(t, "exclude", texts(&exclude));
-        set(t, "schedule", Some(schedule));
-        set(t, "catch_up", Some(true));
+        if schedule.is_some() || !t.contains_key("schedule") {
+            set(t, "schedule", Some(schedule.unwrap_or(server::SCHEDULE)));
+        }
+        if !t.contains_key("catch_up") {
+            set(t, "catch_up", Some(true));
+        }
         let mut list = ArrayOfTables::new();
-        let ours = [("system.txt", server::describe()), ("programs.txt", dotfiles::list_programs(None))];
+        let ours = [(PLAN, server::describe()), ("programs.txt", dotfiles::list_programs(None))];
         let old = t.remove("databases").and_then(|d| d.into_array_of_tables().ok()).unwrap_or_default();
         for one in old {
             if !ours.iter().any(|(name, _)| one.get("name").and_then(Item::as_str) == Some(name)) {
@@ -923,22 +937,36 @@ mod tests {
     fn a_job_for_the_whole_server() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("cbr.toml");
-        std::fs::write(&file, "[repositories.nas]\nbackend = \"fs\"\noptions = { root = \"/mnt/nas\" }\n[jobs.server]\nrepository = \"old\"\nretries = 0\n[jobs.server.retention]\nkeep_daily = 3\n").unwrap();
-        let c = set_server(&file, &["/mnt/nas".into()], "nas", "0 2 * * *").unwrap();
+        std::fs::write(&file, "[repositories.nas]\nbackend = \"fs\"\noptions = { root = \"/mnt/nas\" }\n[jobs.server]\nrepository = \"old\"\nsources = [\"/\", \"/srv/share\"]\nschedule = \"0 23 * * 6\"\nretries = 0\n[[jobs.server.databases]]\ntype = \"command\"\nname = \"system.txt\"\ncommand = \"old\"\n[jobs.server.retention]\nkeep_daily = 3\n").unwrap();
+        let c = set_server(&file, &["/mnt/nas".into()], "nas", None).unwrap();
         let job = &c.jobs["server"];
+        assert_eq!((job.schedule.as_deref(), job.sources.len()), (Some("0 23 * * 6"), 2), "what someone chose stays");
         assert!(job.local_only && job.exclude.contains(&"/mnt/nas/*".to_string()));
         assert_eq!((job.repository.as_str(), job.retries, job.databases.len()), ("nas", 0, 2));
         assert_eq!(job.retention.as_ref().unwrap().keep_daily, Some(3), "what someone chose stays");
         assert_eq!(job.databases[0].command.as_deref(), Some(crate::server::describe().as_str()));
+        let c = set_server(&file, &[], "nas", Some("0 4 * * *")).unwrap();
+        assert_eq!(c.jobs["server"].schedule.as_deref(), Some("0 4 * * *"));
+    }
+
+    #[test]
+    fn a_job_that_only_has_the_name_server_is_not_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("cbr.toml");
+        let text = "[repositories.nas]\nbackend = \"fs\"\noptions = { root = \"/mnt/nas\" }\n[jobs.server]\nrepository = \"nas\"\nsources = [\"/srv/app\"]\n";
+        std::fs::write(&file, text).unwrap();
+        assert!(set_server(&file, &[], "nas", None).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     }
 
     #[test]
     fn a_second_time_keeps_what_was_added_to_the_server_job() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("cbr.toml");
-        std::fs::write(&file, "[repositories.nas]\nbackend = \"fs\"\noptions = { root = \"/mnt/nas\" }\n[jobs.server]\nrepository = \"nas\"\none_file_system = true\nexclude = [\"/scratch/*\", \"/tmp/*\"]\n[[jobs.server.databases]]\ntype = \"postgresql\"\ndatabase = \"shop\"\n").unwrap();
+        std::fs::write(&file, "[repositories.nas]\nbackend = \"fs\"\noptions = { root = \"/mnt/nas\" }\n[jobs.server]\nrepository = \"nas\"\none_file_system = true\nexclude = [\"/scratch/*\", \"/tmp/*\"]\n[[jobs.server.databases]]\ntype = \"command\"\nname = \"system.txt\"\ncommand = \"old\"\n[[jobs.server.databases]]\ntype = \"postgresql\"\ndatabase = \"shop\"\n").unwrap();
         for _ in 0..2 {
-            let c = set_server(&file, &["/mnt/nas".into()], "nas", "0 2 * * *").unwrap();
+            let c = set_server(&file, &["/mnt/nas".into()], "nas", None).unwrap();
+            assert_eq!(c.jobs["server"].schedule.as_deref(), Some(crate::server::SCHEDULE));
             let job = &c.jobs["server"];
             let count = |p: &str| job.exclude.iter().filter(|e| *e == p).count();
             assert_eq!((count("/scratch/*"), count("/tmp/*"), count("/mnt/nas/*")), (1, 1, 1));

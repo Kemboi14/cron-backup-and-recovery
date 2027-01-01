@@ -1,8 +1,8 @@
 //! Which mounted file systems belong to this computer. A server has its data on several of them:
 //! `/var` and `/home` are often volumes of their own on Red Hat, and Btrfs subvolumes on SUSE.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 /// Made by the kernel or in memory, of containers, on images, or on other computers.
 fn is_foreign(kind: &str) -> bool {
@@ -35,9 +35,10 @@ fn unescape(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The places in `/proc/self/mountinfo` whose uppermost file system does not belong to this computer.
-fn parse(mountinfo: &[u8]) -> HashSet<PathBuf> {
-    let mut out = HashSet::new();
+/// The places in `/proc/self/mountinfo` whose uppermost file system does not belong to this computer,
+/// with its type.
+fn parse(mountinfo: &[u8]) -> HashMap<PathBuf, String> {
+    let mut out = HashMap::new();
     // Bytes, because the name of a place does not have to be UTF-8.
     for line in mountinfo.split(|b| *b == b'\n') {
         // 36 35 98:0 /root /place rw,noatime master:1 - ext3 /dev/root rw
@@ -50,7 +51,7 @@ fn parse(mountinfo: &[u8]) -> HashSet<PathBuf> {
         let place = PathBuf::from(String::from_utf8_lossy(&unescape(place)).into_owned());
         // A later line covers an earlier one at the same place.
         if is_foreign(kind) {
-            out.insert(place);
+            out.insert(place, kind.to_string());
         } else {
             out.remove(&place);
         }
@@ -59,12 +60,25 @@ fn parse(mountinfo: &[u8]) -> HashSet<PathBuf> {
 }
 
 /// Where file systems are mounted that do not belong to this computer.
-pub fn foreign() -> anyhow::Result<HashSet<PathBuf>> {
+pub fn foreign() -> anyhow::Result<HashMap<PathBuf, String>> {
     if !cfg!(target_os = "linux") {
         anyhow::bail!("`local_only` works on Linux only");
     }
     let data = std::fs::read("/proc/self/mountinfo").map_err(|e| anyhow::anyhow!("reading /proc/self/mountinfo: {e}"))?;
     Ok(parse(&data))
+}
+
+/// The disk of this computer that systemd mounts at `place` as soon as someone looks there. Until then
+/// it seems to be no disk at all.
+pub fn idle_disk(place: &Path) -> Option<String> {
+    let out = std::process::Command::new("systemctl").args(["show", "-p", "What", "-p", "Type", "--"]).arg(place).output().ok()?;
+    local_disk(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn local_disk(unit: &str) -> Option<String> {
+    let get = |key: &str| unit.lines().find_map(|l| l.strip_prefix(key)).unwrap_or_default();
+    let disk = get("What=");
+    (disk.starts_with("/dev/") && !is_foreign(get("Type="))).then(|| disk.to_string())
 }
 
 #[cfg(test)]
@@ -87,9 +101,18 @@ mod tests {
 68 60 0:61 / /mnt/sshfs rw - fuse.sshfs me@there: rw
 69 60 8:33 / /mnt/usb rw - fuseblk /dev/sdc1 rw
 broken line";
-        let mut found: Vec<_> = parse(text.as_bytes()).into_iter().map(|p| p.display().to_string()).collect();
+        let mut found: Vec<_> = parse(text.as_bytes()).into_keys().map(|p| p.display().to_string()).collect();
         found.sort();
         assert_eq!(found, ["/mnt/my share", "/mnt/sshfs", "/proc", "/var/lib/containers/storage/overlay/1/merged"]);
+    }
+
+    #[test]
+    fn knows_disks_that_are_mounted_on_demand() {
+        let disk = local_disk("What=/dev/disk/by-uuid/12-34\nType=xfs\n");
+        assert_eq!(disk.as_deref(), Some("/dev/disk/by-uuid/12-34"));
+        for other in ["What=nas:/x\nType=nfs4\n", "What=/dev/sr0\nType=iso9660\n", "What=binfmt_misc\nType=binfmt_misc\n", "What=\nType=\n", ""] {
+            assert_eq!(local_disk(other), None, "{other}");
+        }
     }
 
     #[cfg(unix)]
@@ -97,6 +120,6 @@ broken line";
     fn a_place_that_is_not_utf8() {
         use std::os::unix::ffi::OsStrExt;
         let found = parse(b"64 60 0:50 / /mnt/caf\xe9 rw - nfs4 nas:/x rw\n");
-        assert!(found.contains(std::path::Path::new(std::ffi::OsStr::from_bytes(b"/mnt/caf\xe9"))), "{found:?}");
+        assert!(found.contains_key(Path::new(std::ffi::OsStr::from_bytes(b"/mnt/caf\xe9"))), "{found:?}");
     }
 }
