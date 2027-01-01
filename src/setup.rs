@@ -79,6 +79,10 @@ fn edit(file: &Path, change: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Res
     config.validate()?;
     config.file = Some(file.to_path_buf());
     if new != text {
+        // cbr on the command line and the service may both be at it.
+        if std::fs::read_to_string(&real).ok().as_deref() != Some(text.as_str()) {
+            bail!("{} was changed by someone else at the same moment; try again", real.display());
+        }
         let tmp = real.with_extension(format!("tmp-{}", now_stamp()));
         private_file(&tmp, new.as_bytes())?;
         let swap = std::fs::metadata(&real)
@@ -660,9 +664,10 @@ pub fn set_server(file: &Path, stores: &[String], repository: &str, schedule: Op
     use crate::{dotfiles, server};
     edit(file, |doc| {
         let there = doc.get("jobs").and_then(|j| j.get(server::JOB)).is_some();
+        let local = doc.get("jobs").and_then(|j| j.get(server::JOB)?.get("local_only")?.as_bool()) == Some(true);
         let t = table(doc, &["jobs", server::JOB])?;
         let plan = |d: &Table| d.get("name").and_then(Item::as_str) == Some(PLAN);
-        if there && !t.get("databases").and_then(Item::as_array_of_tables).is_some_and(|d| d.iter().any(plan)) {
+        if there && !(local && t.get("databases").and_then(Item::as_array_of_tables).is_some_and(|d| d.iter().any(plan))) {
             bail!("there is a job called '{}' already that `cbr server` has not made. Give it another name in the config file first", server::JOB);
         }
         set(t, "repository", Some(repository));
@@ -937,7 +942,7 @@ mod tests {
     fn a_job_for_the_whole_server() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("cbr.toml");
-        std::fs::write(&file, "[repositories.nas]\nbackend = \"fs\"\noptions = { root = \"/mnt/nas\" }\n[jobs.server]\nrepository = \"old\"\nsources = [\"/\", \"/srv/share\"]\nschedule = \"0 23 * * 6\"\nretries = 0\n[[jobs.server.databases]]\ntype = \"command\"\nname = \"system.txt\"\ncommand = \"old\"\n[jobs.server.retention]\nkeep_daily = 3\n").unwrap();
+        std::fs::write(&file, "[repositories.nas]\nbackend = \"fs\"\noptions = { root = \"/mnt/nas\" }\n[jobs.server]\nrepository = \"old\"\nsources = [\"/\", \"/srv/share\"]\nschedule = \"0 23 * * 6\"\nlocal_only = true\nretries = 0\n[[jobs.server.databases]]\ntype = \"command\"\nname = \"system.txt\"\ncommand = \"old\"\n[jobs.server.retention]\nkeep_daily = 3\n").unwrap();
         let c = set_server(&file, &["/mnt/nas".into()], "nas", None).unwrap();
         let job = &c.jobs["server"];
         assert_eq!((job.schedule.as_deref(), job.sources.len()), (Some("0 23 * * 6"), 2), "what someone chose stays");
@@ -963,7 +968,7 @@ mod tests {
     fn a_second_time_keeps_what_was_added_to_the_server_job() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("cbr.toml");
-        std::fs::write(&file, "[repositories.nas]\nbackend = \"fs\"\noptions = { root = \"/mnt/nas\" }\n[jobs.server]\nrepository = \"nas\"\none_file_system = true\nexclude = [\"/scratch/*\", \"/tmp/*\"]\n[[jobs.server.databases]]\ntype = \"command\"\nname = \"system.txt\"\ncommand = \"old\"\n[[jobs.server.databases]]\ntype = \"postgresql\"\ndatabase = \"shop\"\n").unwrap();
+        std::fs::write(&file, "[repositories.nas]\nbackend = \"fs\"\noptions = { root = \"/mnt/nas\" }\n[jobs.server]\nrepository = \"nas\"\none_file_system = true\nlocal_only = true\nexclude = [\"/scratch/*\", \"/tmp/*\"]\n[[jobs.server.databases]]\ntype = \"command\"\nname = \"system.txt\"\ncommand = \"old\"\n[[jobs.server.databases]]\ntype = \"postgresql\"\ndatabase = \"shop\"\n").unwrap();
         for _ in 0..2 {
             let c = set_server(&file, &["/mnt/nas".into()], "nas", None).unwrap();
             assert_eq!(c.jobs["server"].schedule.as_deref(), Some(crate::server::SCHEDULE));

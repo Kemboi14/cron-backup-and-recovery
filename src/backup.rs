@@ -607,8 +607,8 @@ fn device_of(_path: &Path) -> Option<u64> {
 
 /// Have a disk of this computer mounted that is mounted only on demand. Shares stay as they are.
 fn wake(place: &Path, borders: &mut Borders, excludes: &GlobSet, shared: &Shared) -> Result<()> {
-    // With a pattern like `/disk/*`, nothing of it is wanted.
-    if borders.foreign.get(place).map(String::as_str) != Some(crate::mounts::ON_DEMAND) || is_excluded(excludes, &place.join("any")) {
+    // With `one_file_system` or a pattern like `/disk/*`, nothing of it is wanted.
+    if borders.one_file_system || borders.foreign.get(place).map(String::as_str) != Some(crate::mounts::ON_DEMAND) || is_excluded(excludes, &place.join("any")) {
         return Ok(());
     }
     let disk = match crate::mounts::idle(place) {
@@ -620,11 +620,12 @@ fn wake(place: &Path, borders: &mut Borders, excludes: &GlobSet, shared: &Shared
             return shared.send(Msg::Problem(Problem { text, incomplete: true }));
         }
     };
-    let looked = std::fs::read_dir(place).map(drop);
+    let _ = std::fs::read_dir(place);
     borders.foreign = crate::mounts::foreign()?;
-    if borders.foreign.contains_key(place) {
+    let looked = std::fs::read_dir(place).map(drop);
+    if looked.is_err() || borders.foreign.contains_key(place) {
         let why = looked.err().map(|e| format!(" ({e})")).unwrap_or_default();
-        let text = format!("{}: {disk} could not be mounted{why}, so its files are not in this backup. If it is not needed, exclude it", place.display());
+        let text = format!("{}: {disk} could not be mounted or read{why}, so its files are not in this backup. If it is not needed, exclude it", place.display());
         shared.send(Msg::Problem(Problem { text, incomplete: true }))?;
     }
     Ok(())
@@ -640,6 +641,7 @@ fn walk(
     work: &std_mpsc::SyncSender<(PathBuf, Node)>,
 ) -> Result<()> {
     let mut seen: HashSet<String> = HashSet::new();
+    let named: HashSet<PathBuf> = sources.iter().map(|s| s.read.clone()).collect();
     for src in sources {
         let mut skipped = Vec::new();
         let device = device_of(&src.read);
@@ -660,7 +662,8 @@ fn walk(
             if !entry.is_root && borders.foreign.contains_key(path) {
                 wake(path, &mut borders, &excludes, shared)?;
                 if borders.foreign.contains_key(path) {
-                    if entry.kind.is_dir() {
+                    // A source of its own brings its real metadata.
+                    if entry.kind.is_dir() && !named.contains(path) {
                         skipped.push(mount_point(path));
                     }
                     continue;

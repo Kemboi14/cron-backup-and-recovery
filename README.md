@@ -192,7 +192,7 @@ This adds a job called `server` with:
 * **All files on the server's own disks,** also where `/var`, `/home` or `/opt` are LVM volumes or Btrfs
   subvolumes of their own. Left out are network shares, images and running containers, what the kernel
   makes (`/proc`, `/sys`), Snapper snapshots, caches, temporary files, and repositories on this server.
-  Volumes of Docker and Podman are included.
+  Volumes of Docker and Podman are included, and how each container was started.
   Disks that systemd mounts on demand are mounted for the backup. If one cannot be, the run has a warning.
 * **How it is built,** in `databases/command/system.txt`: partitions, LVM, RAID, multipath, Btrfs, boot,
   network, firewall, enabled services, SELinux, subscription, package sources and every package with its

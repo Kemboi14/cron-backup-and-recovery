@@ -93,6 +93,10 @@ machine: it has not been proven on every system.
    touch /.autorelabel
    ```
 7. Restart. Then restore the databases from their own backups, before anything uses them.
+8. Containers: the backup has their volumes, networks and settings, but no images and no containers. Make
+   them again as you did at first, such as with `docker compose up -d`. How each was started is in the plan,
+   under *Containers*. Podman still knows the old ones: remove them first with `podman rm --all --force`,
+   which keeps named volumes.
 
 **Only some files or settings?** Install a new system, and restore `/etc` and the data into another folder:
 `cbr restore -r NAME latest --job server --include etc --target /restored`.

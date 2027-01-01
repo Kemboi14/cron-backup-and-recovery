@@ -11,7 +11,7 @@ pub const SCHEDULE: &str = "0 2 * * *";
 
 /// Comes back by itself, or is a copy of something else. The folders themselves stay, with their
 /// permissions: a system does not work without `/tmp`.
-const AGAIN: [&str; 23] = [
+const AGAIN: &[&str] = &[
     "/tmp/*",
     "/var/tmp/*",
     "/var/cache/apt/archives/*",
@@ -22,11 +22,25 @@ const AGAIN: [&str; 23] = [
     "/var/cache/PackageKit/*",
     "/var/cache/pacman/pkg/*",
     "/var/lib/systemd/coredump/*",
+    // Images and containers, with the lists of them: a list without its images would keep Docker from
+    // getting them again. Volumes, networks and settings are kept.
     "/var/lib/docker/overlay2/*",
+    "/var/lib/docker/overlay/*",
+    "/var/lib/docker/fuse-overlayfs/*",
     "/var/lib/docker/btrfs/*",
+    "/var/lib/docker/vfs/*",
+    "/var/lib/docker/devicemapper/*",
+    "/var/lib/docker/rootfs/*",
+    "/var/lib/docker/image/*",
+    "/var/lib/docker/containers/*",
+    "/var/lib/docker/buildkit/*",
     "/var/lib/containerd/*",
     "/var/lib/containers/storage/overlay/*",
+    "/var/lib/containers/storage/overlay-*/*",
     "/var/lib/containers/storage/btrfs/*",
+    "/var/lib/containers/storage/btrfs-*/*",
+    "/var/lib/containers/storage/vfs/*",
+    "/var/lib/containers/storage/vfs-*/*",
     "/var/lib/kubelet/pods/*",
     "/swapfile",
     "/swap.img",
@@ -92,7 +106,7 @@ fn patterns(stores: &[String]) -> Vec<String> {
 
 /// `stores`: folders of repositories on this computer. A backup must not contain itself.
 pub fn exclude(stores: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = AGAIN.map(String::from).to_vec();
+    let mut out: Vec<String> = AGAIN.iter().map(|p| p.to_string()).collect();
     out.extend(patterns(stores));
     out
 }
@@ -104,7 +118,8 @@ pub fn describe() -> String {
         ("System", "cat /etc/os-release; uname -a; hostnamectl"),
         ("Processor and memory", "lscpu; free -m"),
         ("Disks", "lsblk -o NAME,SIZE,TYPE,FSTYPE,UUID,LABEL,MOUNTPOINT; blkid"),
-        ("Partitions", "for d in $(lsblk -dnpo NAME,TYPE | sed -n 's/  *disk *$//p'); do sfdisk -d $d; done"),
+        // sfdisk of Red Hat 7 cannot read GPT.
+        ("Partitions", "for d in $(lsblk -dnpo NAME,TYPE | sed -n 's/  *disk *$//p'); do sfdisk -d $d; parted -sm $d unit s print || sgdisk -p $d; done; lsblk -o NAME,PARTLABEL,PARTUUID"),
         // Only local ones: asking a server that is gone could take forever.
         ("Mounted", "findmnt --real; cat /etc/fstab; df -hlT"),
         // Never with -f /dev/stdout: LVM renames a new file to that name, which replaces the device.
@@ -115,6 +130,8 @@ pub fn describe() -> String {
         ("Network", "ip address; ip route; nmcli connection show; cat /etc/resolv.conf"),
         ("Firewall", "firewall-cmd --list-all-zones; nft list ruleset"),
         ("Services that start by themselves", "systemctl list-unit-files --state=enabled --no-pager --no-legend"),
+        // To make the containers again: the backup has only their volumes.
+        ("Containers", "for c in docker podman; do timeout 60 $c ps -a --no-trunc && timeout 60 $c inspect $(timeout 60 $c ps -aq); done"),
         ("SELinux", "sestatus; semanage export"),
         ("Subscription", "subscription-manager identity; SUSEConnect --status-text"),
         ("Where packages come from", "dnf -C repolist -v || yum -C repolist -v; zypper --no-refresh lr -u"),
@@ -129,6 +146,9 @@ pub fn describe() -> String {
 
 /// Databases whose files are here. Copied while they change, these files are of no use.
 pub fn databases(root: &Path) -> Vec<&'static str> {
+    // The packages of the PostgreSQL project have a folder for each version.
+    let versions = std::fs::read_dir(root.join("var/lib/pgsql")).into_iter().flatten().flatten();
+    let postgres = versions.map(|v| v.path()).any(|v| v.join("data/PG_VERSION").exists());
     [
         ("PostgreSQL", &["var/lib/pgsql/data/PG_VERSION", "var/lib/postgresql"][..]),
         ("MySQL or MariaDB", &["var/lib/mysql/ibdata1"]),
@@ -138,7 +158,7 @@ pub fn databases(root: &Path) -> Vec<&'static str> {
         ("Oracle", &["etc/oratab"]),
     ]
     .into_iter()
-    .filter(|(_, places)| places.iter().any(|p| root.join(p).exists()))
+    .filter(|(name, places)| (postgres && *name == "PostgreSQL") || places.iter().any(|p| root.join(p).exists()))
     .map(|(name, _)| name)
     .collect()
 }
@@ -151,10 +171,10 @@ mod tests {
     fn keeps_what_a_server_needs() {
         let set = crate::backup::build_globset(&exclude(&["/mnt/disk/repo [1]".into(), "relative".into()])).unwrap();
         let out = |p: &str| set.is_match(p) || Path::new(p).file_name().is_some_and(|n| set.is_match(n));
-        for kept in ["/", "/etc/fstab", "/tmp", "/var/tmp", "/var/lib/mysql/ibdata1", "/home/ann/tmp/x", "/.snapshots", "/mnt/disk", "/mnt/disk/repo [1]", "/hana/shared/x", "/boot/vmlinuz"] {
+        for kept in ["/", "/etc/fstab", "/tmp", "/var/tmp", "/var/lib/mysql/ibdata1", "/home/ann/tmp/x", "/.snapshots", "/mnt/disk", "/mnt/disk/repo [1]", "/hana/shared/x", "/boot/vmlinuz", "/var/lib/docker/volumes/db/_data/x", "/var/lib/docker/image", "/var/lib/containers/storage/volumes/db/_data/x"] {
             assert!(!out(kept), "{kept}");
         }
-        for left_out in ["/tmp/x", "/var/lib/cbr/drill/cbr-drill-web/etc", "/.snapshots/1", "/home/.snapshots/7", "/mnt/disk/repo [1]/chunks", "/var/lib/docker/overlay2/ab", "/hana/data/HDB"] {
+        for left_out in ["/tmp/x", "/var/lib/cbr/drill/cbr-drill-web/etc", "/.snapshots/1", "/home/.snapshots/7", "/mnt/disk/repo [1]/chunks", "/var/lib/docker/overlay2/ab", "/var/lib/docker/image/overlay2", "/var/lib/docker/containers/ab", "/var/lib/containers/storage/overlay-images/images.json", "/hana/data/HDB"] {
             assert!(out(left_out), "{left_out}");
         }
     }
@@ -200,5 +220,8 @@ mod tests {
         assert!(databases(tmp.path()).is_empty());
         std::fs::create_dir_all(tmp.path().join("hana/data")).unwrap();
         assert_eq!(databases(tmp.path()), ["SAP HANA"]);
+        std::fs::create_dir_all(tmp.path().join("var/lib/pgsql/16/data")).unwrap();
+        std::fs::write(tmp.path().join("var/lib/pgsql/16/data/PG_VERSION"), "16").unwrap();
+        assert_eq!(databases(tmp.path()), ["PostgreSQL", "SAP HANA"]);
     }
 }
